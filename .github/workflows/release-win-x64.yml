@@ -1,0 +1,42 @@
+name: Windows x64 release candidate
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    uses: ./.github/workflows/checks.yml
+  dependency-policy:
+    uses: ./.github/workflows/dependency-policy.yml
+  package-and-smoke:
+    needs: [checks, dependency-policy]
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust 1.98.0 MSVC
+        run: rustup toolchain install 1.98.0-x86_64-pc-windows-msvc --profile minimal --component rust-docs
+      - name: Build and package the exact source commit
+        run: ./scripts/package-win-x64.ps1 -Toolchain 1.98.0-x86_64-pc-windows-msvc
+      - name: Verify the checksums and smoke-test the extracted native app
+        run: ./scripts/smoke-win-x64.ps1 -PackageDirectory dist
+      - name: Upload verified candidate files (no publication)
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: WipeInk-win-x64-${{ github.sha }}
+          path: |
+            dist/WipeInk.exe
+            dist/WipeInk-portable-win-x64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0

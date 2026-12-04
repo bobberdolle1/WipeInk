@@ -1,0 +1,14 @@
+WIPEINK — THIRD-PARTY NOTICES
+
+These texts cover the dependencies resolved for the Windows x64 portable application.
+Project licensing is in LICENSE. Rust standard library copyright and license texts
+are in Rust-Standard-Library/. SBOM.spdx.json inventories the resolved Cargo packages.
+
+{{#each licenses}}
+-------------------------------------------------------------------------------
+{{name}} ({{id}})
+Used by:{{#each used_by}} {{crate.name}} {{crate.version}}{{#unless @last}},{{/unless}}{{/each}}
+
+{{{text}}}
+
+{{/each}}

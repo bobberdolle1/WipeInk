@@ -1,0 +1,37 @@
+name: Studio bug
+description: Report a reproducible issue in the standalone tattoo studio.
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        Do not post security details, credentials, private paths, or game screenshots.
+        See the repository's SECURITY.md for private reporting.
+  - type: input
+    id: version
+    attributes:
+      label: WipeInk version or revision
+      description: Include whether you used a packaged build or built from source.
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: OS and architecture
+      placeholder: "For display issues, include monitor scaling and arrangement."
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Reproduce without a game. Attach only original or redistributable art or a synthetic example with its provenance.
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Expected and actual behavior
+      description: Include the exact error text if available, with sensitive information removed.
+    validations:
+      required: true

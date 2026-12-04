@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="330" viewBox="0 0 1200 330" role="img" aria-labelledby="title">
+  <title id="title">WipeInk Tattoo Studio</title>
+  <defs>
+    <linearGradient id="graphite" x2="1" y2="1">
+      <stop stop-color="#343236"/>
+      <stop offset="1" stop-color="#19191c"/>
+    </linearGradient>
+    <linearGradient id="ember" x2="1" y2="1">
+      <stop stop-color="#ff985a"/>
+      <stop offset="1" stop-color="#e65c2b"/>
+    </linearGradient>
+    <pattern id="field" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#777074" opacity=".21"/>
+    </pattern>
+    <clipPath id="bounds"><rect width="1200" height="330" rx="24"/></clipPath>
+  </defs>
+  <g clip-path="url(#bounds)">
+    <rect width="1200" height="330" fill="url(#graphite)"/>
+    <path d="M677 330 972 0h228v330z" fill="#28272b"/>
+    <path d="M692 330 987 0h213v330z" fill="url(#field)"/>
+    <path d="M692 330 987 0M719 330 1014 0M746 330 1041 0" fill="none" stroke="#a95336" stroke-opacity=".54" stroke-width="1.5"/>
+    <path d="M897 192c62-72 145-106 234-96m-268 133c72-83 175-118 273-107m-296 134c80-82 184-115 301-107m-327 132c85-78 192-112 332-103" fill="none" stroke="url(#ember)" stroke-linecap="round" stroke-width="2" opacity=".72"/>
+    <circle cx="897" cy="192" r="4" fill="#ff985a"/>
+    <circle cx="863" cy="229" r="3" fill="#eb6c3e"/>
+    <circle cx="840" cy="256" r="2.5" fill="#eb6c3e"/>
+    <circle cx="814" cy="281" r="2" fill="#eb6c3e"/>
+    <g transform="translate(64 83) scale(1.28)">
+      <rect x="4" y="4" width="120" height="120" rx="25" fill="#202023"/>
+      <rect x="5.5" y="5.5" width="117" height="117" rx="23.5" fill="none" stroke="#51484a" stroke-width="3"/>
+      <path fill="url(#ember)" d="M20 39h16l12 40 10-19h12l10 19 12-40h16l-18 54H75L64 73 53 93H38z"/>
+      <path fill="url(#ember)" d="m64 23 10 13-7 15h-6l-7-15z"/>
+      <path d="M64 34v9" stroke="#29282b" stroke-width="3.5" stroke-linecap="round"/>
+    </g>
+    <!-- Outline lettering keeps the banner independent of installed fonts. -->
+    <g transform="translate(257 104)" fill="#faf1e9" fill-rule="evenodd">
+      <path d="M0 0h14l10 50L37 9h12l13 41L72 0h14L70 68H56L43 29 30 68H16z"/>
+      <path d="M96 0h13v13H96zm0 20h13v48H96z"/>
+      <path d="M121 20h13v5c4-4 9-6 15-6 13 0 22 10 22 25s-9 25-22 25c-6 0-11-2-15-6v22h-13zm24 11c-8 0-12 5-12 13s4 13 12 13 13-5 13-13-5-13-13-13z"/>
+      <path d="M202 19c15 0 24 11 24 25v4h-36c1 7 6 10 13 10 5 0 10-2 14-6l7 8c-6 6-14 9-22 9-15 0-25-10-25-25 0-14 10-25 25-25zm0 10c-6 0-10 4-11 10h22c-1-6-5-10-11-10z"/>
+      <path d="M238 0h14v68h-14zm27 20h13v6c4-5 9-7 15-7 11 0 17 7 17 18v31h-13V41c0-7-3-10-9-10-6 0-10 4-10 11v26h-13zm57-20h13v38l16-18h16l-20 21 21 27h-16l-14-18-3 3v15h-13z" fill="url(#ember)"/>
+    </g>
+    <path d="M257 222h27" stroke="#ee7748" stroke-width="3" stroke-linecap="round"/>
+    <g transform="translate(299 213)" fill="none" stroke="#d5c7bf" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M0 0h12M6 0v16m13 0 6-16 6 16m-10-5h8M37 0h12m-6 0v16m13-16h12m-6 0v16m15-16h9l2 2v12l-2 2h-9l-2-2V2zm21 0h9l2 2v12l-2 2h-9l-2-2V2z"/>
+      <path transform="translate(127)" d="M10 0H2L0 2v4l2 2h6l2 2v4l-2 2H0M17 0h12m-6 0v16M37 0v14l2 2h7l2-2V0m9 0h8l3 3v10l-3 3h-8zm20 0h8m-4 0v16m-4 0h8m11-16h9l2 2v12l-2 2h-9l-2-2V2z"/>
+    </g>
+    <rect x="1" y="1" width="1198" height="328" rx="23" fill="none" stroke="#52484a" stroke-width="2"/>
+  </g>
+</svg>

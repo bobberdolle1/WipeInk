@@ -1,0 +1,26 @@
+[package]
+name = "wipeink-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish = false
+
+[[bin]]
+name = "WipeInk"
+path = "src/main.rs"
+
+[dependencies]
+arboard = { version = "3.6", default-features = false, features = ["image-data"] }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow", "x11", "wayland"] }
+image.workspace = true
+rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi"] }
+wipeink-core = { version = "0.1.0", path = "../core" }
+
+[lints]
+workspace = true

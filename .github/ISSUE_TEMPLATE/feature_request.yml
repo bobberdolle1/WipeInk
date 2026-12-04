@@ -1,0 +1,23 @@
+name: Studio feature or workflow
+description: Suggest a change to the standalone tattoo studio.
+title: "[Idea] "
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        WipeInk does not interact with games or send input to other applications.
+        Please use original artwork or synthetic examples, not game captures.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe the workflow and where it is difficult today.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What outcome would help?
+      description: Describe a useful result and any alternatives you've tried.
+    validations:
+      required: true

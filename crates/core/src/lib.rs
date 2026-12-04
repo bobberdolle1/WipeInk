@@ -1,0 +1,7 @@
+//! Local, renderer-independent primitives for designing and simulating artwork.
+
+pub mod art;
+pub mod body;
+pub mod plan;
+pub mod project;
+pub mod vision;

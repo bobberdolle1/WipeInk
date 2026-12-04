@@ -1,0 +1,22 @@
+[package]
+name = "wipeink-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish = false
+
+[dependencies]
+image.workspace = true
+rayon = "1.11"
+png = "0.18"
+resvg = { version = "0.50", default-features = false }
+roxmltree = "0.21"
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+thiserror.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

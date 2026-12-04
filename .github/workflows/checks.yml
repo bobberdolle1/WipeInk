@@ -1,0 +1,30 @@
+name: Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust 1.98.0 MSVC
+        run: rustup toolchain install 1.98.0-x86_64-pc-windows-msvc --profile minimal --component rustfmt --component clippy
+      - name: Formatting
+        run: cargo +1.98.0-x86_64-pc-windows-msvc fmt --all -- --check
+      - name: Clippy
+        run: cargo +1.98.0-x86_64-pc-windows-msvc clippy --locked --workspace --all-targets -- -D warnings
+      - name: Unit, integration, and simulator tests
+        run: cargo +1.98.0-x86_64-pc-windows-msvc test --locked --workspace

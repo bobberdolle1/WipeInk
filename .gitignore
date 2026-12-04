@@ -1,0 +1,6 @@
+/target/
+/dist/
+/.scratch/
+*.wipeink
+*.wipepack
+*.log

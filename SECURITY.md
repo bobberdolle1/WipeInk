@@ -1,0 +1,7 @@
+# Security policy
+
+Report suspected vulnerabilities privately. In this GitHub repository, open **Security → Advisories → Report a vulnerability** if the button is available. See [GitHub's private reporting instructions](https://docs.github.com/en/code-security/how-tos/report-and-fix-vulnerabilities/report-privately). If private reporting is not enabled, ask a maintainer for a private channel without disclosing any details in a public issue or pull request. Never post credentials or sensitive files publicly.
+
+Include the affected release or revision, OS and architecture, how you obtained the build, the potential impact, and the smallest reproducible case you can share safely. Use synthetic files and remove usernames, private paths, and other personal data. Do not send live credentials, game captures, or payloads that would compromise another system. Reports about the studio's import, local persistence, export, or release integrity are in scope. Rust game, account, and anti-cheat issues should go to [Facepunch Support](https://support.facepunchstudios.com/hc/en-us), not this repository.
+
+We prioritize reproducible issues affecting the latest published release and the current development branch; older releases may not receive fixes. Please coordinate publication so that maintainers can investigate, prepare a fix, and inform affected users. Use the ordinary issue tracker for non-security bugs with a non-sensitive reproducer.

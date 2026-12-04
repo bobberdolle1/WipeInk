@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-labelledby="title">
+  <title id="title">WipeInk mark</title>
+  <defs>
+    <linearGradient id="graphite" x2="0" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#343236"/>
+      <stop offset="1" stop-color="#19191c"/>
+    </linearGradient>
+    <linearGradient id="ember" x1="0" y1="0" x2="1" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#ff985a"/>
+      <stop offset="1" stop-color="#e65c2b"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="25" fill="url(#graphite)"/>
+  <rect x="5.5" y="5.5" width="117" height="117" rx="23.5" fill="none" stroke="#51484a" stroke-width="3"/>
+  <path fill="url(#ember)" d="M20 39h16l12 40 10-19h12l10 19 12-40h16l-18 54H75L64 73 53 93H38z"/>
+  <path fill="url(#ember)" d="m64 23 10 13-7 15h-6l-7-15z"/>
+  <path d="M64 34v9" stroke="#29282b" stroke-width="3.5" stroke-linecap="round"/>
+</svg>
