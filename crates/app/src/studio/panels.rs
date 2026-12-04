@@ -99,9 +99,20 @@ impl Studio {
         if self.project.layers.is_empty() {
             return;
         }
+        ui.horizontal(|ui| {
+            if widgets::action(ui, "Place on body").clicked() {
+                self.page = Page::Body;
+            }
+            if ui.button("Plan flat artwork").clicked() {
+                self.body_target = false;
+                self.request_render();
+                self.page = Page::Planner;
+            }
+        });
         let mut settings = self.project.layers[self.selected].settings.clone();
         let width = ((ui.available_width() - 13.0) / 2.0).max(160.0);
-        let height = (width * 0.79).clamp(210.0, 430.0);
+        let height = (ui.clip_rect().bottom() - ui.cursor().top() - 310.0)
+            .clamp(170.0, (width * 0.79).clamp(200.0, 365.0));
         let mut mask_point = None;
         let mut began = false;
         let mut ended = false;
@@ -280,16 +291,6 @@ impl Studio {
         if drag_ended && let Some(snapshot) = self.drag_checkpoint.take() {
             self.push_undo(snapshot);
         }
-        ui.horizontal(|ui| {
-            if widgets::action(ui, "Place on body").clicked() {
-                self.page = Page::Body;
-            }
-            if ui.button("Plan flat artwork").clicked() {
-                self.body_target = false;
-                self.request_render();
-                self.page = Page::Planner;
-            }
-        });
     }
 
     pub(super) fn body(&mut self, ui: &mut Ui) {
@@ -317,6 +318,7 @@ impl Studio {
         }
         self.layer_picker(ui);
         let view_width = (ui.available_width() * 0.56).clamp(260.0, 530.0);
+        let view_height = (ui.clip_rect().bottom() - ui.cursor().top() - 14.0).clamp(210.0, 540.0);
         let mut placement = self
             .project
             .layers
@@ -328,7 +330,7 @@ impl Studio {
         let mut drag_ended = false;
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
-                let (response, rect) = widgets::preview(ui, self.textures.body.as_ref(), egui::vec2(view_width, 540.0), "Preparing mannequin…", egui::Sense::click());
+                let (response, rect) = widgets::preview(ui, self.textures.body.as_ref(), egui::vec2(view_width, view_height), "Preparing mannequin…", egui::Sense::click());
                 if !self.rendering && let Some(pos) = response.hover_pos().filter(|pos| rect.contains(*pos)) {
                     let x = (((pos.x - rect.min.x) / rect.width()) * body::WIDTH as f32) as u32;
                     let y = (((pos.y - rect.min.y) / rect.height()) * body::HEIGHT as f32) as u32;

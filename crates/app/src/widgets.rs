@@ -88,6 +88,17 @@ pub(crate) fn preview(
     empty: &str,
     sense: egui::Sense,
 ) -> (egui::Response, egui::Rect) {
+    preview_over(ui, texture, None, size, empty, sense)
+}
+
+pub(crate) fn preview_over(
+    ui: &mut Ui,
+    texture: Option<&egui::TextureHandle>,
+    surface: Option<&egui::TextureHandle>,
+    size: Vec2,
+    empty: &str,
+    sense: egui::Sense,
+) -> (egui::Response, egui::Rect) {
     let (frame, response) = ui.allocate_exact_size(size.max(egui::vec2(30.0, 30.0)), sense);
     let p = ui.painter_at(frame);
     p.rect_filled(frame, 7, BASE);
@@ -96,29 +107,29 @@ pub(crate) fn preview(
         let natural = texture.resolution_vec2();
         let scale = (image_rect.width() / natural.x).min(image_rect.height() / natural.y);
         image_rect = egui::Rect::from_center_size(frame.center(), natural * scale);
-        let tile = 14.0;
-        let x_count = (image_rect.width() / tile).ceil() as usize;
-        let y_count = (image_rect.height() / tile).ceil() as usize;
-        p.rect_filled(image_rect, 0, Color32::from_rgb(72, 72, 77));
-        for y in 0..y_count {
-            for x in (y % 2..x_count).step_by(2) {
-                let rect = egui::Rect::from_min_size(
-                    image_rect.min + egui::vec2(x as f32 * tile, y as f32 * tile),
-                    egui::vec2(tile, tile),
-                );
-                p.rect_filled(
-                    rect.intersect(image_rect),
-                    0,
-                    Color32::from_rgb(97, 96, 101),
-                );
+        let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+        if let Some(surface) = surface {
+            p.image(surface.id(), image_rect, uv, Color32::WHITE);
+        } else {
+            let tile = 14.0;
+            let x_count = (image_rect.width() / tile).ceil() as usize;
+            let y_count = (image_rect.height() / tile).ceil() as usize;
+            p.rect_filled(image_rect, 0, Color32::from_rgb(72, 72, 77));
+            for y in 0..y_count {
+                for x in (y % 2..x_count).step_by(2) {
+                    let rect = egui::Rect::from_min_size(
+                        image_rect.min + egui::vec2(x as f32 * tile, y as f32 * tile),
+                        egui::vec2(tile, tile),
+                    );
+                    p.rect_filled(
+                        rect.intersect(image_rect),
+                        0,
+                        Color32::from_rgb(97, 96, 101),
+                    );
+                }
             }
         }
-        p.image(
-            texture.id(),
-            image_rect,
-            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-            Color32::WHITE,
-        );
+        p.image(texture.id(), image_rect, uv, Color32::WHITE);
     } else {
         p.text(
             frame.center(),

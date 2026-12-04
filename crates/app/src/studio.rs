@@ -75,6 +75,7 @@ struct Textures {
     original_asset: Option<Arc<RgbaImage>>,
     processed: Option<egui::TextureHandle>,
     body: Option<egui::TextureHandle>,
+    surface: Option<(body::View, egui::TextureHandle)>,
     target: Option<egui::TextureHandle>,
     simulated: Option<egui::TextureHandle>,
 }
@@ -118,6 +119,7 @@ pub(crate) struct Studio {
     error: bool,
     replace: Option<Replace>,
     allow_close: bool,
+    dialog: rfd::FileDialog,
     import: Option<Import>,
     vision: VisionPanel,
     monitor: Monitor,
@@ -156,6 +158,7 @@ impl Studio {
             error: false,
             replace: None,
             allow_close: false,
+            dialog: rfd::FileDialog::new(),
             import: None,
             vision: VisionPanel::default(),
             monitor: Monitor::default(),
@@ -220,6 +223,17 @@ impl Studio {
             self.textures.processed = None;
         }
         let mut mannequin = body::canvas(self.project.view);
+        if self
+            .textures
+            .surface
+            .as_ref()
+            .is_none_or(|(view, _)| *view != self.project.view)
+        {
+            self.textures.surface = Some((
+                self.project.view,
+                widgets::upload(ctx, "standalone surface", &mannequin),
+            ));
+        }
         image::imageops::overlay(&mut mannequin, &output.body_ink, 0, 0);
         self.textures.body = Some(widgets::upload(ctx, "body studio", &mannequin));
         self.textures.target = (output.target.width() > 0)
@@ -296,7 +310,10 @@ impl Studio {
     }
 
     fn choose_art(&mut self, ctx: &egui::Context) {
-        if let Some(path) = rfd::FileDialog::new()
+        if let Some(path) = self
+            .dialog
+            .clone()
+            .set_title("WipeInk — Import artwork")
             .add_filter("Artwork", &["png", "jpg", "jpeg", "webp", "bmp", "svg"])
             .pick_file()
         {
@@ -507,7 +524,10 @@ impl Studio {
     }
 
     fn choose_open(&mut self, ctx: &egui::Context) {
-        if let Some(path) = rfd::FileDialog::new()
+        if let Some(path) = self
+            .dialog
+            .clone()
+            .set_title("WipeInk — Open project")
             .add_filter("WipeInk files", &["wipeink", "wipeinkpack"])
             .pick_file()
         {
@@ -525,7 +545,10 @@ impl Studio {
 
     fn save(&mut self, save_as: bool) -> bool {
         let path = if save_as || self.path.is_none() {
-            let dialog = rfd::FileDialog::new()
+            let dialog = self
+                .dialog
+                .clone()
+                .set_title("WipeInk — Save project")
                 .add_filter("WipeInk project", &["wipeink"])
                 .set_file_name("Untitled.wipeink");
             let dialog = if let Some(dir) = self.path.as_deref().and_then(Path::parent) {
@@ -569,7 +592,10 @@ impl Studio {
             self.fail("There is no current preview to export.");
             return;
         };
-        let Some(path) = rfd::FileDialog::new()
+        let Some(path) = self
+            .dialog
+            .clone()
+            .set_title("WipeInk — Export PNG")
             .add_filter("PNG image", &["png"])
             .set_file_name("Tattoo.png")
             .save_file()
@@ -722,7 +748,13 @@ impl Studio {
             .frame(egui::Frame::new().fill(SURFACE).inner_margin(8))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("●").color(if self.error { ACCENT } else { SUCCESS }));
+                    let (dot, _) =
+                        ui.allocate_exact_size(egui::vec2(8.0, 12.0), egui::Sense::hover());
+                    ui.painter().circle_filled(
+                        dot.center(),
+                        3.2,
+                        if self.error { ACCENT } else { SUCCESS },
+                    );
                     ui.label(RichText::new(&self.status).color(if self.error {
                         ACCENT
                     } else {
@@ -769,7 +801,7 @@ impl Studio {
                     Page::Body => self.body(ui),
                     Page::Vision => {
                         widgets::heading(ui, "03 / CALIBRATE", "Smart Vision", "Review a local screenshot, then correct and apply only the swatches you trust.");
-                        if let Some(palette) = self.vision.show(ui) {
+                        if let Some(palette) = self.vision.show(ui, self.dialog.clone()) {
                             self.checkpoint();
                             self.project.palette = palette;
                             self.changed();
@@ -816,13 +848,14 @@ impl eframe::App for Studio {
         self.background(ctx);
     }
 
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if ctx.input(|input| input.viewport().close_requested()) && !self.allow_close && self.dirty
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.replace = Some(Replace::Quit);
         }
+        self.dialog = rfd::FileDialog::new().set_parent(frame);
         self.shortcuts(&ctx);
         let dropped = ctx.input(|input| {
             input

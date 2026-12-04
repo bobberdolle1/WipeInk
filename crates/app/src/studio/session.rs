@@ -20,6 +20,7 @@ pub(super) struct Session {
     next_frame: Option<Instant>,
     region: Option<String>,
     title: String,
+    generation: u64,
     logged: bool,
 }
 
@@ -51,7 +52,7 @@ impl Studio {
                 }
                 ui.checkbox(&mut dither, "Dither");
                 ui.label(RichText::new(self.project.palette.name.as_str()).color(MUTED));
-                if ui.button("Edit palette →").clicked() {
+                if ui.button("Edit palette").clicked() {
                     self.page = super::Page::Settings;
                 }
             });
@@ -106,14 +107,21 @@ impl Studio {
             ui.label(RichText::new(message).color(MUTED));
         }
         let width = ((ui.available_width() - 13.0) / 2.0).max(170.0);
-        let height = (width * 0.84).clamp(200.0, 435.0);
+        let height = (ui.clip_rect().bottom() - ui.cursor().top() - 170.0)
+            .clamp(145.0, (width * 0.84).clamp(190.0, 365.0));
+        let surface = (self.body_target && !self.rendering)
+            .then(|| self.textures.surface.as_ref().map(|(_, tex)| tex))
+            .flatten();
+        let show_recording =
+            self.session.texture.is_some() && self.session.generation == self.generation;
         let mut guide_delta = 0;
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 widgets::eyebrow(ui, "01   PALETTE TARGET");
-                let (_, area) = widgets::preview(
+                let (_, area) = widgets::preview_over(
                     ui,
                     self.textures.target.as_ref(),
+                    surface,
                     egui::vec2(width, height),
                     "No target yet",
                     egui::Sense::hover(),
@@ -150,18 +158,21 @@ impl Studio {
             ui.vertical(|ui| {
                 widgets::eyebrow(
                     ui,
-                    if self.session.texture.is_some() {
+                    if show_recording {
                         "02   SESSION CANVAS"
                     } else {
                         "02   SIMULATED RESULT"
                     },
                 );
-                widgets::preview(
+                let result = if show_recording {
+                    &self.session.texture
+                } else {
+                    &self.textures.simulated
+                };
+                widgets::preview_over(
                     ui,
-                    self.session
-                        .texture
-                        .as_ref()
-                        .or(self.textures.simulated.as_ref()),
+                    result.as_ref(),
+                    surface,
                     egui::vec2(width, height),
                     "No simulation yet",
                     egui::Sense::hover(),
@@ -219,8 +230,13 @@ impl Studio {
         });
         if let Some(sim) = &self.session.sim {
             let status = sim.status();
+            let label = if show_recording {
+                "Current plan"
+            } else {
+                "Earlier plan"
+            };
             ui.add(egui::ProgressBar::new(status.progress).text(format!(
-                "{} / {} strokes",
+                "{label} · {} / {} strokes",
                 status.completed_strokes, status.total_strokes
             )));
         }
@@ -250,7 +266,7 @@ impl Studio {
                     guide_delta = 1;
                 }
                 ui.label(format!(
-                    "{} / {} · ({}, {}) → ({}, {}) · radius {}",
+                    "{} / {} · ({}, {}) to ({}, {}) · radius {}",
                     index + 1,
                     plan.strokes.len(),
                     stroke.start[0],
@@ -261,7 +277,7 @@ impl Studio {
                 ));
                 ui.colored_label(
                     egui::Color32::from_rgb(stroke.color[0], stroke.color[1], stroke.color[2]),
-                    "■",
+                    "Ink",
                 );
             }
         });
@@ -278,6 +294,7 @@ impl Studio {
         }
         self.session = Session {
             sim: Some(sim),
+            generation: self.generation,
             next_frame: Some(Instant::now()),
             region: if self.body_target {
                 Some(format!("{} view", self.project.view.label()))
@@ -413,7 +430,7 @@ impl Studio {
             && let Some(stroke) = plan.strokes.get(index)
         {
             snapshot.guidance = format!(
-                "Manual step {} · ({}, {}) → ({}, {})",
+                "Manual step {} · ({}, {}) to ({}, {})",
                 index + 1,
                 stroke.start[0],
                 stroke.start[1],

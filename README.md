@@ -6,6 +6,10 @@
 
 A native Windows tattoo design studio for planning artwork intended for Rust. Import an image, refine it with a local palette, position it on a multi-view mannequin, and rehearse the strokes in an independent simulator. No game connection, account, telemetry, or cloud processing.
 
+![WipeInk Body Studio running on Windows with original Last Light artwork](docs/media/body-studio.png)
+
+[Tattoo Designer](docs/media/designer.png) · [Paint Planner](docs/media/paint-planner.png) · [Smart Vision](docs/media/smart-vision.png) · [Native monitor](docs/media/session-monitor.png)
+
 ## Quick start
 
 1. Open `WipeInk.exe`, or build and run `cargo run --locked -p wipeink-app --bin WipeInk`.
@@ -32,6 +36,7 @@ Portable builds are unsigned; Windows SmartScreen may show a warning. Verify dow
 
 - [Usage and keyboard shortcuts](docs/USAGE.md) · [Body Studio](docs/BODY-STUDIO.md) · [Smart Vision](docs/VISION.md)
 - [Research and authorization boundary](docs/RESEARCH.md) · [Compatibility](docs/COMPATIBILITY.md) · [Roadmap](docs/ROADMAP.md)
+- [Verification matrix](docs/VERIFICATION.md) · [Measured performance and synthetic vision accuracy](docs/BENCHMARKS.md)
 - [Architecture decisions](docs/adr) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 The `wipeink-core` crate owns image processing, body charts, stroke planning, simulation, vision, and project formats. `wipeink-app` owns the native desktop UI, independent monitor window, rendering worker, and local UI state. Canvas and music tooling are not included.

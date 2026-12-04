@@ -242,10 +242,11 @@ struct Comparison {
 
 impl VisionPanel {
     /// Returns colors only after an explicit **Apply palette** action.
-    pub(crate) fn show(&mut self, ui: &mut egui::Ui) -> Option<Palette> {
+    pub(crate) fn show(&mut self, ui: &mut egui::Ui, dialog: rfd::FileDialog) -> Option<Palette> {
         self.receive(ui.ctx());
-        ui.heading("Smart Vision");
-        ui.label("Inspect an offline screenshot, correct the swatch and guide positions, then apply the sampled colors to your design.");
+        ui.label(
+            "Use regular swatch grids and correct uncertain positions before applying the palette.",
+        );
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
@@ -255,7 +256,9 @@ impl VisionPanel {
                 .clicked()
             {
                 self.status = None;
-                match Job::start(ui.ctx(), "screenshot import", open_screenshot) {
+                match Job::start(ui.ctx(), "screenshot import", move || {
+                    open_screenshot(dialog)
+                }) {
                     Ok(job) => self.load_job = Some(job),
                     Err(error) => self.status = Some(error),
                 }
@@ -994,7 +997,7 @@ impl VisionPanel {
                 for (i, &[a, b]) in geometry.guides.iter().enumerate() {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(format!(
-                            "G{}  ({:.0}, {:.0}) → ({:.0}, {:.0})",
+                            "G{}  ({:.0}, {:.0}) to ({:.0}, {:.0})",
                             i + 1,
                             a.x,
                             a.y,
@@ -1094,9 +1097,9 @@ fn swatch_marker_color(confidence: f32, change: Option<SwatchChange>, selected: 
     }
 }
 
-fn open_screenshot() -> Result<Option<Loaded>, String> {
-    let source = rfd::FileDialog::new()
-        .set_title("Open offline screenshot")
+fn open_screenshot(dialog: rfd::FileDialog) -> Result<Option<Loaded>, String> {
+    let source = dialog
+        .set_title("WipeInk — Open screenshot")
         .add_filter("Screenshot images", &["png", "jpg", "jpeg", "bmp", "webp"])
         .pick_file();
     source.map(load_screenshot).transpose()

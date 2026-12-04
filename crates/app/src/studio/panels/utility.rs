@@ -122,10 +122,10 @@ impl Studio {
         }
         ui.horizontal_wrapped(|ui| {
             if ui.button("Open tattoo pack").clicked()
-                && let Some(path) = rfd::FileDialog::new().add_filter("Tattoo Pack", &["wipeinkpack"]).pick_file()
+                && let Some(path) = self.dialog.clone().set_title("WipeInk — Open Tattoo Pack").add_filter("Tattoo Pack", &["wipeinkpack"]).pick_file()
             { self.ask_replace(Replace::Pack(path), &ui.ctx().clone()); }
             if ui.add_enabled(!self.project.layers.is_empty(), egui::Button::new("Export current project as pack")).clicked()
-                && let Some(path) = rfd::FileDialog::new().add_filter("Tattoo Pack", &["wipeinkpack"]).set_file_name("Tattoo.wipeinkpack").save_file()
+                && let Some(path) = self.dialog.clone().set_title("WipeInk — Export Tattoo Pack").add_filter("Tattoo Pack", &["wipeinkpack"]).set_file_name("Tattoo.wipeinkpack").save_file()
             {
                 match project::pack_save(&extension(path, "wipeinkpack"), &self.project) {
                     Ok(()) => self.tell("Tattoo Pack exported · Share only art that you have permission to redistribute."),
@@ -248,7 +248,10 @@ impl Studio {
                     palette = art::Palette::default();
                 }
                 if ui.button("Import profile").clicked()
-                    && let Some(path) = rfd::FileDialog::new()
+                    && let Some(path) = self
+                        .dialog
+                        .clone()
+                        .set_title("WipeInk — Import palette")
                         .add_filter("Palette profile", &["json"])
                         .pick_file()
                 {
@@ -266,7 +269,10 @@ impl Studio {
                     }
                 }
                 if ui.button("Export profile").clicked()
-                    && let Some(path) = rfd::FileDialog::new()
+                    && let Some(path) = self
+                        .dialog
+                        .clone()
+                        .set_title("WipeInk — Export palette")
                         .add_filter("Palette profile", &["json"])
                         .set_file_name("Palette.json")
                         .save_file()
@@ -348,7 +354,10 @@ impl Studio {
         widgets::card(ui, |ui| {
             ui.monospace(&report);
             if ui.button("Export redacted report").clicked()
-                && let Some(path) = rfd::FileDialog::new()
+                && let Some(path) = self
+                    .dialog
+                    .clone()
+                    .set_title("WipeInk — Export diagnostics")
                     .add_filter("Text report", &["txt"])
                     .set_file_name("WipeInk-diagnostics.txt")
                     .save_file()

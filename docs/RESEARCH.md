@@ -21,6 +21,10 @@ On [Steam, Rustangelo](https://store.steampowered.com/app/527440/Rustangelo/) is
 
 Facepunch's [Community Update 99, 16 August 2016](https://rust.facepunch.com/news/community-update-99#RustTools), mentions Rustangelo as a community tool and expressly raises the possibility that an anti-hack change could block it. The post does not grant WipeInk permission, establish current written approval for Rustangelo, or show tattoo compatibility. It describes sign painting over a decade before Skin Deep. Neither source supports a claim of endorsement, transferability, or anti-cheat safety for WipeInk.
 
+The Steam documentation lists file/URL import, crop and rotate, dithered palette matching, color batching, and support for multiple sign and frame sizes. It also documents a Windows and windowed/borderless requirement, a one-hour free painting limit, and possible discrepancies between older screenshots and the current editor. These are useful comparisons for import and preview; they do not justify adding a game input backend.
+
+Initial discovery across Steam, GitHub, and Reddit did not identify a verified dedicated Rust tattoo design studio. The [Facepunch Steam Workshop skin guide](https://github.com/Facepunch/RustWorkshop/wiki/Creating-a-skin) is for item skins, not tattoos. Search indexing and recent releases make this a provisional finding, not a priority or exclusivity claim.
+
 ## Local prototype: observations, not validation
 
 A separate Windows prototype reviewed for background used a manually marked rectangular region of interest and a manually located 4-column × 8-row palette grid. Its source comment claimed the palette RGBs were sampled at swatch centers from a screenshot; provenance, color fidelity, and applicability across builds are unverified. It fit artwork into a grid, quantized cells, and consolidated adjacent same-color cells into horizontal row runs grouped by color. It then sent global pointer input. Its own notes explicitly disclaimed confirmed Rust compatibility and Facepunch permission. No game test was inferred from source inspection. No prototype code, palette values, screenshots, or interaction sequence is reproduced here. Geometric fit and run grouping are offline planning concepts, not evidence that the game supports any such plan.
@@ -32,3 +36,7 @@ Use original or appropriately licensed artwork for examples and synthetic body/e
 ## Name review
 
 An initial indexed web query, `site:github.com "WipeInk"`, did not surface an exact repository-name hit in the results reviewed. That is a limited name discovery step, not an exhaustive GitHub search, evidence of availability, or trademark clearance. Before broad publication or registration, review exact and confusingly similar names, unregistered use, relevant goods and services, and territories; sources for a fuller search include the [USPTO](https://tmsearch.uspto.gov/), [UK Intellectual Property Office](https://trademarks.ipo.gov.uk/ipo-tmtext), and [WIPO Global Brand Database](https://www.wipo.int/en/web/global-brand-database). Do not use Facepunch or Rust logos, in-game artwork, or language implying affiliation.
+
+## Technology and dependency licenses
+
+The Windows candidate uses [eframe 0.38](https://crates.io/crates/eframe/0.38.0) with Glow for native monitor transparency and to avoid a separate DXC runtime, [image 0.25.10](https://crates.io/crates/image/0.25.10), and [resvg 0.50](https://crates.io/crates/resvg/0.50.0) with external-image, system-font, and compressed-SVG features disabled. These projects publish MIT / Apache-2.0 choices; actual Windows transitive terms are checked from the lockfile and included in each portable package. The WipeInk code and original assets themselves are private and not licensed under MIT.

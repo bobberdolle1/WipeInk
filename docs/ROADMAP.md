@@ -19,6 +19,14 @@ WipeInk's priority is a reliable standalone tattoo studio. This document describ
 
 Prioritize shortcuts and accessibility, clearer clipping and palette feedback, confidence and manual correction in synthetic vision, project portability, and stability across desktop and monitor layouts. Consider an installer or more supported platforms only when there is a concrete benefit and a way to test each one.
 
+## Possible future creative studios
+
+- **Canvas Studio:** review sign, painting, and frame workflows; reuse artwork, palette, and surface-planning components where they fit.
+- **Music Studio:** consider local MIDI management and arranging after evaluating supported game interfaces and permissions.
+- **Community Hub:** consider opt-in sharing once there is a clear moderation, licensing, and privacy model.
+
+None of these is part of the Tattoo Studio release. Do not add a plugin system or empty UI for them.
+
 ## Out of scope
 
 No game-input dispatch, automation script export, game hooks, anti-cheat interaction, or game screenshot dataset, training, or evaluation. No automatic artwork transfer, exact body mesh or palette claims, or game compatibility promises. Any future discussion of a Facepunch-supported integration or game-derived material would need a new review, the appropriate written authorization, and independently documented evidence. It is not on the standalone release path.
