@@ -2,6 +2,7 @@
 
 pub mod art;
 pub mod body;
+pub mod execution;
 pub mod plan;
 pub mod project;
 pub mod vision;

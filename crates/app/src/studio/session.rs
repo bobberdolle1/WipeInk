@@ -28,9 +28,9 @@ impl Studio {
     pub(super) fn planner(&mut self, ui: &mut Ui) {
         widgets::heading(
             ui,
-            "04 / REHEARSE",
+            "04 / PAINT",
             "Paint Planner",
-            "Compare the palette target with strokes on the independent editor. Nothing interacts with the game.",
+            "Plan opaque brushwork for the native practice editor or rehearse on the software canvas.",
         );
         let mut quality = self.project.quality;
         let mut radius = self.project.custom_radius;
@@ -106,6 +106,8 @@ impl Studio {
         } else if let Some(Err(message)) = self.rendered.as_ref().map(|output| &output.plan) {
             ui.label(RichText::new(message).color(MUTED));
         }
+        #[cfg(windows)]
+        self.desktop_paint_panel(ui);
         let width = ((ui.available_width() - 13.0) / 2.0).max(170.0);
         let height = (ui.clip_rect().bottom() - ui.cursor().top() - 170.0)
             .clamp(145.0, (width * 0.84).clamp(190.0, 365.0));
@@ -183,16 +185,25 @@ impl Studio {
         let state = self.session.sim.as_ref().map(Simulator::state);
         let running = state == Some(SimulatorState::Running);
         let paused = state == Some(SimulatorState::Paused);
+        #[cfg(windows)]
+        let native_busy = self.desktop_paint.busy();
+        #[cfg(not(windows))]
+        let native_busy = false;
         ui.horizontal_wrapped(|ui| {
-            ui.add_enabled_ui(plan.is_some() && !running && !paused, |ui| {
-                if widgets::action(ui, "Start simulator")
-                    .on_hover_text("Run in the independent WipeInk canvas, never in the game")
-                    .clicked()
-                    && let Some(plan) = &plan
-                {
-                    self.start_session(&ctx, Arc::clone(plan));
-                }
-            });
+            ui.add_enabled_ui(
+                plan.is_some() && !running && !paused && !native_busy,
+                |ui| {
+                    if widgets::action(ui, "Rehearse in software")
+                        .on_hover_text(
+                            "Preview the same brush model without desktop mouse messages",
+                        )
+                        .clicked()
+                        && let Some(plan) = &plan
+                    {
+                        self.start_session(&ctx, Arc::clone(plan));
+                    }
+                },
+            );
             if running && ui.button("Pause").clicked() {
                 self.session_action(Action::Pause, &ctx);
             }
@@ -286,7 +297,21 @@ impl Studio {
         }
     }
 
+    #[cfg(windows)]
+    pub(super) fn software_session_busy(&self) -> bool {
+        self.session.sim.as_ref().is_some_and(|sim| {
+            matches!(
+                sim.state(),
+                SimulatorState::Running | SimulatorState::Paused
+            )
+        })
+    }
+
     fn start_session(&mut self, ctx: &egui::Context, plan: Arc<wipeink_core::plan::Plan>) {
+        #[cfg(windows)]
+        if self.desktop_paint.has_closed_run() {
+            self.desktop_paint.reset();
+        }
         let mut sim = Simulator::new(plan);
         sim.set_stroke_latency(Duration::from_millis(self.frame_ms));
         if !sim.start() {
@@ -400,6 +425,10 @@ impl Studio {
 
     pub(super) fn monitor_ui(&mut self, ctx: &egui::Context) {
         if !self.monitor.open {
+            return;
+        }
+        #[cfg(windows)]
+        if self.desktop_monitor(ctx) {
             return;
         }
         let mut snapshot = Snapshot {

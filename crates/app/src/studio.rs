@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod desktop_paint;
 mod panels;
 mod session;
 
@@ -124,6 +126,8 @@ pub(crate) struct Studio {
     vision: VisionPanel,
     monitor: Monitor,
     session: Session,
+    #[cfg(windows)]
+    desktop_paint: desktop_paint::DesktopPaint,
     guide: Option<usize>,
     frame_ms: u64,
     frame_hz: u32,
@@ -163,6 +167,8 @@ impl Studio {
             vision: VisionPanel::default(),
             monitor: Monitor::default(),
             session: Session::default(),
+            #[cfg(windows)]
+            desktop_paint: desktop_paint::DesktopPaint::default(),
             guide: None,
             frame_ms: 0,
             frame_hz: 60,
@@ -443,6 +449,8 @@ impl Studio {
     }
 
     fn ask_replace(&mut self, action: Replace, ctx: &egui::Context) {
+        #[cfg(windows)]
+        self.desktop_paint.pause();
         if self.dirty {
             self.replace = Some(action);
         } else {
@@ -482,6 +490,8 @@ impl Studio {
     fn install(&mut self, project: Project, path: Option<PathBuf>, page: Page) {
         self.stop_session();
         self.session = Session::default();
+        #[cfg(windows)]
+        self.desktop_paint.reset();
         self.project = project;
         self.path = path;
         self.selected = 0;
@@ -650,6 +660,8 @@ impl Studio {
             }
         }
         self.tick_session(ctx);
+        #[cfg(windows)]
+        self.tick_desktop_paint(ctx);
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
@@ -681,6 +693,8 @@ impl Studio {
             }
         }
         if key(Modifiers::NONE, Key::Escape) {
+            #[cfg(windows)]
+            self.stop_desktop_paint();
             self.stop_session();
         }
     }

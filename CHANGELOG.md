@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.1 — private pointer-painting candidate
+
+- Added a separate Windows practice editor that paints from real mouse messages, with palette and brush-size selection, verified or manual calibration, pacing, pause/resume, and emergency stop.
+- Added live canvas, monitored progress, and comparison of the native result against the brush plan. External targeting and Rust painting remain unavailable.
+
 ## 0.1.0 — private release candidate
 
 - Native Windows Tattoo Studio with source editing, perceptual palettes, and editable projects.

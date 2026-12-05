@@ -1,6 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod monitor;
+#[cfg(windows)]
+mod practice;
 mod render;
 mod state;
 mod studio;

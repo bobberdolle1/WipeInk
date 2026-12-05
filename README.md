@@ -4,7 +4,7 @@
 
 **Private release candidate.** Source, binaries, and original artwork are for authorized review only. See [LICENSE](LICENSE).
 
-A native Windows tattoo design studio for planning artwork intended for Rust. Import an image, refine it with a local palette, position it on a multi-view mannequin, and rehearse the strokes in an independent simulator. No game connection, account, telemetry, or cloud processing.
+A native Windows tattoo design and painting tool. Import artwork, choose a palette, place it on a mannequin, and drive real Windows mouse painting inside WipeInk's independent native practice editor. The game destination is not available in this build. No account, telemetry, or cloud processing.
 
 ![WipeInk Body Studio running on Windows with original Last Light artwork](docs/media/body-studio.png)
 
@@ -15,7 +15,7 @@ A native Windows tattoo design studio for planning artwork intended for Rust. Im
 1. Open `WipeInk.exe`, or build and run `cargo run --locked -p wipeink-app --bin WipeInk`.
 2. Import an image or open **Preset Library** to try original sample artwork.
 3. Edit in **Tattoo Designer**, then place and layer it in **Body Studio**.
-4. Open **Paint Planner** to see palette loss, compare the simulated result, start an independent rehearsal, or step through the manual guide.
+4. In **Paint Planner**, choose **Open native practice editor**, **Verify editor alignment**, then **Start pointer painting**. Use **Rehearse in software** for an input-free preview.
 5. Save an editable `.wipeink` project; export a transparent PNG or share a `.wipeinkpack` from the library.
 
 Portable builds are unsigned; Windows SmartScreen may show a warning. Verify downloaded artifacts against `SHA256SUMS.txt` before opening them. See [Compatibility](docs/COMPATIBILITY.md) for what has actually been exercised.
@@ -27,10 +27,10 @@ Portable builds are unsigned; Windows SmartScreen may show a warning. Verify dow
 | Designer | PNG, JPEG, WebP, BMP, and restricted static SVG; clipboard, drag/drop, crop, transform, alpha mask, filters, styles, undo/redo |
 | Body Studio | Original front, rear, left, and right projected charts with region masks, ordered layers, and composition templates |
 | Smart Vision | Local screenshot analysis, editable grid calibration, palette sampling, annotations, and change inspection; no game-specific ML |
-| Paint Planner | Perceptual palette matching, brush-aware stroke plans, manual guide, and sandboxed simulator with native session monitor |
+| Paint Planner | Brush-aware plans, native window-scoped mouse painting, calibration, adaptive pacing, cancellation, live monitor, and independent software rehearsal |
 | Projects | Embedded sources, versioned settings and palettes, portable packs, local recovery, recent projects, and session history |
 
-**A preview is not a game import.** WipeInk does not read or modify the game, generate keyboard or mouse input, bypass moderation, or save game tattoos. Standalone brush shapes and mannequin geometry are not measured Rust behavior. No Facepunch or Easy Anti-Cheat authorization has been granted. WipeInk is an independent project with no affiliation with either.
+**No Rust destination.** The private build sends Win32 mouse messages only to the practice editor window it creates and owns. It has no global mouse injection, arbitrary window selector, game control, game save, or anti-cheat interaction. The practice brush and mannequin are not verified Rust behavior. No Facepunch or Easy Anti-Cheat authorization has been granted.
 
 ## Documentation
 
