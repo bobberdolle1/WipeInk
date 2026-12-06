@@ -4,9 +4,10 @@
 //! textured, perspective-warped, or incomplete grids may require manual sampling.
 //! No application-specific semantics, live capture, or image registration are assumed.
 
+use std::collections::VecDeque;
 use std::path::Path;
 
-use image::RgbaImage;
+use image::{Rgba, RgbaImage};
 
 use crate::art::{self, ArtError, Palette};
 
@@ -223,6 +224,18 @@ impl GridSample {
             .collect::<Option<Vec<_>>>()?;
         Some(Palette { name, colors })
     }
+
+    /// Iterates over swatches that produced a sampled color (skipping empty partial-row slots).
+    pub fn valid_swatches(&self) -> impl Iterator<Item = &Swatch> {
+        self.swatches.iter().filter(|swatch| swatch.color.is_some())
+    }
+
+    /// Collects all sampled colors in row-major order, skipping empty partial-row slots.
+    pub fn available_colors(&self) -> Vec<[u8; 3]> {
+        self.valid_swatches()
+            .filter_map(|swatch| swatch.color)
+            .collect()
+    }
 }
 
 pub fn sample_grid(
@@ -356,20 +369,156 @@ impl Blob {
     }
 }
 
-/// Proposes the best regular row, column, or complete rectangular lattice found in
-/// a bounded analysis raster. Prefers optically flat regions and diverse colors.
+/// Proposes the best regular row, column, or rectangular/partial-last-row lattice
+/// found in a bounded analysis raster. Supports both rectangular and circular swatches.
 pub fn detect_grid(image: &RgbaImage) -> Option<Detection> {
+    detect_grid_with_options(image, 12, 0.62, false)
+}
+
+/// Detects a swatch grid restricted to an optional sub-region of `image`, returning
+/// coordinates in the full `image` frame.
+pub fn detect_swatch_grid(image: &RgbaImage, region: Option<PixelRect>) -> Option<Detection> {
+    let Some(region) = region else {
+        return detect_grid(image);
+    };
+    let full = PixelRect::new(0, 0, image.width(), image.height());
+    let rect = region.intersection(full);
+    if rect.width() < 4 || rect.height() < 4 {
+        return None;
+    }
+    let cropped =
+        image::imageops::crop_imm(image, rect.left, rect.top, rect.width(), rect.height())
+            .to_image();
+    let mut detection = detect_grid_with_options(&cropped, 12, 0.62, false)?;
+    offset_detection(&mut detection, rect.left as f32, rect.top as f32);
+    Some(detection)
+}
+
+#[derive(Clone, Debug)]
+pub struct RustSwatch {
+    pub row: u16,
+    pub column: u16,
+    pub center: Point,
+    pub bounds: PixelRect,
+    pub color: [u8; 3],
+    pub confidence: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct RustPaletteDetection {
+    pub detection: Detection,
+    pub swatches: Vec<RustSwatch>,
+}
+
+impl RustPaletteDetection {
+    /// Converts detected swatches into `external::Swatch` entries in physical screen
+    /// coordinates by adding `client_origin` (`[left, top]` of the captured region).
+    pub fn to_external_swatches(&self, client_origin: [i32; 2]) -> Vec<crate::external::Swatch> {
+        self.swatches
+            .iter()
+            .map(|swatch| crate::external::Swatch {
+                point: [
+                    client_origin[0] + swatch.center.x.round() as i32,
+                    client_origin[1] + swatch.center.y.round() as i32,
+                ],
+                color: swatch.color,
+            })
+            .collect()
+    }
+}
+
+/// Detects the 4-column palette grid (`ЦВЕТ`, typically 4x8 = 32 swatches) in Rust's
+/// right-hand tattoo editor sidebar, falling back to the full screenshot if needed.
+pub fn detect_rust_palette(image: &RgbaImage) -> Option<RustPaletteDetection> {
+    let (w, h) = image.dimensions();
+    if w < 16 || h < 16 {
+        return None;
+    }
+    let detection = if w >= 600 {
+        let sidebar = PixelRect::new(w * 55 / 100, 0, w, h);
+        let cropped = image::imageops::crop_imm(
+            image,
+            sidebar.left,
+            sidebar.top,
+            sidebar.width(),
+            sidebar.height(),
+        )
+        .to_image();
+        detect_grid_with_options(&cropped, 8, 0.62, true)
+            .map(|mut d| {
+                offset_detection(&mut d, sidebar.left as f32, sidebar.top as f32);
+                d
+            })
+            .or_else(|| detect_grid_with_options(image, 8, 0.62, true))?
+    } else {
+        detect_grid_with_options(image, 8, 0.62, true)?
+    };
+
+    let cols = detection.grid.calibration.columns;
+    let swatches = detection
+        .grid
+        .swatches
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, swatch)| {
+            let color = swatch.color?;
+            Some(RustSwatch {
+                row: (idx as u16) / cols,
+                column: (idx as u16) % cols,
+                center: swatch.center,
+                bounds: swatch.bounds,
+                color,
+                confidence: swatch.confidence,
+            })
+        })
+        .collect::<Vec<_>>();
+    if swatches.is_empty() {
+        return None;
+    }
+    Some(RustPaletteDetection {
+        detection,
+        swatches,
+    })
+}
+
+fn offset_detection(detection: &mut Detection, dx: f32, dy: f32) {
+    let ix = dx as u32;
+    let iy = dy as u32;
+    let shift_rect = |r: &mut PixelRect| {
+        r.left += ix;
+        r.right += ix;
+        r.top += iy;
+        r.bottom += iy;
+    };
+    shift_rect(&mut detection.bounds);
+    for corner in &mut detection.grid.calibration.corners {
+        corner.x += dx;
+        corner.y += dy;
+    }
+    for swatch in &mut detection.grid.swatches {
+        swatch.center.x += dx;
+        swatch.center.y += dy;
+        shift_rect(&mut swatch.bounds);
+    }
+}
+
+fn detect_grid_with_options(
+    image: &RgbaImage,
+    delta_limit: u8,
+    min_fill: f32,
+    prefer_rust_layout: bool,
+) -> Option<Detection> {
     let (w, h) = image.dimensions();
     if w < 4 || h < 4 {
         return None;
     }
-    let step = w.max(h).div_ceil(1024);
+    let step = w.max(h).div_ceil(2048);
     let width = w.div_ceil(step) as usize;
     let height = h.div_ceil(step) as usize;
-    let blobs = find_blobs(image, width, height, step);
+    let blobs = find_blobs_with_options(image, width, height, step, delta_limit, min_fill);
     let bins = SpatialBins::new(&blobs, [w, h], step);
     let mut proposals: Vec<_> = (0..blobs.len())
-        .filter_map(|seed| bins.propose(seed))
+        .filter_map(|seed| bins.propose(seed, prefer_rust_layout))
         .collect();
     proposals.sort_unstable_by(|a, b| {
         b.score
@@ -389,35 +538,60 @@ pub fn detect_grid(image: &RgbaImage) -> Option<Detection> {
     let mut corners = [Point::default(); 4];
     let size = [w, h];
     let lattice = best.lattice;
+    let seed_blob = blobs[lattice.seed];
     for row in 0..best.rows {
         for column in 0..best.columns {
-            let index = bins.cell(lattice, row, column)?;
-            let blob = blobs[index];
+            let maybe_index = best.grid[usize::from(row)][usize::from(column)];
+            let (center, swatch) = if let Some(index) = maybe_index {
+                let blob = blobs[index];
+                let bounds = patch_bounds(
+                    blob.center,
+                    (blob.width * 0.22) as i32,
+                    (blob.height * 0.22) as i32,
+                    size,
+                );
+                let mut sample = sample_patch(image, blob.center, bounds);
+                sample.bounds = blob.bounds;
+                (blob.center, sample)
+            } else {
+                let center = Point::new(
+                    (seed_blob.center.x + f32::from(column) * lattice.dx)
+                        .clamp(0.0, (w - 1) as f32),
+                    (seed_blob.center.y + f32::from(row) * lattice.dy).clamp(0.0, (h - 1) as f32),
+                );
+                let bounds = patch_bounds(center, 0, 0, size);
+                (
+                    center,
+                    Swatch {
+                        center,
+                        bounds,
+                        color: None,
+                        confidence: 0.0,
+                    },
+                )
+            };
             if row == 0 && column == 0 {
-                corners[0] = blob.center;
+                corners[0] = center;
             }
             if row == 0 && column == best.columns - 1 {
-                corners[1] = blob.center;
+                corners[1] = center;
             }
             if row == best.rows - 1 && column == best.columns - 1 {
-                corners[2] = blob.center;
+                corners[2] = center;
             }
             if row == best.rows - 1 && column == 0 {
-                corners[3] = blob.center;
+                corners[3] = center;
             }
-            let bounds = patch_bounds(
-                blob.center,
-                (blob.width * 0.22) as i32,
-                (blob.height * 0.22) as i32,
-                size,
-            );
-            let mut sample = sample_patch(image, blob.center, bounds);
-            sample.bounds = blob.bounds;
-            swatches.push(sample);
+            swatches.push(swatch);
         }
     }
-    let consistency =
-        swatches.iter().map(|cell| cell.confidence).sum::<f32>() / swatches.len() as f32;
+    let valid_count = swatches.iter().filter(|c| c.color.is_some()).count().max(1);
+    let consistency = swatches
+        .iter()
+        .filter(|c| c.color.is_some())
+        .map(|cell| cell.confidence)
+        .sum::<f32>()
+        / valid_count as f32;
     Some(Detection {
         grid: GridSample {
             calibration: GridCalibration {
@@ -428,12 +602,20 @@ pub fn detect_grid(image: &RgbaImage) -> Option<Detection> {
             swatches,
         },
         bounds: best.bounds,
-        confidence: best.score * (0.7 + 0.3 * consistency) * if ambiguous { 0.76 } else { 1.0 },
+        confidence: (best.score * (0.7 + 0.3 * consistency) * if ambiguous { 0.76 } else { 1.0 })
+            .min(1.0),
         ambiguous,
     })
 }
 
-fn find_blobs(image: &RgbaImage, width: usize, height: usize, step: u32) -> Vec<Blob> {
+fn find_blobs_with_options(
+    image: &RgbaImage,
+    width: usize,
+    height: usize,
+    step: u32,
+    delta_limit: u8,
+    min_fill: f32,
+) -> Vec<Blob> {
     let (w, h) = image.dimensions();
     let sample = |index: usize| {
         let x = (index % width) as u32 * step;
@@ -445,6 +627,7 @@ fn find_blobs(image: &RgbaImage, width: usize, height: usize, step: u32) -> Vec<
     let mut seen = vec![false; width * height];
     let mut stack = Vec::new();
     let mut blobs = Vec::new();
+    let min_cells = if step > 1 { 3 } else { 4 };
     for root in 0..seen.len() {
         if seen[root] {
             continue;
@@ -467,7 +650,7 @@ fn find_blobs(image: &RgbaImage, width: usize, height: usize, step: u32) -> Vec<
             let mut enqueue = |next: usize| {
                 if !seen[next] {
                     let pixel = sample(next);
-                    if pixel[3] >= MIN_ALPHA && rgb_delta(rgb(seed), rgb(pixel)) <= 12 {
+                    if pixel[3] >= MIN_ALPHA && rgb_delta(rgb(seed), rgb(pixel)) <= delta_limit {
                         seen[next] = true;
                         stack.push(next);
                     }
@@ -488,7 +671,8 @@ fn find_blobs(image: &RgbaImage, width: usize, height: usize, step: u32) -> Vec<
         }
         let (cw, ch) = (x1 - x0 + 1, y1 - y0 + 1);
         let fill = n as f32 / (cw * ch) as f32;
-        if cw < 4 || ch < 4 || cw * 2 > width || ch * 2 > height || fill < 0.83 {
+        if cw < min_cells || ch < min_cells || cw * 2 > width || ch * 2 > height || fill < min_fill
+        {
             continue;
         }
         let bounds = PixelRect::new(
@@ -497,6 +681,9 @@ fn find_blobs(image: &RgbaImage, width: usize, height: usize, step: u32) -> Vec<
             ((x1 + 1) as u32 * step).min(w),
             ((y1 + 1) as u32 * step).min(h),
         );
+        if bounds.width() < 4 || bounds.height() < 4 {
+            continue;
+        }
         let center = bounds.center();
         blobs.push(Blob {
             bounds,
@@ -544,6 +731,7 @@ struct Proposal {
     lattice: Lattice,
     rows: u16,
     columns: u16,
+    grid: [[Option<usize>; MAX_GRID_SIDE as usize]; MAX_GRID_SIDE as usize],
     bounds: PixelRect,
     score: f32,
 }
@@ -673,7 +861,7 @@ impl<'a> SpatialBins<'a> {
             })
     }
 
-    fn propose(&self, seed: usize) -> Option<Proposal> {
+    fn propose(&self, seed: usize, prefer_rust_layout: bool) -> Option<Proposal> {
         let lattice = Lattice {
             seed,
             dx: self.pitch(seed, true),
@@ -681,29 +869,58 @@ impl<'a> SpatialBins<'a> {
         };
         let max_columns = if lattice.dx == 0.0 { 1 } else { MAX_GRID_SIDE };
         let max_rows = if lattice.dy == 0.0 { 1 } else { MAX_GRID_SIDE };
-        let mut grid = [[0; MAX_GRID_SIDE as usize]; MAX_GRID_SIDE as usize];
+        let mut grid = [[None; MAX_GRID_SIDE as usize]; MAX_GRID_SIDE as usize];
         let mut best = None;
         let mut columns = max_columns;
         for row in 0..max_rows {
-            columns = (0..columns)
+            let prefix = (0..columns)
                 .take_while(|&column| {
                     if let Some(id) = self.cell(lattice, row, column) {
-                        grid[usize::from(row)][usize::from(column)] = id;
+                        grid[usize::from(row)][usize::from(column)] = Some(id);
                         true
                     } else {
                         false
                     }
                 })
                 .count() as u16;
-            if columns == 0 {
+            if prefix == 0 {
                 break;
             }
             let rows = row + 1;
+            if row > 0 && prefix < columns {
+                // Score a partial bottom row under the established column count, then also
+                // shrink to the contiguous prefix so a single stray neighbor on row 0 cannot
+                // break a complete narrower grid below it.
+                let capped = (MAX_GRID_CELLS / usize::from(rows)) as u16;
+                let partial_cols = columns.min(capped);
+                for col in prefix..partial_cols {
+                    grid[usize::from(row)][usize::from(col)] = self.cell(lattice, row, col);
+                }
+                self.score(
+                    lattice,
+                    &grid,
+                    rows,
+                    partial_cols,
+                    prefer_rust_layout,
+                    &mut best,
+                );
+                for col in prefix..partial_cols {
+                    grid[usize::from(row)][usize::from(col)] = None;
+                }
+            }
+            columns = prefix;
             let capped = (MAX_GRID_CELLS / usize::from(rows)) as u16;
-            let columns = columns.min(capped);
-            self.score(lattice, &grid, rows, columns, &mut best);
-            if rows >= 3 && columns > 1 {
-                self.score(lattice, &grid, rows, 1, &mut best);
+            let scored_cols = columns.min(capped);
+            self.score(
+                lattice,
+                &grid,
+                rows,
+                scored_cols,
+                prefer_rust_layout,
+                &mut best,
+            );
+            if rows >= 3 && scored_cols > 1 {
+                self.score(lattice, &grid, rows, 1, prefer_rust_layout, &mut best);
             }
         }
         best
@@ -712,15 +929,13 @@ impl<'a> SpatialBins<'a> {
     fn score(
         &self,
         lattice: Lattice,
-        grid: &[[usize; MAX_GRID_SIDE as usize]; MAX_GRID_SIDE as usize],
+        grid: &[[Option<usize>; MAX_GRID_SIDE as usize]; MAX_GRID_SIDE as usize],
         rows: u16,
         columns: u16,
+        prefer_rust_layout: bool,
         best: &mut Option<Proposal>,
     ) {
-        let n = usize::from(rows) * usize::from(columns);
-        if n < 3 {
-            return;
-        }
+        let mut present = 0_usize;
         let seed = self.blobs[lattice.seed];
         let mut bounds = seed.bounds;
         let mut alignment = 0.0;
@@ -730,7 +945,11 @@ impl<'a> SpatialBins<'a> {
         let mut unique = 0;
         let error = |delta: f32| (delta.abs() - (self.sample_step - 1.0)).max(0.0);
         for (r, row) in grid[..usize::from(rows)].iter().enumerate() {
-            for (c, &id) in row[..usize::from(columns)].iter().enumerate() {
+            for (c, cell) in row[..usize::from(columns)].iter().enumerate() {
+                let Some(id) = *cell else {
+                    continue;
+                };
+                present += 1;
                 let b = self.blobs[id];
                 let x_error =
                     error(b.center.x - seed.center.x - c as f32 * lattice.dx) / seed.width;
@@ -755,28 +974,39 @@ impl<'a> SpatialBins<'a> {
                 }
             }
         }
-        if unique < 2 {
+        if present < 3 || unique < 2 {
             return;
         }
-        let n = n as f32;
+        let n = present as f32;
+        let capacity = (usize::from(rows) * usize::from(columns)) as f32;
+        let coverage_ratio = n / capacity;
         let diversity = 0.65 * ((unique - 1) as f32 / 5.0).min(1.0)
             + 0.35 * (2.0 * chromatic as f32 / n).min(1.0);
         let dimension = if rows > 1 && columns > 1 { 1.0 } else { 0.5 };
         let count_support = 0.12 * (n / 10.0).min(1.0) + 0.08 * (n / 32.0).min(1.0);
-        let score = 0.32 * alignment / n
+        let rust_bonus = if prefer_rust_layout && columns == 4 && rows >= 2 {
+            0.05
+        } else {
+            0.0
+        };
+        let score = (0.32 * alignment / n
             + 0.14 * fullness / n
             + count_support
             + 0.24 * diversity
-            + 0.10 * dimension;
+            + 0.10 * dimension)
+            * (0.96 + 0.04 * coverage_ratio)
+            + rust_bonus;
         if best.as_ref().is_none_or(|old| {
             score > old.score
-                || (score == old.score && n as u32 > u32::from(old.rows) * u32::from(old.columns))
+                || (score == old.score
+                    && present as u32 > u32::from(old.rows) * u32::from(old.columns))
         }) {
             *best = Some(Proposal {
                 seed: lattice.seed,
                 lattice,
                 rows,
                 columns,
+                grid: *grid,
                 bounds,
                 score,
             });
@@ -826,6 +1056,45 @@ pub struct Mask {
     pub bounds: PixelRect,
     pub size: [u32; 2],
     pub marked: Vec<bool>,
+}
+
+impl Mask {
+    /// Samples the mask at normalized `[0.0, 1.0]` coordinates across `self.bounds`.
+    pub fn at_normalized(&self, u: f32, v: f32) -> bool {
+        let [w, h] = self.size;
+        if w == 0 || h == 0 || !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+            return false;
+        }
+        let x = ((u * w as f32).floor() as u32).min(w - 1);
+        let y = ((v * h as f32).floor() as u32).min(h - 1);
+        self.marked
+            .get((y * w + x) as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Samples the mask at an integer screenshot pixel coordinate inside `self.bounds`.
+    pub fn at_screen(&self, point: [i32; 2]) -> bool {
+        if point[0] < 0 || point[1] < 0 {
+            return false;
+        }
+        let (px, py) = (point[0] as u32, point[1] as u32);
+        if px < self.bounds.left
+            || px >= self.bounds.right
+            || py < self.bounds.top
+            || py >= self.bounds.bottom
+        {
+            return false;
+        }
+        let w = self.bounds.width();
+        let h = self.bounds.height();
+        if w == 0 || h == 0 {
+            return false;
+        }
+        let u = (px - self.bounds.left) as f32 / w as f32;
+        let v = (py - self.bounds.top) as f32 / h as f32;
+        self.at_normalized(u, v)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -980,6 +1249,898 @@ pub fn highlight_color(image: &RgbaImage, color: [u8; 3], tolerance: u8) -> Mask
         bounds,
         size,
         marked,
+    }
+}
+
+/// Detected horizontal brush-size slider (`РАЗМЕР`) in Rust's tattoo editor sidebar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BrushSliderDetection {
+    pub bounds: PixelRect,
+    pub track_start: Point,
+    pub track_end: Point,
+    pub fill_bounds: PixelRect,
+    pub current_ratio: f32,
+    pub confidence: f32,
+}
+
+impl BrushSliderDetection {
+    /// Returns the clickable/draggable track center for `ratio` clamped to `[0.0, 1.0]`.
+    pub fn point_for_ratio(&self, ratio: f32) -> Point {
+        self.track_start.lerp(self.track_end, ratio.clamp(0.0, 1.0))
+    }
+}
+
+fn is_slider_green(px: [u8; 4]) -> bool {
+    px[3] >= MIN_ALPHA
+        && px[1] >= 65
+        && i16::from(px[1]) - i16::from(px[0]) >= 12
+        && i16::from(px[1]) - i16::from(px[2]) >= 18
+}
+
+/// Locates the topmost green horizontal slider track (`РАЗМЕР`, brush size) in the
+/// right sidebar (or full image if narrow), preferring wide slider tracks with stacked
+/// sibling sliders below them (`РАЗМЕР` / `ИНТЕРВАЛ` / `ПРОЗРАЧНОСТЬ`).
+pub fn detect_brush_slider(image: &RgbaImage) -> Option<BrushSliderDetection> {
+    let (w, h) = image.dimensions();
+    let min_track_w = (w / 14).max(75);
+    if w < min_track_w || h < 16 {
+        return None;
+    }
+    let search_left = if w >= 600 { w * 55 / 100 } else { 0 };
+    let search_right = w;
+    let search_bottom = detect_rust_palette(image)
+        .map(|p| p.detection.bounds.top.min(h))
+        .unwrap_or_else(|| if h < 300 { h } else { h * 45 / 100 });
+    if search_bottom < 8 {
+        return None;
+    }
+
+    #[derive(Clone, Copy)]
+    struct GreenRun {
+        y: u32,
+        left: u32,
+        right: u32,
+    }
+    let mut row_runs: Vec<GreenRun> = Vec::new();
+    for y in 0..search_bottom {
+        let mut x = search_left;
+        while x < search_right {
+            if !is_slider_green(image.get_pixel(x, y).0) {
+                x += 1;
+                continue;
+            }
+            let left = x;
+            let mut right = x + 1;
+            let mut gap = 0;
+            x += 1;
+            while x < search_right {
+                if is_slider_green(image.get_pixel(x, y).0) {
+                    right = x + 1;
+                    gap = 0;
+                } else {
+                    gap += 1;
+                    if gap > 1 {
+                        break;
+                    }
+                }
+                x += 1;
+            }
+            if right - left >= 2 {
+                row_runs.push(GreenRun { y, left, right });
+            }
+        }
+    }
+
+    // Group vertically contiguous horizontal green runs into bar candidates.
+    let mut used = vec![false; row_runs.len()];
+    let mut candidates: Vec<BrushSliderDetection> = Vec::new();
+    for i in 0..row_runs.len() {
+        if used[i] {
+            continue;
+        }
+        used[i] = true;
+        let first = row_runs[i];
+        let mut left = first.left;
+        let mut right = first.right;
+        let mut top = first.y;
+        let mut bottom = first.y + 1;
+        let mut green_pixels = first.right - first.left;
+        for (j, run) in row_runs.iter().enumerate().skip(i + 1) {
+            if used[j] {
+                continue;
+            }
+            if run.y > bottom {
+                break;
+            }
+            if run.y < top + 1 {
+                continue;
+            }
+            let overlap = run.right.min(right) > run.left.max(left);
+            if overlap {
+                used[j] = true;
+                left = left.min(run.left);
+                right = right.max(run.right);
+                top = top.min(run.y);
+                bottom = bottom.max(run.y + 1);
+                green_pixels += run.right - run.left;
+            }
+        }
+        let bar_h = bottom - top;
+        let bar_w = right - left;
+        let fill = green_pixels as f32 / (bar_h * bar_w) as f32;
+        if !(6..=44).contains(&bar_h) || bar_w < 2 || fill < 0.55 {
+            continue;
+        }
+
+        // Measure ambient sidebar background above/below the bar so we can trace the dark
+        // inactive portion of the horizontal slider track to the right of the green fill.
+        let surround_right = (left + 64).min(search_right).max(right);
+        let bg_color = sample_vertical_surround(image, left, surround_right, top, bottom);
+        let mid_top = top + bar_h / 4;
+        let mid_bot = (bottom - bar_h / 4).max(mid_top + 1);
+        let mut track_right = right;
+        let mut track_ref: Option<[u8; 3]> = None;
+        let mut knob_skip = 0_u32;
+        for tx in right..search_right {
+            let col = median_column_rgb(image, tx, mid_top, mid_bot);
+            let near_bg = bg_color.is_some_and(|bg| rgb_delta(col, bg) <= 8);
+            if near_bg {
+                break;
+            }
+            if let Some(ref_rgb) = track_ref {
+                if rgb_delta(col, ref_rgb) <= 18 {
+                    track_right = tx + 1;
+                } else {
+                    break;
+                }
+            } else {
+                // Allow a short thumb/knob (<= 14 px) immediately after the green fill.
+                let is_bright_knob = knob_skip < 14
+                    && (col[0] > 110 && col[1] > 110 && col[2] > 110)
+                    && tx - right < 14;
+                if is_bright_knob {
+                    knob_skip += 1;
+                    track_right = tx + 1;
+                } else {
+                    track_ref = Some(col);
+                    track_right = tx + 1;
+                }
+            }
+        }
+        let track_w = track_right - left;
+        if track_w < min_track_w || (track_w as f32 / bar_h as f32) < 4.0 {
+            continue;
+        }
+        let bounds = PixelRect::new(left, top, track_right, bottom);
+        let fill_bounds = PixelRect::new(left, top, right, bottom);
+        let y_mid = top as f32 + bar_h as f32 * 0.5;
+        let pad = (bar_h as f32 * 0.25).clamp(1.0, 4.0);
+        let track_start = Point::new(left as f32 + pad, y_mid);
+        let track_end = Point::new((track_right as f32 - pad).max(track_start.x), y_mid);
+        let current_ratio = ((right - left) as f32 / track_w as f32).clamp(0.0, 1.0);
+        let aspect = (track_w as f32 / bar_h as f32).min(20.0) / 20.0;
+        let confidence = (0.65 * fill.min(1.0) + 0.35 * aspect).clamp(0.0, 1.0);
+        candidates.push(BrushSliderDetection {
+            bounds,
+            track_start,
+            track_end,
+            fill_bounds,
+            current_ratio,
+            confidence,
+        });
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    candidates.sort_by_key(|c| (c.bounds.top, c.bounds.left));
+    let n = candidates.len();
+    let mut chain_below = vec![0_usize; n];
+    for i in (0..n).rev() {
+        let mut best_next = 0;
+        for j in (i + 1)..n {
+            if is_stacked_slider_pair(&candidates[i], &candidates[j], h) {
+                best_next = best_next.max(1 + chain_below[j]);
+            }
+        }
+        chain_below[i] = best_next;
+    }
+
+    let mut best_idx = 0;
+    let mut best_score = f32::NEG_INFINITY;
+    for (i, cand) in candidates.iter().enumerate() {
+        let track_w = cand.bounds.width() as f32;
+        let bar_h = cand.bounds.height() as f32;
+        let aspect = (track_w / bar_h).min(20.0) / 20.0;
+        let width_score = (track_w / (w as f32 * 0.14).max(150.0)).min(1.0);
+        let stack_bonus = (chain_below[i].min(3) as f32) * 0.50;
+        let score = stack_bonus + 0.45 * cand.confidence + 0.35 * aspect + 0.20 * width_score;
+        if score > best_score {
+            best_score = score;
+            best_idx = i;
+        }
+    }
+
+    let mut winner = candidates.swap_remove(best_idx);
+    winner.confidence = (winner.confidence + 0.10 * chain_below[best_idx].min(2) as f32).min(1.0);
+    Some(winner)
+}
+
+fn is_stacked_slider_pair(
+    upper: &BrushSliderDetection,
+    lower: &BrushSliderDetection,
+    image_height: u32,
+) -> bool {
+    if lower.bounds.top <= upper.bounds.bottom {
+        return false;
+    }
+    let dy = lower.bounds.top - upper.bounds.bottom;
+    let max_dy = (upper.bounds.height() * 10).max(image_height / 8).max(40);
+    if dy < 4 || dy > max_dy {
+        return false;
+    }
+    let max_dx = (upper.bounds.width() / 5).max(24);
+    if upper.bounds.left.abs_diff(lower.bounds.left) > max_dx {
+        return false;
+    }
+    let w_min = upper.bounds.width().min(lower.bounds.width()) as f32;
+    let w_max = upper.bounds.width().max(lower.bounds.width()) as f32;
+    if w_min / w_max < 0.60 {
+        return false;
+    }
+    let h_min = upper.bounds.height().min(lower.bounds.height()) as f32;
+    let h_max = upper.bounds.height().max(lower.bounds.height()) as f32;
+    h_min / h_max >= 0.55
+}
+
+fn sample_vertical_surround(
+    image: &RgbaImage,
+    left: u32,
+    right: u32,
+    top: u32,
+    bottom: u32,
+) -> Option<[u8; 3]> {
+    let mut rs = Vec::new();
+    let mut gs = Vec::new();
+    let mut bs = Vec::new();
+    let x1 = right.min(left + 32);
+    for dy in 3..=6 {
+        if let Some(y) = top.checked_sub(dy) {
+            for x in left..x1 {
+                let p = image.get_pixel(x, y).0;
+                if p[3] >= MIN_ALPHA {
+                    rs.push(p[0]);
+                    gs.push(p[1]);
+                    bs.push(p[2]);
+                }
+            }
+        }
+        let y_below = bottom + dy - 1;
+        if y_below < image.height() {
+            for x in left..x1 {
+                let p = image.get_pixel(x, y_below).0;
+                if p[3] >= MIN_ALPHA {
+                    rs.push(p[0]);
+                    gs.push(p[1]);
+                    bs.push(p[2]);
+                }
+            }
+        }
+    }
+    if rs.is_empty() {
+        return None;
+    }
+    let mid = rs.len() / 2;
+    Some([
+        *rs.select_nth_unstable(mid).1,
+        *gs.select_nth_unstable(mid).1,
+        *bs.select_nth_unstable(mid).1,
+    ])
+}
+
+fn median_column_rgb(image: &RgbaImage, x: u32, y0: u32, y1: u32) -> [u8; 3] {
+    let mut rs = Vec::with_capacity((y1 - y0) as usize);
+    let mut gs = Vec::with_capacity((y1 - y0) as usize);
+    let mut bs = Vec::with_capacity((y1 - y0) as usize);
+    for y in y0..y1 {
+        let p = image.get_pixel(x, y).0;
+        rs.push(p[0]);
+        gs.push(p[1]);
+        bs.push(p[2]);
+    }
+    let mid = rs.len() / 2;
+    [
+        *rs.select_nth_unstable(mid).1,
+        *gs.select_nth_unstable(mid).1,
+        *bs.select_nth_unstable(mid).1,
+    ]
+}
+
+/// Segments the foreground character body from the dark studio backdrop inside `rect`
+/// using perimeter background color estimation and flood-fill subtraction.
+pub fn extract_body_mask(image: &RgbaImage, rect: PixelRect) -> Mask {
+    let full = PixelRect::new(0, 0, image.width(), image.height());
+    let bounds = rect.intersection(full);
+    let size = reduced_size(bounds, 1024);
+    let [w, h] = size;
+    if w == 0 || h == 0 {
+        return Mask {
+            bounds,
+            size: [0, 0],
+            marked: Vec::new(),
+        };
+    }
+    let (wu, hu) = (w as usize, h as usize);
+    let mut pixels = Vec::with_capacity(wu * hu);
+    for y in 0..h {
+        for x in 0..w {
+            pixels.push(at_fraction(image, bounds, [x, y], size));
+        }
+    }
+
+    // Estimate studio backdrop color from the perimeter of `bounds`.
+    let perimeter = (0..wu)
+        .chain((0..hu).map(|y| y * wu + wu - 1))
+        .chain((0..wu).map(|x| (hu - 1) * wu + x))
+        .chain((0..hu).map(|y| y * wu));
+    let mut bins = [(0_u32, [0_u8; 3]); 4096];
+    let mut opaque = 0_u32;
+    for idx in perimeter.clone() {
+        let p = pixels[idx];
+        if p[3] >= 128 {
+            let key = (usize::from(p[0] >> 4) << 8)
+                | (usize::from(p[1] >> 4) << 4)
+                | usize::from(p[2] >> 4);
+            bins[key].0 += 1;
+            bins[key].1 = [p[0], p[1], p[2]];
+            opaque += 1;
+        }
+    }
+    let (bin_count, coarse_bg) = bins.into_iter().max_by_key(|b| b.0).unwrap_or((0, [0; 3]));
+    if bin_count == 0 || opaque == 0 {
+        return Mask {
+            bounds,
+            size,
+            marked: pixels.iter().map(|p| p[3] >= 128).collect(),
+        };
+    }
+
+    // Refine backdrop color with median of perimeter pixels close to the mode, and
+    // measure backdrop variation across the studio border.
+    let mut near_r = Vec::new();
+    let mut near_g = Vec::new();
+    let mut near_b = Vec::new();
+    for idx in perimeter.clone() {
+        let p = pixels[idx];
+        if p[3] >= 128 && rgb_delta([p[0], p[1], p[2]], coarse_bg) <= 28 {
+            near_r.push(p[0]);
+            near_g.push(p[1]);
+            near_b.push(p[2]);
+        }
+    }
+    let bg = if near_r.is_empty() {
+        coarse_bg
+    } else {
+        let mid = near_r.len() / 2;
+        [
+            *near_r.select_nth_unstable(mid).1,
+            *near_g.select_nth_unstable(mid).1,
+            *near_b.select_nth_unstable(mid).1,
+        ]
+    };
+
+    let mut deltas: Vec<f32> = near_r
+        .iter()
+        .zip(&near_g)
+        .zip(&near_b)
+        .map(|((&r, &g), &b)| euclid_rgb([r, g, b], bg))
+        .collect();
+    let spread = if deltas.is_empty() {
+        8.0
+    } else {
+        let idx = (deltas.len() * 9 / 10).min(deltas.len() - 1);
+        *deltas.select_nth_unstable_by(idx, f32::total_cmp).1
+    };
+    let threshold = (spread * 2.5).clamp(24.0, 46.0);
+
+    let mut is_bg = vec![false; wu * hu];
+    let mut queue = VecDeque::new();
+    let mut visit = |idx: usize, queue: &mut VecDeque<usize>| {
+        if is_bg[idx] {
+            return;
+        }
+        let p = pixels[idx];
+        if p[3] < 128 || euclid_rgb([p[0], p[1], p[2]], bg) <= threshold {
+            is_bg[idx] = true;
+            queue.push_back(idx);
+        }
+    };
+    for idx in perimeter {
+        visit(idx, &mut queue);
+    }
+    while let Some(idx) = queue.pop_front() {
+        let x = idx % wu;
+        let y = idx / wu;
+        if x > 0 {
+            visit(idx - 1, &mut queue);
+        }
+        if x + 1 < wu {
+            visit(idx + 1, &mut queue);
+        }
+        if y > 0 {
+            visit(idx - wu, &mut queue);
+        }
+        if y + 1 < hu {
+            visit(idx + wu, &mut queue);
+        }
+    }
+
+    let mut marked: Vec<bool> = is_bg.into_iter().map(|b| !b).collect();
+    remove_tiny_foreground_specks(&mut marked, wu, hu, 16);
+    Mask {
+        bounds,
+        size,
+        marked,
+    }
+}
+
+fn euclid_rgb(a: [u8; 3], b: [u8; 3]) -> f32 {
+    let dr = f32::from(a[0]) - f32::from(b[0]);
+    let dg = f32::from(a[1]) - f32::from(b[1]);
+    let db = f32::from(a[2]) - f32::from(b[2]);
+    (dr * dr + dg * dg + db * db).sqrt()
+}
+
+fn remove_tiny_foreground_specks(
+    marked: &mut [bool],
+    width: usize,
+    height: usize,
+    min_area: usize,
+) {
+    let mut seen = vec![false; marked.len()];
+    let mut stack = Vec::new();
+    let mut component = Vec::new();
+    let mut has_large = false;
+    let mut tiny_components: Vec<Vec<usize>> = Vec::new();
+    for root in 0..marked.len() {
+        if !marked[root] || seen[root] {
+            continue;
+        }
+        seen[root] = true;
+        stack.push(root);
+        component.clear();
+        while let Some(idx) = stack.pop() {
+            component.push(idx);
+            let x = idx % width;
+            let y = idx / width;
+            for next in [
+                x.checked_sub(1).map(|nx| y * width + nx),
+                (x + 1 < width).then_some(y * width + x + 1),
+                y.checked_sub(1).map(|ny| ny * width + x),
+                (y + 1 < height).then_some((y + 1) * width + x),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if marked[next] && !seen[next] {
+                    seen[next] = true;
+                    stack.push(next);
+                }
+            }
+        }
+        if component.len() >= min_area {
+            has_large = true;
+        } else {
+            tiny_components.push(component.clone());
+        }
+    }
+    if has_large {
+        for comp in tiny_components {
+            for idx in comp {
+                marked[idx] = false;
+            }
+        }
+    }
+}
+
+/// Target region on a detected character silhouette for automatic placement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyZone {
+    Torso,
+    FullBody,
+    Head,
+    Shoulder,
+}
+
+/// Suggests a tight chest / upper-torso placement `PixelRect` within the left character
+/// viewport (`0..sidebar_x.unwrap_or(image.width() * 72 / 100)`), skipping the head/face
+/// at the top of tall silhouettes and falling back to the tight silhouette bounding box
+/// when the detected foreground region is small.
+pub fn suggest_body_placement(image: &RgbaImage, sidebar_x: Option<u32>) -> Option<PixelRect> {
+    suggest_zone_placement(image, sidebar_x, BodyZone::Torso)
+}
+
+/// Suggests a placement `PixelRect` for the requested [`BodyZone`] within the left character
+/// viewport (`0..sidebar_x.unwrap_or(image.width() * 72 / 100)`).
+pub fn suggest_zone_placement(
+    image: &RgbaImage,
+    sidebar_x: Option<u32>,
+    zone: BodyZone,
+) -> Option<PixelRect> {
+    let (w, h) = image.dimensions();
+    if w < 16 || h < 16 {
+        return None;
+    }
+    let vp_right = sidebar_x.unwrap_or(w * 72 / 100).min(w);
+    if vp_right < 16 {
+        return None;
+    }
+    let viewport = PixelRect::new(0, 0, vp_right, h);
+    let mask = extract_body_mask(image, viewport);
+    let [mw, mh] = mask.size;
+    if mw == 0 || mh == 0 {
+        return None;
+    }
+    let (mwu, mhu) = (mw as usize, mh as usize);
+
+    // Collect connected foreground components so small corner UI artifacts do not
+    // distort the character silhouette bounds.
+    let mut seen = vec![false; mask.marked.len()];
+    let mut stack = Vec::new();
+    let mut components: Vec<(Vec<usize>, usize, usize)> = Vec::new();
+    for root in 0..mask.marked.len() {
+        if !mask.marked[root] || seen[root] {
+            continue;
+        }
+        seen[root] = true;
+        stack.push(root);
+        let mut cells = Vec::new();
+        let mut x_min = root % mwu;
+        let mut x_max = x_min;
+        while let Some(idx) = stack.pop() {
+            cells.push(idx);
+            let x = idx % mwu;
+            let y = idx / mwu;
+            x_min = x_min.min(x);
+            x_max = x_max.max(x);
+            for next in [
+                x.checked_sub(1).map(|nx| y * mwu + nx),
+                (x + 1 < mwu).then_some(y * mwu + x + 1),
+                y.checked_sub(1).map(|ny| ny * mwu + x),
+                (y + 1 < mhu).then_some((y + 1) * mwu + x),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if mask.marked[next] && !seen[next] {
+                    seen[next] = true;
+                    stack.push(next);
+                }
+            }
+        }
+        components.push((cells, x_min, x_max));
+    }
+
+    let main_idx = components
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, (cells, _, _))| cells.len())
+        .map(|(idx, _)| idx)?;
+    let main_len = components[main_idx].0.len();
+    if main_len < 4 {
+        return None;
+    }
+    let main_x_min = components[main_idx].1;
+    let main_x_max = components[main_idx].2;
+
+    let mut body_marked = vec![false; mwu * mhu];
+    let (mut sil_x0, mut sil_y0) = (mwu, mhu);
+    let (mut sil_x1, mut sil_y1) = (0_usize, 0_usize);
+    for (idx, (cells, x_min, x_max)) in components.iter().enumerate() {
+        let mid_x = (x_min + x_max) / 2;
+        let aligned_secondary =
+            cells.len() >= main_len / 8 && mid_x >= main_x_min && mid_x <= main_x_max;
+        if idx == main_idx || aligned_secondary {
+            for &cell in cells {
+                body_marked[cell] = true;
+                let x = cell % mwu;
+                let y = cell / mwu;
+                sil_x0 = sil_x0.min(x);
+                sil_y0 = sil_y0.min(y);
+                sil_x1 = sil_x1.max(x);
+                sil_y1 = sil_y1.max(y);
+            }
+        }
+    }
+
+    let to_screen_rect = |mx0: usize, my0: usize, mx1: usize, my1: usize| -> PixelRect {
+        let left =
+            viewport.left + (mx0 as u64 * u64::from(viewport.width()) / u64::from(mw)) as u32;
+        let top = viewport.top + (my0 as u64 * u64::from(viewport.height()) / u64::from(mh)) as u32;
+        let right = viewport.left
+            + ((mx1 + 1) as u64 * u64::from(viewport.width())).div_ceil(u64::from(mw)) as u32;
+        let bottom = viewport.top
+            + ((my1 + 1) as u64 * u64::from(viewport.height())).div_ceil(u64::from(mh)) as u32;
+        PixelRect::new(
+            left.clamp(viewport.left, viewport.right.saturating_sub(1)),
+            top.clamp(viewport.top, viewport.bottom.saturating_sub(1)),
+            right.clamp(left + 1, viewport.right),
+            bottom.clamp(top + 1, viewport.bottom),
+        )
+    };
+
+    let sil_rect = to_screen_rect(sil_x0, sil_y0, sil_x1, sil_y1);
+    if zone == BodyZone::FullBody {
+        return Some(sil_rect);
+    }
+    let sil_h_cells = sil_y1 - sil_y0 + 1;
+    let min_tall_px = (viewport.height() / 5).max(48);
+    if sil_rect.height() < min_tall_px || sil_rect.width() < 24 || sil_h_cells < 20 {
+        return Some(sil_rect);
+    }
+
+    if zone == BodyZone::Head {
+        let head_y1 = (sil_y0 + (sil_h_cells * 21 / 100)).min(sil_y1);
+        let (mut hx0, mut hx1) = (sil_x1, sil_x0);
+        for my in sil_y0..=head_y1 {
+            let row_off = my * mwu;
+            for mx in sil_x0..=sil_x1 {
+                if body_marked[row_off + mx] {
+                    hx0 = hx0.min(mx);
+                    hx1 = hx1.max(mx);
+                }
+            }
+        }
+        if hx1 > hx0 && head_y1 > sil_y0 {
+            let head_rect = to_screen_rect(hx0, sil_y0, hx1, head_y1);
+            if head_rect.width() >= 8 && head_rect.height() >= 8 {
+                return Some(head_rect);
+            }
+        }
+        return Some(sil_rect);
+    }
+
+    let head_skip_y = sil_y0 + (sil_h_cells * 20 / 100);
+    let torso_cap_y = (sil_y0 + (sil_h_cells * 60 / 100)).min(sil_y1);
+    if torso_cap_y <= head_skip_y {
+        return Some(sil_rect);
+    }
+
+    let mut sum_x = 0_u64;
+    let mut count_fg = 0_u64;
+    for my in head_skip_y..=torso_cap_y {
+        let row_off = my * mwu;
+        for mx in sil_x0..=sil_x1 {
+            if body_marked[row_off + mx] {
+                sum_x += mx as u64;
+                count_fg += 1;
+            }
+        }
+    }
+    if count_fg == 0 {
+        return Some(sil_rect);
+    }
+    let cx = (sum_x / count_fg) as usize;
+
+    if zone == BodyZone::Shoulder {
+        let sh_y0 = sil_y0 + (sil_h_cells * 24 / 100);
+        let sh_y1 = (sil_y0 + (sil_h_cells * 66 / 100)).min(sil_y1);
+        let sh_x0 = cx.max(sil_x0);
+        let mut sx1 = sh_x0;
+        let mut sy0 = sh_y1;
+        let mut sy1 = sh_y0;
+        for my in sh_y0..=sh_y1 {
+            let row_off = my * mwu;
+            for mx in sh_x0..=sil_x1 {
+                if body_marked[row_off + mx] {
+                    sx1 = sx1.max(mx);
+                    sy0 = sy0.min(my);
+                    sy1 = sy1.max(my);
+                }
+            }
+        }
+        if sx1 > sh_x0 + 2 && sy1 > sy0 + 2 {
+            let sh_rect = to_screen_rect(sh_x0, sy0, sx1, sy1);
+            if sh_rect.width() >= 8 && sh_rect.height() >= 8 {
+                return Some(sh_rect);
+            }
+        }
+        return Some(sil_rect);
+    }
+
+    let leg_split_floor_y = sil_y0 + (sil_h_cells * 42 / 100);
+    let mut torso_rows: Vec<(usize, usize, usize)> = Vec::new();
+    let mut gap_streak = 0_usize;
+    for my in head_skip_y..=torso_cap_y {
+        let row_off = my * mwu;
+        if let Some((seg_l, seg_r)) =
+            central_foreground_segment(&body_marked[row_off..row_off + mwu], sil_x0, sil_x1, cx)
+        {
+            gap_streak = 0;
+            torso_rows.push((my, seg_l, seg_r));
+        } else if my >= leg_split_floor_y && !torso_rows.is_empty() {
+            gap_streak += 1;
+            if gap_streak >= 3 {
+                break;
+            }
+        }
+    }
+    if torso_rows.len() < 4 {
+        return Some(sil_rect);
+    }
+
+    let mut widths: Vec<usize> = torso_rows.iter().map(|&(_, l, r)| r - l + 1).collect();
+    let mid = widths.len() / 2;
+    let med_w = *widths.select_nth_unstable(mid).1;
+
+    // Trim narrow neck rows right below the 20% head-skip boundary if shoulders widen below.
+    let neck_trim_limit = sil_y0 + (sil_h_cells * 34 / 100);
+    let mut start_idx = 0;
+    while start_idx + 4 < torso_rows.len()
+        && torso_rows[start_idx].0 <= neck_trim_limit
+        && (torso_rows[start_idx].2 - torso_rows[start_idx].1 + 1) * 100 < med_w * 60
+    {
+        start_idx += 1;
+    }
+    let trimmed = &torso_rows[start_idx..];
+    if trimmed.len() < 4 {
+        return Some(sil_rect);
+    }
+
+    let mut lefts: Vec<usize> = trimmed.iter().map(|&(_, l, _)| l).collect();
+    let mut rights: Vec<usize> = trimmed.iter().map(|&(_, _, r)| r).collect();
+    let t_mid = trimmed.len() / 2;
+    let med_l = *lefts.select_nth_unstable(t_mid).1;
+    let med_r = *rights.select_nth_unstable(t_mid).1;
+    if med_r <= med_l {
+        return Some(sil_rect);
+    }
+
+    let span_w = med_r - med_l + 1;
+    let inset_x = if span_w >= 20 { span_w / 10 } else { 0 };
+    let box_l = (med_l + inset_x).min(cx);
+    let box_r = med_r.saturating_sub(inset_x).max(cx);
+    let box_y0 = trimmed.first().unwrap().0;
+    let box_y1 = trimmed.last().unwrap().0;
+    if box_r <= box_l || box_y1 <= box_y0 {
+        return Some(sil_rect);
+    }
+
+    let chest_rect = to_screen_rect(box_l, box_y0, box_r, box_y1);
+    if chest_rect.width() < 8 || chest_rect.height() < 8 {
+        Some(sil_rect)
+    } else {
+        Some(chest_rect)
+    }
+}
+
+fn central_foreground_segment(
+    row: &[bool],
+    x0: usize,
+    x1: usize,
+    cx: usize,
+) -> Option<(usize, usize)> {
+    let seed = if row[cx] {
+        Some(cx)
+    } else if cx > x0 && row[cx - 1] {
+        Some(cx - 1)
+    } else if cx < x1 && row[cx + 1] {
+        Some(cx + 1)
+    } else {
+        None
+    }?;
+    let mut l = seed;
+    while l > x0 && row[l - 1] {
+        l -= 1;
+    }
+    let mut r = seed;
+    while r < x1 && row[r + 1] {
+        r += 1;
+    }
+    Some((l, r))
+}
+
+/// Post-paint CV verification report comparing expected target artwork against a live
+/// capture, yielding a binary missed-pixel mask and an `RgbaImage` ready for touch-up planning.
+#[derive(Clone, Debug)]
+pub struct MissedPixels {
+    pub missed_mask: Mask,
+    pub touchup_target: RgbaImage,
+    pub target_pixels: usize,
+    pub matched_pixels: usize,
+    pub missed_pixels: usize,
+    pub coverage: f32,
+}
+
+/// Compares `target` against `after_capture` (optionally clipped to `mask`) using
+/// default channel tolerance (`CHANGE_THRESHOLD`), returning missed pixels for touch-up.
+pub fn find_missed_pixels(
+    target: &RgbaImage,
+    after_capture: &RgbaImage,
+    mask: Option<&Mask>,
+) -> MissedPixels {
+    find_missed_pixels_with_tolerance(target, after_capture, mask, CHANGE_THRESHOLD)
+}
+
+/// Same as `find_missed_pixels`, with an explicit per-channel RGB tolerance.
+pub fn find_missed_pixels_with_tolerance(
+    target: &RgbaImage,
+    after_capture: &RgbaImage,
+    mask: Option<&Mask>,
+    tolerance: u8,
+) -> MissedPixels {
+    let (tw, th) = target.dimensions();
+    let (aw, ah) = after_capture.dimensions();
+    let bounds = PixelRect::new(0, 0, tw, th);
+    let mut touchup_target = RgbaImage::new(tw, th);
+    if tw == 0 || th == 0 || aw == 0 || ah == 0 {
+        return MissedPixels {
+            missed_mask: Mask {
+                bounds,
+                size: [tw, th],
+                marked: vec![false; (tw as usize) * (th as usize)],
+            },
+            touchup_target,
+            target_pixels: 0,
+            matched_pixels: 0,
+            missed_pixels: 0,
+            coverage: 1.0,
+        };
+    }
+
+    let after_bounds = PixelRect::new(0, 0, aw, ah);
+    let same_size = (tw, th) == (aw, ah);
+    let mut marked = vec![false; (tw as usize) * (th as usize)];
+    let mut target_pixels = 0_usize;
+    let mut matched_pixels = 0_usize;
+    let mut missed_pixels = 0_usize;
+
+    for y in 0..th {
+        let v = (y as f32 + 0.5) / th as f32;
+        for x in 0..tw {
+            let want = target.get_pixel(x, y).0;
+            if want[3] < 128 {
+                continue;
+            }
+            if let Some(m) = mask {
+                let u = (x as f32 + 0.5) / tw as f32;
+                if !m.at_normalized(u, v) {
+                    continue;
+                }
+            }
+            target_pixels += 1;
+            let got = if same_size {
+                after_capture.get_pixel(x, y).0
+            } else {
+                at_fraction(after_capture, after_bounds, [x, y], [tw, th])
+            };
+            if got[3] < 128 || rgb_delta(rgb(want), rgb(got)) > tolerance {
+                missed_pixels += 1;
+                marked[(y * tw + x) as usize] = true;
+                touchup_target.put_pixel(x, y, Rgba(want));
+            } else {
+                matched_pixels += 1;
+            }
+        }
+    }
+
+    let coverage = if target_pixels == 0 {
+        1.0
+    } else {
+        matched_pixels as f32 / target_pixels as f32
+    };
+    MissedPixels {
+        missed_mask: Mask {
+            bounds,
+            size: [tw, th],
+            marked,
+        },
+        touchup_target,
+        target_pixels,
+        matched_pixels,
+        missed_pixels,
+        coverage,
     }
 }
 
@@ -1207,5 +2368,318 @@ mod tests {
             highlight_color(&image, [80, 30, 25], 10).marked,
             vec![true, false, false]
         );
+    }
+
+    fn fill_circle(image: &mut RgbaImage, cx: i32, cy: i32, r: i32, color: [u8; 4]) {
+        for y in (cy - r).max(0)..=(cy + r).min(image.height() as i32 - 1) {
+            for x in (cx - r).max(0)..=(cx + r).min(image.width() as i32 - 1) {
+                let dx = x - cx;
+                let dy = y - cy;
+                if dx * dx + dy * dy <= r * r {
+                    image.put_pixel(x as u32, y as u32, Rgba(color));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn detect_grid_handles_circular_swatches_and_partial_rows() {
+        let mut image = RgbaImage::from_pixel(240, 180, Rgba([32, 32, 36, 255]));
+        // 3 rows x 4 cols with only 2 swatches in the bottom row (10 circular swatches total).
+        for (i, &[r, g, b]) in COLORS.iter().cycle().take(10).enumerate() {
+            let cx = 40 + (i % 4) as i32 * 36;
+            let cy = 40 + (i / 4) as i32 * 36;
+            fill_circle(&mut image, cx, cy, 11, [r, g, b, 255]);
+        }
+        let detection = detect_grid(&image).expect("circular partial grid should be detected");
+        assert_eq!(detection.grid.calibration.rows, 3);
+        assert_eq!(detection.grid.calibration.columns, 4);
+        assert_eq!(detection.grid.available_colors().len(), 10);
+        assert!(detection.grid.swatches[10].color.is_none());
+        assert!(detection.grid.swatches[11].color.is_none());
+    }
+
+    #[test]
+    fn detect_rust_palette_and_brush_slider_on_4k_sidebar_layout() {
+        let (w, h) = (3840, 2160);
+        let mut image = RgbaImage::from_pixel(w, h, Rgba([59, 56, 49, 255]));
+        // Right sidebar panel background.
+        fill(&mut image, PixelRect::new(2900, 0, w, h), [42, 41, 39, 255]);
+        // 5 circular tool icons near top of sidebar.
+        for i in 0..5 {
+            fill_circle(&mut image, 3000 + i * 160, 160, 42, [190, 190, 185, 255]);
+        }
+        // РАЗМЕР (Brush size) green slider track at y=340..360, x=2980..3740 (fill 40% to 3284).
+        fill(
+            &mut image,
+            PixelRect::new(2980, 340, 3740, 360),
+            [28, 28, 26, 255],
+        );
+        fill(
+            &mut image,
+            PixelRect::new(2980, 340, 3284, 360),
+            [115, 148, 56, 255],
+        );
+        // ИНТЕРВАЛ slider below at y=440..460.
+        fill(
+            &mut image,
+            PixelRect::new(2980, 440, 3740, 460),
+            [28, 28, 26, 255],
+        );
+        fill(
+            &mut image,
+            PixelRect::new(2980, 440, 3500, 460),
+            [115, 148, 56, 255],
+        );
+        // 4x8 = 32 tight small swatches (14x14 px each — previously dropped at 4K!).
+        let mut expected_colors = Vec::new();
+        for r in 0..8_u32 {
+            for c in 0..4_u32 {
+                let idx = (r * 4 + c) as usize;
+                let base = COLORS[idx % COLORS.len()];
+                let color = [
+                    base[0].saturating_sub((r as u8) * 6),
+                    base[1].saturating_add((c as u8) * 5),
+                    base[2],
+                ];
+                expected_colors.push(color);
+                let x = 3100 + c * 22;
+                let y = 700 + r * 22;
+                fill(
+                    &mut image,
+                    PixelRect::new(x, y, x + 14, y + 14),
+                    [color[0], color[1], color[2], 255],
+                );
+            }
+        }
+
+        let slider = detect_brush_slider(&image).expect("should detect top RAZMER slider");
+        assert!(slider.bounds.top >= 338 && slider.bounds.bottom <= 362);
+        assert!(slider.bounds.left >= 2978 && slider.bounds.right >= 3735);
+        assert!((slider.current_ratio - 0.4).abs() < 0.05);
+        let mid_pt = slider.point_for_ratio(0.5);
+        assert!((mid_pt.y - 350.0).abs() < 2.0);
+        assert!((mid_pt.x - 3360.0).abs() < 12.0);
+
+        let palette = detect_rust_palette(&image).expect("should detect 4x8 Rust palette at 4K");
+        assert_eq!(palette.detection.grid.calibration.rows, 8);
+        assert_eq!(palette.detection.grid.calibration.columns, 4);
+        assert_eq!(palette.swatches.len(), 32);
+        let ext = palette.to_external_swatches([100, 50]);
+        assert_eq!(ext.len(), 32);
+        assert_eq!(ext[0].color, expected_colors[0]);
+        assert!(ext[0].point[0] > 3190 && ext[0].point[1] > 745);
+    }
+
+    #[test]
+    fn extract_body_mask_separates_character_and_preserves_dark_interior_ink() {
+        let mut image = RgbaImage::from_fn(120, 120, |_, y| {
+            // Subtle vertical gradient around #3B3831 studio backdrop.
+            let delta = (y as i16 / 15) as u8;
+            Rgba([55 + delta, 52 + delta, 46 + delta, 255])
+        });
+        // Character silhouette centered at (60, 60) with skin tone and an enclosed dark tattoo
+        // matching the studio backdrop color.
+        fill(
+            &mut image,
+            PixelRect::new(40, 20, 80, 100),
+            [205, 165, 138, 255],
+        );
+        fill(
+            &mut image,
+            PixelRect::new(52, 45, 68, 70),
+            [59, 56, 49, 255],
+        );
+        // Tiny 2x2 noise speck in the backdrop.
+        fill(
+            &mut image,
+            PixelRect::new(10, 10, 12, 12),
+            [200, 200, 200, 255],
+        );
+
+        let mask = extract_body_mask(&image, PixelRect::new(0, 0, 120, 120));
+        assert!(!mask.at_screen([5, 5]));
+        assert!(!mask.at_screen([11, 11]));
+        assert!(mask.at_screen([45, 30]));
+        // Enclosed dark interior tattoo must stay paintable.
+        assert!(mask.at_screen([60, 55]));
+    }
+
+    #[test]
+    fn find_missed_pixels_detects_gaps_respects_mask_and_builds_touchup_target() {
+        let mut target = RgbaImage::new(4, 4);
+        for y in 0..4 {
+            for x in 0..4 {
+                target.put_pixel(x, y, Rgba([200, 40, 40, 255]));
+            }
+        }
+        // Only paint rows 0..2 in `after`, leaving rows 2..4 unpainted (#3B3831).
+        let mut after = RgbaImage::from_pixel(8, 8, Rgba([59, 56, 49, 255]));
+        fill(&mut after, PixelRect::new(0, 0, 8, 4), [202, 41, 39, 255]);
+
+        // Mask excludes column 3.
+        let mut marked = vec![true; 16];
+        for y in 0..4 {
+            marked[y * 4 + 3] = false;
+        }
+        let mask = Mask {
+            bounds: PixelRect::new(0, 0, 4, 4),
+            size: [4, 4],
+            marked,
+        };
+
+        let report = find_missed_pixels(&target, &after, Some(&mask));
+        assert_eq!(report.target_pixels, 12);
+        assert_eq!(report.matched_pixels, 6);
+        assert_eq!(report.missed_pixels, 6);
+        assert!((report.coverage - 0.5).abs() < 1e-5);
+        assert_eq!(report.touchup_target.get_pixel(0, 0)[3], 0);
+        assert_eq!(
+            *report.touchup_target.get_pixel(0, 2),
+            Rgba([200, 40, 40, 255])
+        );
+        assert_eq!(report.touchup_target.get_pixel(3, 2)[3], 0);
+    }
+
+    #[test]
+    fn detect_brush_slider_ignores_header_icon_and_picks_razmer_stack() {
+        let (w, h) = (1920, 1080);
+        let mut image = RgbaImage::from_pixel(w, h, Rgba([59, 56, 49, 255]));
+        // Right sidebar panel background.
+        fill(&mut image, PixelRect::new(1380, 0, w, h), [42, 41, 39, 255]);
+        // Small 37x24 green header icon in the КИСТЬ section at (1870, 161) — must be ignored.
+        fill(
+            &mut image,
+            PixelRect::new(1870, 161, 1907, 185),
+            [115, 148, 56, 255],
+        );
+        // Isolated wide green header highlight above the slider stack — must lose to the 3-slider stack.
+        fill(
+            &mut image,
+            PixelRect::new(1500, 110, 1660, 126),
+            [115, 148, 56, 255],
+        );
+        // 3 stacked horizontal sliders: РАЗМЕР (y=255..271), ИНТЕРВАЛ (y=310..326), ПРОЗРАЧНОСТЬ (y=365..381).
+        for (y, fill_w) in [(255_u32, 90_u32), (310, 50), (365, 210)] {
+            fill(
+                &mut image,
+                PixelRect::new(1640, y, 1850, y + 16),
+                [24, 24, 22, 255],
+            );
+            fill(
+                &mut image,
+                PixelRect::new(1640, y, 1640 + fill_w, y + 16),
+                [115, 148, 56, 255],
+            );
+        }
+        // 4x8 palette grid below the sliders.
+        for r in 0..8_u32 {
+            for c in 0..4_u32 {
+                let idx = (r * 4 + c) as usize;
+                let color = COLORS[idx % COLORS.len()];
+                let x = 1650 + c * 42;
+                let y = 450 + r * 42;
+                fill(
+                    &mut image,
+                    PixelRect::new(x, y, x + 28, y + 28),
+                    [color[0], color[1], color[2], 255],
+                );
+            }
+        }
+
+        let slider = detect_brush_slider(&image).expect("should detect top RAZMER slider");
+        assert!(
+            slider.bounds.top >= 254 && slider.bounds.bottom <= 272,
+            "expected RAZMER slider around y=255..271, got {:?}",
+            slider.bounds
+        );
+        assert!(slider.bounds.left >= 1638 && slider.bounds.right >= 1848);
+        assert!(slider.bounds.width() >= 200);
+        assert!((slider.current_ratio - (90.0 / 210.0)).abs() < 0.05);
+    }
+
+    #[test]
+    fn suggest_body_placement_targets_torso_and_falls_back_when_small() {
+        // Synthetic 800x600 studio shot on #3B3831 backdrop with right sidebar starting at x=580.
+        let mut image = RgbaImage::from_pixel(800, 600, Rgba([59, 56, 49, 255]));
+        fill(
+            &mut image,
+            PixelRect::new(580, 0, 800, 600),
+            [42, 41, 39, 255],
+        );
+        // Head (y=60..145), neck (y=145..170), torso/chest (y=170..390), legs (y=390..540).
+        fill(
+            &mut image,
+            PixelRect::new(260, 60, 320, 145),
+            [205, 165, 138, 255],
+        );
+        fill(
+            &mut image,
+            PixelRect::new(275, 145, 305, 170),
+            [195, 155, 128, 255],
+        );
+        fill(
+            &mut image,
+            PixelRect::new(210, 170, 370, 390),
+            [205, 165, 138, 255],
+        );
+        fill(
+            &mut image,
+            PixelRect::new(225, 390, 275, 540),
+            [185, 145, 120, 255],
+        );
+        fill(
+            &mut image,
+            PixelRect::new(305, 390, 355, 540),
+            [185, 145, 120, 255],
+        );
+
+        let placement =
+            suggest_body_placement(&image, Some(580)).expect("should suggest torso placement");
+        // Must skip the head/neck and stay above the legs, centered on the chest.
+        assert!(
+            placement.top >= 155,
+            "placement top {} should skip head/face",
+            placement.top
+        );
+        assert!(
+            placement.bottom <= 395,
+            "placement bottom {} should stay above legs",
+            placement.bottom
+        );
+        assert!(
+            placement.left >= 210 && placement.right <= 370,
+            "placement x range {:?} should stay within torso",
+            (placement.left, placement.right)
+        );
+        let center = placement.center();
+        assert!((center.x - 290.0).abs() < 10.0);
+        assert!(center.y >= 200.0 && center.y <= 340.0);
+
+        // Small foreground region should fall back to its tight bounding box.
+        let mut small = RgbaImage::from_pixel(400, 300, Rgba([59, 56, 49, 255]));
+        fill(
+            &mut small,
+            PixelRect::new(100, 100, 136, 136),
+            [205, 165, 138, 255],
+        );
+        let fallback = suggest_body_placement(&small, None).expect("small silhouette fallback");
+        assert_eq!(fallback, PixelRect::new(100, 100, 136, 136));
+
+        // Flat backdrop with no character returns None.
+        let empty = RgbaImage::from_pixel(400, 300, Rgba([59, 56, 49, 255]));
+        assert!(suggest_body_placement(&empty, None).is_none());
+
+        // FullBody spans from head down through legs, Head stays at top, Shoulder stays right of center.
+        let full = suggest_zone_placement(&image, Some(580), BodyZone::FullBody)
+            .expect("should suggest full-body placement");
+        assert!(full.top <= 75 && full.bottom >= 530);
+        assert!(full.height() > placement.height());
+        let head = suggest_zone_placement(&image, Some(580), BodyZone::Head)
+            .expect("should suggest head placement");
+        assert!(head.bottom <= 190);
+        let shoulder = suggest_zone_placement(&image, Some(580), BodyZone::Shoulder)
+            .expect("should suggest shoulder placement");
+        assert!(shoulder.left >= 270);
     }
 }

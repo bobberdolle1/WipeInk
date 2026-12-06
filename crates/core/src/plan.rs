@@ -277,8 +277,9 @@ impl Planner<'_> {
     }
 
     fn refine(&mut self, min_run: usize, mut loss_budget: usize) -> Result<(), PlanError> {
-        // Finish in the longer available axis. Both rays stop at color boundaries
-        // and existing paint, so their scan work is bounded by the chosen stroke.
+        // Finish in the axis covering the most unpainted pixels of the target color.
+        // Rays may bridge over already-painted pixels of the same color so coarse
+        // disk notches along a straight edge collapse into one continuous stroke.
         for y in 0..self.height {
             for x in 0..self.width {
                 let i = y * self.width + x;
@@ -286,35 +287,45 @@ impl Planner<'_> {
                     continue;
                 }
                 let color = color_at(self.target, i);
-                let mut horizontal = 1;
-                while horizontal < MAX_STROKE_LENGTH.min(self.width - x)
-                    && self.needs_color(i + horizontal, color)
-                {
-                    horizontal += 1;
+                let h_limit = MAX_STROKE_LENGTH.min(self.width - x);
+                let mut h_end = 0;
+                let mut h_unpainted = 1;
+                for step in 1..h_limit {
+                    let j = i + step;
+                    if color_at(self.target, j) != color {
+                        break;
+                    }
+                    if self.painted[4 * j + 3] == 0 {
+                        h_end = step;
+                        h_unpainted += 1;
+                    }
                 }
-                let mut vertical = 1;
-                while vertical < MAX_STROKE_LENGTH.min(self.height - y)
-                    && self.needs_color(i + vertical * self.width, color)
-                {
-                    vertical += 1;
+                let v_limit = MAX_STROKE_LENGTH.min(self.height - y);
+                let mut v_end = 0;
+                let mut v_unpainted = 1;
+                for step in 1..v_limit {
+                    let j = i + step * self.width;
+                    if color_at(self.target, j) != color {
+                        break;
+                    }
+                    if self.painted[4 * j + 3] == 0 {
+                        v_end = step;
+                        v_unpainted += 1;
+                    }
                 }
-                if horizontal.max(vertical) < min_run && loss_budget != 0 {
+                if h_unpainted.max(v_unpainted) < min_run && loss_budget != 0 {
                     loss_budget -= 1;
                     continue;
                 }
-                let end = if horizontal >= vertical {
-                    [x + horizontal - 1, y]
+                let end = if h_unpainted >= v_unpainted {
+                    [x + h_end, y]
                 } else {
-                    [x, y + vertical - 1]
+                    [x, y + v_end]
                 };
                 self.push([x, y], end, 0, color)?;
             }
         }
         Ok(())
-    }
-
-    fn needs_color(&self, i: usize, color: Color) -> bool {
-        self.painted[4 * i + 3] == 0 && color_at(self.target, i) == color
     }
 
     fn push(
@@ -389,28 +400,231 @@ fn clearance(target: &[u8], width: usize, height: usize, cap: u8) -> Vec<u8> {
 }
 
 fn batch_strokes(strokes: &mut [Stroke]) -> (usize, f64) {
+    if strokes.is_empty() {
+        return (0, 0.0);
+    }
     strokes.sort_unstable_by_key(|stroke| {
-        let [x, y] = stroke.start;
-        let stripe = y / 8;
-        let x_key = if stripe % 2 == 0 { x } else { u32::MAX - x };
-        (stroke.color, stripe, x_key, y, stroke.end, stroke.radius)
+        (
+            stroke.color,
+            std::cmp::Reverse(stroke.radius),
+            stroke.start[1],
+            stroke.start[0],
+            stroke.end[1],
+            stroke.end[0],
+        )
     });
+
+    let mut anchor: Option<[u32; 2]> = None;
+    let mut batch_start = 0;
+    while batch_start < strokes.len() {
+        let key = (strokes[batch_start].color, strokes[batch_start].radius);
+        let mut batch_end = batch_start + 1;
+        while batch_end < strokes.len()
+            && (strokes[batch_end].color, strokes[batch_end].radius) == key
+        {
+            batch_end += 1;
+        }
+        anchor = Some(route_batch(&mut strokes[batch_start..batch_end], anchor));
+        batch_start = batch_end;
+    }
+
     let mut color_changes = 0;
     let mut travel = 0.0;
     let mut previous: Option<Stroke> = None;
-    for stroke in strokes {
+    for stroke in strokes.iter() {
         if let Some(last) = previous {
             color_changes += usize::from(last.color != stroke.color);
-            let start = distance_squared(last.end, stroke.start);
-            let end = distance_squared(last.end, stroke.end);
-            if end < start {
-                std::mem::swap(&mut stroke.start, &mut stroke.end);
-            }
-            travel += start.min(end).sqrt();
+            travel += distance_squared(last.end, stroke.start).sqrt();
         }
         previous = Some(*stroke);
     }
     (color_changes, travel)
+}
+
+fn route_batch(batch: &mut [Stroke], anchor: Option<[u32; 2]>) -> [u32; 2] {
+    if batch.len() <= 2048 {
+        route_batch_scan(batch, anchor)
+    } else {
+        route_batch_spatial(batch, anchor)
+    }
+}
+
+fn route_batch_scan(batch: &mut [Stroke], anchor: Option<[u32; 2]>) -> [u32; 2] {
+    let mut pos = match anchor {
+        Some(pos) => pos,
+        None => {
+            let mut pos = batch[0].end;
+            if batch.len() > 1 {
+                for i in 1..batch.len() {
+                    let best = find_nearest_scan(&batch[i..], pos);
+                    batch.swap(i, i + best.index);
+                    if best.flip {
+                        std::mem::swap(&mut batch[i].start, &mut batch[i].end);
+                    }
+                    pos = batch[i].end;
+                }
+            }
+            return pos;
+        }
+    };
+    for i in 0..batch.len() {
+        let best = find_nearest_scan(&batch[i..], pos);
+        batch.swap(i, i + best.index);
+        if best.flip {
+            std::mem::swap(&mut batch[i].start, &mut batch[i].end);
+        }
+        pos = batch[i].end;
+    }
+    pos
+}
+
+struct NearestStroke {
+    dist_sq: f64,
+    index: usize,
+    flip: bool,
+    tie: ([u32; 2], [u32; 2]),
+}
+
+fn stroke_tie_key(stroke: Stroke) -> ([u32; 2], [u32; 2]) {
+    if stroke.start <= stroke.end {
+        (stroke.start, stroke.end)
+    } else {
+        (stroke.end, stroke.start)
+    }
+}
+
+fn find_nearest_scan(candidates: &[Stroke], pos: [u32; 2]) -> NearestStroke {
+    let mut best = NearestStroke {
+        dist_sq: f64::INFINITY,
+        index: 0,
+        flip: false,
+        tie: ([u32::MAX; 2], [u32::MAX; 2]),
+    };
+    for (idx, &stroke) in candidates.iter().enumerate() {
+        let start_d2 = distance_squared(pos, stroke.start);
+        let end_d2 = distance_squared(pos, stroke.end);
+        let (d2, flip) = if end_d2 < start_d2 {
+            (end_d2, true)
+        } else {
+            (start_d2, false)
+        };
+        let tie = stroke_tie_key(stroke);
+        if d2 < best.dist_sq || (d2 == best.dist_sq && tie < best.tie) {
+            best = NearestStroke {
+                dist_sq: d2,
+                index: idx,
+                flip,
+                tie,
+            };
+        }
+    }
+    best
+}
+
+fn route_batch_spatial(batch: &mut [Stroke], anchor: Option<[u32; 2]>) -> [u32; 2] {
+    const GRID: usize = 64;
+    let mut min_x = u32::MAX;
+    let mut min_y = u32::MAX;
+    let mut max_x = 0;
+    let mut max_y = 0;
+    for stroke in batch.iter() {
+        for p in [stroke.start, stroke.end] {
+            min_x = min_x.min(p[0]);
+            min_y = min_y.min(p[1]);
+            max_x = max_x.max(p[0]);
+            max_y = max_y.max(p[1]);
+        }
+    }
+    let cell_w = ((u64::from(max_x - min_x) + 1).div_ceil(GRID as u64)).max(1) as u32;
+    let cell_h = ((u64::from(max_y - min_y) + 1).div_ceil(GRID as u64)).max(1) as u32;
+    let bucket_of = |p: [u32; 2]| -> (usize, usize) {
+        let bx = ((p[0] - min_x) / cell_w) as usize;
+        let by = ((p[1] - min_y) / cell_h) as usize;
+        (bx.min(GRID - 1), by.min(GRID - 1))
+    };
+
+    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); GRID * GRID];
+    for (idx, stroke) in batch.iter().enumerate() {
+        let (sx, sy) = bucket_of(stroke.start);
+        buckets[sy * GRID + sx].push(idx);
+        let (ex, ey) = bucket_of(stroke.end);
+        if (ex, ey) != (sx, sy) {
+            buckets[ey * GRID + ex].push(idx);
+        }
+    }
+
+    let mut visited = vec![false; batch.len()];
+    let mut ordered = Vec::with_capacity(batch.len());
+    let mut pos = if let Some(pos) = anchor {
+        pos
+    } else {
+        visited[0] = true;
+        ordered.push(batch[0]);
+        batch[0].end
+    };
+
+    let min_cell = cell_w.min(cell_h) as f64;
+    while ordered.len() < batch.len() {
+        let (cx, cy) = bucket_of(pos);
+        let mut best: Option<NearestStroke> = None;
+        for ring in 0..GRID {
+            if let Some(ref found) = best {
+                let min_ring_dist = ring.saturating_sub(1) as f64 * min_cell;
+                if min_ring_dist * min_ring_dist > found.dist_sq {
+                    break;
+                }
+            }
+            let x0 = cx.saturating_sub(ring);
+            let x1 = (cx + ring).min(GRID - 1);
+            let y0 = cy.saturating_sub(ring);
+            let y1 = (cy + ring).min(GRID - 1);
+            for by in y0..=y1 {
+                for bx in x0..=x1 {
+                    if ring > 0 && bx != x0 && bx != x1 && by != y0 && by != y1 {
+                        continue;
+                    }
+                    let bucket = &mut buckets[by * GRID + bx];
+                    if bucket.is_empty() {
+                        continue;
+                    }
+                    bucket.retain(|&idx| !visited[idx]);
+                    for &idx in bucket.iter() {
+                        let stroke = batch[idx];
+                        let start_d2 = distance_squared(pos, stroke.start);
+                        let end_d2 = distance_squared(pos, stroke.end);
+                        let (d2, flip) = if end_d2 < start_d2 {
+                            (end_d2, true)
+                        } else {
+                            (start_d2, false)
+                        };
+                        let tie = stroke_tie_key(stroke);
+                        let better = best.as_ref().is_none_or(|old| {
+                            d2 < old.dist_sq || (d2 == old.dist_sq && tie < old.tie)
+                        });
+                        if better {
+                            best = Some(NearestStroke {
+                                dist_sq: d2,
+                                index: idx,
+                                flip,
+                                tie,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let chosen = best.expect("unvisited stroke remains in batch");
+        visited[chosen.index] = true;
+        let mut stroke = batch[chosen.index];
+        if chosen.flip {
+            std::mem::swap(&mut stroke.start, &mut stroke.end);
+        }
+        pos = stroke.end;
+        ordered.push(stroke);
+    }
+
+    batch.copy_from_slice(&ordered);
+    pos
 }
 
 fn distance_squared(a: [u32; 2], b: [u32; 2]) -> f64 {
@@ -1010,5 +1224,73 @@ mod tests {
             plan(&target, Quality::Custom, MAX_BRUSH_RADIUS + 1).unwrap_err(),
             PlanError::BrushRadius(MAX_BRUSH_RADIUS + 1)
         );
+    }
+
+    #[test]
+    fn nearest_neighbor_routing_flips_endpoints_and_reduces_travel_across_stripes() {
+        let mut strokes = vec![
+            Stroke {
+                start: [10, 0],
+                end: [50, 0],
+                radius: 0,
+                color: BLACK.0,
+            },
+            Stroke {
+                start: [0, 9],
+                end: [48, 9],
+                radius: 0,
+                color: BLACK.0,
+            },
+            Stroke {
+                start: [10, 1],
+                end: [49, 1],
+                radius: 0,
+                color: BLACK.0,
+            },
+        ];
+        let (color_changes, travel) = batch_strokes(&mut strokes);
+        assert_eq!(color_changes, 0);
+        // Starts at [10,0]->[50,0], flips [10,1]->[49,1] to [49,1]->[10,1], then [0,9]->[48,9].
+        assert_eq!(strokes[0].start, [10, 0]);
+        assert_eq!(strokes[1].start, [49, 1]);
+        assert_eq!(strokes[1].end, [10, 1]);
+        assert_eq!(strokes[2].start, [0, 9]);
+        assert!(travel < 20.0, "expected minimal travel, got {travel}");
+    }
+
+    #[test]
+    fn spatial_batch_router_matches_scan_on_large_batches_without_dropping_strokes() {
+        let make_strokes = || {
+            (0..2200_u32)
+                .map(|i| {
+                    let x = (i * 37) % 500;
+                    let y = (i * 19) % 400;
+                    Stroke {
+                        start: [x, y],
+                        end: [x + 5, y],
+                        radius: 0,
+                        color: BLACK.0,
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut a = make_strokes();
+        let mut b = make_strokes();
+        b.sort_unstable_by_key(|stroke| {
+            (
+                stroke.color,
+                std::cmp::Reverse(stroke.radius),
+                stroke.start[1],
+                stroke.start[0],
+                stroke.end[1],
+                stroke.end[0],
+            )
+        });
+        let (_, travel_spatial) = batch_strokes(&mut a);
+        let travel_scan_pos = route_batch_scan(&mut b, None);
+        assert_eq!(a.len(), 2200);
+        assert_eq!(a.last().unwrap().end, travel_scan_pos);
+        assert_eq!(a, b);
+        assert!(travel_spatial < 15_000.0);
     }
 }

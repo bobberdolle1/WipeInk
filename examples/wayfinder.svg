@@ -1,5 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
-  <circle cx="128" cy="128" r="98" fill="none" stroke="#b95a38" stroke-width="5" stroke-dasharray="6 9"/>
+  <circle cx="128" cy="128" r="98" fill="none" stroke="#b95a38" stroke-width="5"/>
+  <circle cx="128" cy="128" r="88" fill="none" stroke="#b95a38" stroke-width="2.5"/>
   <path fill="#29242c" d="m128 12 17 99 99 17-99 17-17 99-17-99-99-17 99-17Z"/>
   <path fill="#dd8457" d="m128 12 17 99-17 17Zm116 116-99 17-17-17Zm-116 116-17-99 17-17ZM12 128l99-17 17 17Z"/>
   <circle cx="128" cy="128" r="10" fill="#f0c399"/>

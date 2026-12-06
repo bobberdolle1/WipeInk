@@ -1,0 +1,1830 @@
+//! Foreground target attachment, live DPI-aware capture, and fast Windows pointer input.
+//! All calibrated coordinates are physical desktop pixels.
+
+#![allow(unsafe_code)]
+
+use std::mem::size_of;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::Path;
+use std::ptr::null_mut;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use image::RgbaImage;
+use windows_sys::Win32::Foundation::{
+    ERROR_SUCCESS, FILETIME, GetLastError, HANDLE, HWND, LPARAM, MAX_PATH, POINT, RECT,
+    SetLastError, WAIT_TIMEOUT,
+};
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows_sys::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, ClientToScreen, CreateCompatibleBitmap,
+    CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, GetPixel,
+    HBITMAP, HDC, HGDIOBJ, MONITOR_DEFAULTTONULL, MonitorFromPoint, ReleaseDC, SRCCOPY,
+    SelectObject,
+};
+use windows_sys::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, GetProcessIdOfThread,
+    GetProcessTimes, OpenProcess, OpenThread, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, THREAD_QUERY_LIMITED_INFORMATION,
+    THREAD_SYNCHRONIZE, WaitForSingleObject,
+};
+use windows_sys::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
+    SetThreadDpiAwarenessContext,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetActiveWindow, GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, IsWindowEnabled,
+    MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_MOVE_NOCOALESCE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput,
+    VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RWIN, VK_SHIFT,
+    VK_XBUTTON1, VK_XBUTTON2,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GA_ROOT, GUI_INMENUMODE,
+    GUI_INMOVESIZE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE, GUITHREADINFO, GW_HWNDPREV, GetAncestor,
+    GetClassNameW, GetClientRect, GetForegroundWindow, GetGUIThreadInfo, GetPhysicalCursorPos,
+    GetSystemMetrics, GetWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, PW_RENDERFULLCONTENT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SetForegroundWindow, ShowWindow,
+};
+
+const PW_CLIENTONLY: u32 = 1;
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn PrintWindow(hwnd: HWND, hdcblt: HDC, nflags: u32) -> i32;
+}
+
+pub type Point = [i32; 2];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Geometry {
+    pub origin: Point,
+    pub size: [u32; 2],
+    pub dpi: u32,
+}
+
+impl Geometry {
+    pub fn contains(self, point: Point) -> bool {
+        point
+            .into_iter()
+            .zip(self.origin)
+            .zip(self.size)
+            .all(|((p, start), len)| {
+                let offset = i64::from(p) - i64::from(start);
+                0 <= offset && offset < i64::from(len)
+            })
+    }
+
+    pub fn contains_rect(self, origin: Point, size: [u32; 2]) -> bool {
+        if size[0] == 0 || size[1] == 0 {
+            return false;
+        }
+        origin
+            .into_iter()
+            .zip(self.origin)
+            .zip(size)
+            .zip(self.size)
+            .all(|(((p, start), len), bound)| {
+                let offset = i64::from(p) - i64::from(start);
+                offset >= 0 && offset + i64::from(len) <= i64::from(bound)
+            })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TargetKind {
+    Rust,
+    Paint,
+    Custom,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct WindowCandidate {
+    pub hwnd: isize,
+    pub kind: TargetKind,
+    pub title: String,
+    pub process_name: String,
+    pub size: [u32; 2],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SpeedPreset {
+    Turbo,
+    Fast,
+    Balanced,
+    Safe,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SpeedProfile {
+    pub step_px: u32,
+    pub move_delay: Duration,
+    pub press_dwell: Duration,
+    pub step_dwell: Duration,
+    pub release_dwell: Duration,
+    pub click_dwell: Duration,
+}
+
+impl SpeedProfile {
+    pub const fn preset(preset: SpeedPreset) -> Self {
+        match preset {
+            SpeedPreset::Turbo => Self {
+                step_px: 48,
+                move_delay: Duration::ZERO,
+                press_dwell: Duration::from_millis(2),
+                step_dwell: Duration::from_millis(1),
+                release_dwell: Duration::from_millis(2),
+                click_dwell: Duration::from_millis(4),
+            },
+            SpeedPreset::Fast => Self {
+                step_px: 32,
+                move_delay: Duration::from_millis(1),
+                press_dwell: Duration::from_millis(4),
+                step_dwell: Duration::from_millis(2),
+                release_dwell: Duration::from_millis(4),
+                click_dwell: Duration::from_millis(8),
+            },
+            SpeedPreset::Balanced => Self {
+                step_px: 24,
+                move_delay: Duration::from_millis(2),
+                press_dwell: Duration::from_millis(8),
+                step_dwell: Duration::from_millis(4),
+                release_dwell: Duration::from_millis(8),
+                click_dwell: Duration::from_millis(12),
+            },
+            SpeedPreset::Safe => Self {
+                step_px: 16,
+                move_delay: Duration::from_millis(4),
+                press_dwell: Duration::from_millis(16),
+                step_dwell: Duration::from_millis(8),
+                release_dwell: Duration::from_millis(16),
+                click_dwell: Duration::from_millis(20),
+            },
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn from_frame(frame: Duration) -> Self {
+        let clamped = frame.min(MAX_FRAME);
+        if clamped <= Duration::from_millis(4) {
+            Self::preset(SpeedPreset::Turbo)
+        } else if clamped <= Duration::from_millis(9) {
+            Self::preset(SpeedPreset::Fast)
+        } else if clamped <= Duration::from_millis(18) {
+            Self::preset(SpeedPreset::Balanced)
+        } else {
+            Self {
+                step_px: 16,
+                move_delay: (clamped / 4).min(Duration::from_millis(8)),
+                press_dwell: clamped,
+                step_dwell: (clamped / 2).min(Duration::from_millis(12)),
+                release_dwell: clamped,
+                click_dwell: clamped,
+            }
+        }
+    }
+}
+
+impl Default for SpeedProfile {
+    fn default() -> Self {
+        Self::preset(SpeedPreset::Fast)
+    }
+}
+
+// HWNDs are opaque User32 identifiers; storing them as integers lets the calibrated target
+// be moved to a worker without treating a Win32 identifier as a Rust pointer to shared data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Window {
+    id: usize,
+    thread: u32,
+    process: u32,
+}
+
+impl Window {
+    fn get(hwnd: HWND) -> Option<Self> {
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut process = 0;
+        // SAFETY: hwnd is a User32 identifier and process is a valid out parameter.
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut process) };
+        (thread != 0 && process != 0).then_some(Self {
+            id: hwnd as usize,
+            thread,
+            process,
+        })
+    }
+
+    fn hwnd(self) -> HWND {
+        self.id as HWND
+    }
+}
+
+struct Identity {
+    root: Window,
+    process: Option<OwnedHandle>,
+    process_sync: bool,
+    thread: Option<OwnedHandle>,
+    thread_sync: bool,
+    created: Option<u64>,
+    #[allow(dead_code)]
+    kind: TargetKind,
+    label: String,
+    #[allow(dead_code)]
+    title: String,
+}
+
+#[derive(Clone)]
+pub struct DesktopTarget(Arc<Identity>);
+
+const CHANGED: &str = "The calibrated window no longer exists. Capture it again.";
+const FOREGROUND: &str = "Bring the calibrated window to the foreground.";
+const GEOMETRY_CHANGED: &str =
+    "The calibrated window moved, resized, or changed DPI. Review the calibration.";
+const POINTER_MOVED: &str =
+    "Pointer moved by user (>12 px from stroke path). External drawing paused.";
+const INITIAL_SETTLE_WAIT: Duration = Duration::from_millis(20);
+const UI_HOVER_SETTLE: Duration = Duration::from_millis(25);
+const UI_CLICK_HOLD: Duration = Duration::from_millis(55);
+const UI_POST_CLICK_SETTLE: Duration = Duration::from_millis(40);
+const CATCHUP_WAIT: Duration = Duration::from_millis(6);
+#[allow(dead_code)]
+const MAX_FRAME: Duration = Duration::from_millis(100);
+const INPUT_CHECK_INTERVAL: Duration = Duration::from_millis(4);
+const USER_OVERRIDE_TOLERANCE_PX: i64 = 12;
+const MAX_CAPTURE_DIM: u32 = 16_384;
+const MAX_CAPTURE_PIXELS: u64 = 64_000_000;
+#[allow(dead_code)]
+const MIN_PICKER_WIDTH: i32 = 200;
+#[allow(dead_code)]
+const MIN_PICKER_HEIGHT: i32 = 150;
+#[allow(dead_code)]
+const FOCUS_COMPOSE_WAIT: Duration = Duration::from_millis(100);
+
+/// Enumerates visible, non-minimized top-level windows suitable for target attachment,
+/// sorted with `TargetKind::Rust` first, then `Paint`, then `Custom`.
+#[allow(dead_code)]
+pub fn list_windows() -> Vec<WindowCandidate> {
+    let _dpi = DpiScope::physical().ok();
+    let own_pid = current_process_id();
+    let mut state = EnumWindowsState {
+        own_pid,
+        candidates: Vec::new(),
+    };
+    // SAFETY: EnumWindows invokes collect_window_candidate synchronously with a valid pointer to state.
+    unsafe {
+        EnumWindows(Some(collect_window_candidate), (&raw mut state) as LPARAM);
+    }
+    sort_window_candidates(&mut state.candidates);
+    state.candidates
+}
+
+/// Returns the root HWND of WipeInk's own visible window, if one is open.
+#[allow(dead_code)]
+pub fn current_app_hwnd() -> Option<isize> {
+    let own_pid = current_process_id();
+    // SAFETY: GetActiveWindow reads the calling thread's active window without pointer dereferences.
+    let active = unsafe { GetActiveWindow() };
+    if let Some(root) = own_root_hwnd(active, own_pid) {
+        return Some(root as isize);
+    }
+    if let Some(root) = own_root_hwnd(foreground(), own_pid) {
+        return Some(root as isize);
+    }
+    let mut state = OwnWindowSearch {
+        own_pid,
+        found: null_mut(),
+    };
+    // SAFETY: EnumWindows invokes find_own_window_proc synchronously with a valid pointer to state.
+    unsafe {
+        EnumWindows(Some(find_own_window_proc), (&raw mut state) as LPARAM);
+    }
+    (!state.found.is_null()).then_some(state.found as isize)
+}
+
+impl DesktopTarget {
+    pub fn from_foreground() -> Result<Self, String> {
+        let current_process = current_process_id();
+        let fg = foreground();
+        let root_hwnd = root_ancestor(fg);
+        let root = Window::get(root_hwnd)
+            .filter(|window| window.process != current_process)
+            .ok_or("Bring Rust, Microsoft Paint, or your target window to the foreground.")?;
+
+        let target = Self::from_root_window(root);
+        target.geometry()?;
+        if root_ancestor(foreground()) != root.hwnd() {
+            return Err(FOREGROUND.into());
+        }
+        Ok(target)
+    }
+
+    /// Attaches directly to an external window handle (e.g. from `list_windows`)
+    /// without requiring foreground focus.
+    #[allow(dead_code)]
+    pub fn from_hwnd(hwnd: isize) -> Result<Self, String> {
+        if hwnd == 0 {
+            return Err("Select a valid target window.".into());
+        }
+        let raw = hwnd as HWND;
+        // SAFETY: IsWindow checks whether the opaque User32 identifier refers to a live window.
+        if unsafe { IsWindow(raw) } == 0 {
+            return Err(CHANGED.into());
+        }
+        let current_process = current_process_id();
+        let root_hwnd = root_ancestor(raw);
+        let root = Window::get(root_hwnd)
+            .filter(|window| window.process != current_process)
+            .ok_or("Cannot attach to WipeInk's own window or an invalid window.")?;
+
+        let target = Self::from_root_window(root);
+        target.geometry()?;
+        Ok(target)
+    }
+
+    fn from_root_window(root: Window) -> Self {
+        // OpenProcess / OpenThread may be restricted on anti-cheat protected targets (e.g. EAC).
+        // Retain handles when permitted, and fall back to User32 window checks otherwise.
+        let (process, process_sync) = open_process_optional(root.process);
+        let (thread, thread_sync) = open_thread_optional(root.thread);
+        let created = process
+            .as_ref()
+            .and_then(|handle| creation_time(handle.as_raw_handle()));
+        let exe_name = process
+            .as_ref()
+            .and_then(|handle| process_exe_name(handle.as_raw_handle()));
+        let title = read_window_title(root.hwnd());
+
+        let (kind, label) = classify_target(root.hwnd(), exe_name.as_deref(), &title);
+        Self(Arc::new(Identity {
+            root,
+            process,
+            process_sync,
+            thread,
+            thread_sync,
+            created,
+            kind,
+            label,
+            title,
+        }))
+    }
+
+    #[allow(dead_code)]
+    pub fn hwnd(&self) -> isize {
+        self.0.root.id as isize
+    }
+
+    pub fn label(&self) -> &str {
+        &self.0.label
+    }
+
+    #[allow(dead_code)]
+    pub fn title(&self) -> &str {
+        &self.0.title
+    }
+
+    #[allow(dead_code)]
+    pub fn kind(&self) -> TargetKind {
+        self.0.kind
+    }
+
+    pub fn geometry(&self) -> Result<Geometry, String> {
+        let _dpi = DpiScope::physical()?;
+        self.geometry_in_context()
+    }
+
+    pub fn ready(&self, geometry: Geometry) -> Result<(), String> {
+        let _dpi = DpiScope::physical()?;
+        self.check_ready(geometry, false)
+    }
+
+    pub fn cursor(&self, geometry: Geometry) -> Result<Point, String> {
+        let _dpi = DpiScope::physical()?;
+        self.check_ready(geometry, false)?;
+        let point = physical_cursor()?;
+        if !geometry.contains(point) {
+            return Err("The cursor is outside the calibrated client area.".into());
+        }
+        // SAFETY: MonitorFromPoint takes POINT by value.
+        if unsafe {
+            MonitorFromPoint(
+                POINT {
+                    x: point[0],
+                    y: point[1],
+                },
+                MONITOR_DEFAULTTONULL,
+            )
+        }
+        .is_null()
+        {
+            return Err("The cursor is off-screen.".into());
+        }
+        Ok(point)
+    }
+
+    pub fn sample(&self, geometry: Geometry, point: Point) -> Result<[u8; 3], String> {
+        let _dpi = DpiScope::physical()?;
+        self.check_ready(geometry, false)?;
+        if !geometry.contains(point) {
+            return Err("The point is outside the calibrated client area.".into());
+        }
+        // SAFETY: NULL HWND requests the screen DC; release immediately on this same thread.
+        let pixel = unsafe {
+            let dc = GetDC(null_mut());
+            if dc.is_null() {
+                return Err("Could not sample the target's visible pixel.".into());
+            }
+            let pixel = GetPixel(dc, point[0], point[1]);
+            ReleaseDC(null_mut(), dc);
+            pixel
+        };
+        if pixel != u32::MAX {
+            let [red, green, blue, _] = pixel.to_le_bytes();
+            return Ok([red, green, blue]);
+        }
+        // Fallback via 1x1 BitBlt if GetPixel returned CLR_INVALID.
+        let captured = bitblt_screen(point, [1, 1])?;
+        let [r, g, b, _] = captured.get_pixel(0, 0).0;
+        Ok([r, g, b])
+    }
+
+    /// Captures the attached window's full client area into an RGBA image in physical pixels.
+    #[allow(dead_code)]
+    pub fn capture_client(&self) -> Result<RgbaImage, String> {
+        let (_, image) = self.capture_client_with_geometry()?;
+        Ok(image)
+    }
+
+    /// Captures the attached window's full client area along with its physical `Geometry`.
+    pub fn capture_client_with_geometry(&self) -> Result<(Geometry, RgbaImage), String> {
+        let _dpi = DpiScope::physical()?;
+        let geometry = self.geometry_in_context()?;
+        validate_capture_size(geometry.size)?;
+        let root = self.0.root.hwnd();
+        let fg_match = root_ancestor(foreground()) == root;
+        let overlapped = own_window_overlaps(root, geometry.origin, geometry.size);
+        let image = if fg_match && !overlapped {
+            bitblt_screen(geometry.origin, geometry.size)
+                .or_else(|_| print_window_client(root, geometry.size))?
+        } else {
+            match print_window_client(root, geometry.size) {
+                Ok(image) => image,
+                Err(pw_err) => {
+                    if overlapped {
+                        return Err(format!(
+                            "{pw_err} Bring the target window to the foreground or use focus capture."
+                        ));
+                    }
+                    bitblt_screen(geometry.origin, geometry.size).map_err(|_| pw_err)?
+                }
+            }
+        };
+        Ok((geometry, image))
+    }
+
+    /// Briefly brings this target window to the foreground, waits for compositor/DX11 frame
+    /// presentation, captures via `BitBlt`, and restores focus back to `restore_hwnd` if given.
+    #[allow(dead_code)]
+    pub fn focus_and_capture(
+        &self,
+        restore_hwnd: Option<isize>,
+    ) -> Result<(Geometry, RgbaImage), String> {
+        let _dpi = DpiScope::physical()?;
+        if !self.root_is_live() {
+            return Err(CHANGED.into());
+        }
+        let target_hwnd = self.0.root.hwnd();
+        let was_foreground = root_ancestor(foreground()) == target_hwnd;
+        if !was_foreground {
+            // Allow foreground handoff before yielding focus away from WipeInk.
+            // SAFETY: ASFW_ANY is a documented User32 constant.
+            unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+            if !bring_to_foreground(target_hwnd) {
+                return Err(
+                    "Could not bring the target window to the foreground for capture.".into(),
+                );
+            }
+            thread::sleep(FOCUS_COMPOSE_WAIT);
+        }
+
+        let capture_result = self.capture_client_with_geometry();
+
+        if let Some(restore) = restore_hwnd
+            && restore != 0
+            && restore != target_hwnd as isize
+        {
+            let restore_ptr = restore as HWND;
+            // SAFETY: IsWindow checks if the caller-provided HWND is still valid.
+            if unsafe { IsWindow(restore_ptr) } != 0 {
+                let _ = bring_to_foreground(restore_ptr);
+            }
+        }
+
+        capture_result
+    }
+
+    /// Captures a rectangle `[origin, origin + size]` in physical desktop coordinates inside
+    /// the attached window's client area.
+    pub fn capture_region(&self, origin: Point, size: [u32; 2]) -> Result<RgbaImage, String> {
+        let _dpi = DpiScope::physical()?;
+        validate_capture_size(size)?;
+        let geometry = self.geometry_in_context()?;
+        if !geometry.contains_rect(origin, size) {
+            return Err("Capture region falls outside the attached window's client area.".into());
+        }
+        let root = self.0.root.hwnd();
+        let fg_match = root_ancestor(foreground()) == root;
+        let overlapped = own_window_overlaps(root, origin, size);
+        if fg_match
+            && !overlapped
+            && let Ok(image) = bitblt_screen(origin, size)
+        {
+            return Ok(image);
+        }
+        match print_window_client(root, geometry.size) {
+            Ok(full) => {
+                let offset = [
+                    (i64::from(origin[0]) - i64::from(geometry.origin[0])) as u32,
+                    (i64::from(origin[1]) - i64::from(geometry.origin[1])) as u32,
+                ];
+                Ok(crop_rgba(&full, offset, size))
+            }
+            Err(pw_err) => {
+                if overlapped {
+                    Err(pw_err)
+                } else {
+                    bitblt_screen(origin, size).map_err(|_| pw_err)
+                }
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn click(
+        &self,
+        geometry: Geometry,
+        point: Point,
+        frame: Duration,
+        stop: &AtomicBool,
+    ) -> Result<(), String> {
+        self.click_with_profile(geometry, point, SpeedProfile::from_frame(frame), stop)
+    }
+
+    #[allow(dead_code)]
+    pub fn drag(
+        &self,
+        geometry: Geometry,
+        from: Point,
+        to: Point,
+        frame: Duration,
+        stop: &AtomicBool,
+    ) -> Result<(), String> {
+        self.drag_with_profile(geometry, from, to, SpeedProfile::from_frame(frame), stop)
+    }
+
+    pub fn click_with_profile(
+        &self,
+        geometry: Geometry,
+        point: Point,
+        profile: SpeedProfile,
+        stop: &AtomicBool,
+    ) -> Result<(), String> {
+        let _dpi = DpiScope::physical()?;
+        let pacing = Pacing {
+            root: self.0.root.hwnd(),
+            stop,
+        };
+        self.check_ready(geometry, false)?;
+        if !geometry.contains(point) {
+            return Err("Click point is outside the calibrated client area.".into());
+        }
+        let desktop = VirtualScreen::read()?;
+        pacing.check(false)?;
+        pacing.move_and_settle(desktop, point, false, INITIAL_SETTLE_WAIT)?;
+        wait_precise(profile.move_delay, || {
+            pacing.check_near(point, point, false)
+        })?;
+        let button = LeftButton::press()?;
+        let result = wait_precise(profile.click_dwell, || {
+            pacing.check_near(point, point, true)
+        });
+        release_button(result, button)
+    }
+
+    /// Clicks a target UI element (palette swatch or tool button) with Unity/game-safe timing:
+    /// settles on hover, holds past a full ~30fps frame, releases, and keeps the cursor on the
+    /// element briefly so `OnPointerClick` completes before moving back to the canvas.
+    pub fn click_ui(
+        &self,
+        geometry: Geometry,
+        point: Point,
+        stop: &AtomicBool,
+    ) -> Result<(), String> {
+        let _dpi = DpiScope::physical()?;
+        let pacing = Pacing {
+            root: self.0.root.hwnd(),
+            stop,
+        };
+        self.check_ready(geometry, false)?;
+        if !geometry.contains(point) {
+            return Err("UI target point is outside the calibrated client area.".into());
+        }
+        let desktop = VirtualScreen::read()?;
+        pacing.check(false)?;
+        pacing.move_and_settle(desktop, point, false, INITIAL_SETTLE_WAIT)?;
+        wait_precise(UI_HOVER_SETTLE, || pacing.check_near(point, point, false))?;
+        let button = LeftButton::press()?;
+        let hold = wait_precise(UI_CLICK_HOLD, || pacing.check_near(point, point, true));
+        release_button(hold, button)?;
+        wait_precise(UI_POST_CLICK_SETTLE, || {
+            pacing.check_near(point, point, false)
+        })
+    }
+
+    pub fn drag_with_profile(
+        &self,
+        geometry: Geometry,
+        from: Point,
+        to: Point,
+        profile: SpeedProfile,
+        stop: &AtomicBool,
+    ) -> Result<(), String> {
+        if from == to {
+            return self.click_with_profile(geometry, from, profile, stop);
+        }
+        let _dpi = DpiScope::physical()?;
+        let pacing = Pacing {
+            root: self.0.root.hwnd(),
+            stop,
+        };
+        self.check_ready(geometry, false)?;
+        if !geometry.contains(from) || !geometry.contains(to) {
+            return Err("Stroke endpoint is outside the calibrated client area.".into());
+        }
+        let desktop = VirtualScreen::read()?;
+        pacing.check(false)?;
+        pacing.move_and_settle(desktop, from, false, INITIAL_SETTLE_WAIT)?;
+        wait_precise(profile.move_delay, || pacing.check_near(from, from, false))?;
+
+        let button = LeftButton::press()?;
+        let draw = (|| {
+            wait_precise(profile.press_dwell, || pacing.check_near(from, from, true))?;
+            let step_px = u64::from(profile.step_px.max(1));
+            let delta = [
+                i64::from(to[0]) - i64::from(from[0]),
+                i64::from(to[1]) - i64::from(from[1]),
+            ];
+            let steps = delta[0]
+                .unsigned_abs()
+                .max(delta[1].unsigned_abs())
+                .div_ceil(step_px);
+            let mut prev_prev = from;
+            let mut prev = from;
+            for step in 1..=steps {
+                let point = std::array::from_fn(|axis| {
+                    (i64::from(from[axis]) + delta[axis] * step as i64 / steps as i64) as i32
+                });
+                pacing.ensure_on_track(prev_prev, prev, true)?;
+                if point != prev {
+                    pacing.send_move(desktop, point)?;
+                }
+                if point == to {
+                    pacing.ensure_on_track(prev, to, true)?;
+                    wait_precise(profile.release_dwell, || pacing.check_near(prev, to, true))?;
+                } else {
+                    wait_precise(profile.step_dwell.max(profile.move_delay), || {
+                        pacing.check_near(prev, point, true)
+                    })?;
+                }
+                if step < steps {
+                    prev_prev = prev;
+                    prev = point;
+                }
+            }
+            Ok(())
+        })();
+        release_button(draw, button)
+    }
+
+    /// Drags a UI slider smoothly from `from` to `to` with reliable press/release dwells.
+    pub fn drag_slider(
+        &self,
+        geometry: Geometry,
+        from: Point,
+        to: Point,
+        profile: SpeedProfile,
+        stop: &AtomicBool,
+    ) -> Result<(), String> {
+        let slider_profile = SpeedProfile {
+            step_px: profile.step_px.clamp(4, 16),
+            move_delay: profile.move_delay.max(Duration::from_millis(2)),
+            press_dwell: profile.press_dwell.max(Duration::from_millis(25)),
+            step_dwell: profile.step_dwell.max(Duration::from_millis(4)),
+            release_dwell: profile.release_dwell.max(Duration::from_millis(25)),
+            click_dwell: profile.click_dwell.max(Duration::from_millis(30)),
+        };
+        self.drag_with_profile(geometry, from, to, slider_profile, stop)?;
+        let pacing = Pacing {
+            root: self.0.root.hwnd(),
+            stop,
+        };
+        wait_precise(UI_POST_CLICK_SETTLE, || pacing.check_near(to, to, false))
+    }
+
+    /// Sets a continuous horizontal/linear slider (`track_start` .. `track_end`) to `ratio` in `0.0..=1.0`.
+    /// Drags from the further track endpoint to the target point to reset any handle click offset.
+    pub fn set_slider_ratio(
+        &self,
+        geometry: Geometry,
+        track_start: Point,
+        track_end: Point,
+        ratio: f32,
+        profile: SpeedProfile,
+        stop: &AtomicBool,
+    ) -> Result<(), String> {
+        let target = slider_point(track_start, track_end, ratio);
+        let dist_sq = |a: Point, b: Point| {
+            let dx = i64::from(a[0]) - i64::from(b[0]);
+            let dy = i64::from(a[1]) - i64::from(b[1]);
+            dx * dx + dy * dy
+        };
+        let anchor = if dist_sq(target, track_start) >= dist_sq(target, track_end) {
+            track_start
+        } else {
+            track_end
+        };
+        if dist_sq(anchor, target) >= 16 {
+            self.drag_slider(geometry, anchor, target, profile, stop)
+        } else {
+            self.click_ui(geometry, target, stop)
+        }
+    }
+
+    fn root_is_live(&self) -> bool {
+        let Identity {
+            root,
+            process,
+            process_sync,
+            thread,
+            thread_sync,
+            created,
+            ..
+        } = self.0.as_ref();
+        // SAFETY: IsWindow, GetAncestor, and GetWindowThreadProcessId only inspect User32 IDs.
+        let window_ok = unsafe {
+            IsWindow(root.hwnd()) != 0
+                && Window::get(root.hwnd()) == Some(*root)
+                && GetAncestor(root.hwnd(), GA_ROOT) == root.hwnd()
+        };
+        if !window_ok {
+            return false;
+        }
+        if let Some(proc_handle) = process.as_ref() {
+            let handle = proc_handle.as_raw_handle();
+            // SAFETY: open handle, zero-timeout WaitForSingleObject cannot block.
+            if *process_sync && unsafe { WaitForSingleObject(handle, 0) } != WAIT_TIMEOUT {
+                return false;
+            }
+            if let Some(expected_created) = created
+                && creation_time(handle) != Some(*expected_created)
+            {
+                return false;
+            }
+        }
+        if let Some(thread_handle) = thread.as_ref() {
+            let handle = thread_handle.as_raw_handle();
+            // SAFETY: open handle, zero-timeout WaitForSingleObject cannot block.
+            if *thread_sync && unsafe { WaitForSingleObject(handle, 0) } != WAIT_TIMEOUT {
+                return false;
+            }
+            // SAFETY: thread handle was opened with THREAD_QUERY_LIMITED_INFORMATION.
+            let tid_pid = unsafe { GetProcessIdOfThread(handle) };
+            if tid_pid != 0 && tid_pid != root.process {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn geometry_in_context(&self) -> Result<Geometry, String> {
+        let root = self.0.root.hwnd();
+        if !self.root_is_live() {
+            return Err(CHANGED.into());
+        }
+        // SAFETY: these queries take a User32 identifier, not a dereferenced pointer.
+        let visible = unsafe { IsWindowVisible(root) != 0 && IsIconic(root) == 0 };
+        if !visible || is_cloaked(root) == Some(true) {
+            return Err("The calibrated window is hidden or minimized.".into());
+        }
+        client_geometry(root).ok_or_else(|| "Could not read the target client geometry.".into())
+    }
+
+    fn check_ready(&self, geometry: Geometry, pressed: bool) -> Result<(), String> {
+        let root = self.0.root;
+        if self.geometry_in_context()? != geometry {
+            return Err(GEOMETRY_CHANGED.into());
+        }
+        if root_ancestor(foreground()) != root.hwnd() {
+            return Err(FOREGROUND.into());
+        }
+        let mut info = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: info is writable and cbSize is initialized; root is an opaque HWND.
+        if unsafe { GetGUIThreadInfo(root.thread, &mut info) } != 0 {
+            if (!info.hwndActive.is_null() && root_ancestor(info.hwndActive) != root.hwnd())
+                || unsafe { IsWindowEnabled(root.hwnd()) } == 0
+            {
+                return Err(FOREGROUND.into());
+            }
+            if info.flags
+                & (GUI_INMENUMODE | GUI_INMOVESIZE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE)
+                != 0
+            {
+                return Err("Close menus and finish moving or resizing before drawing.".into());
+            }
+        } else if unsafe { IsWindowEnabled(root.hwnd()) } == 0 {
+            return Err(FOREGROUND.into());
+        }
+        if mouse_buttons_down(pressed) {
+            return Err("Release the mouse buttons before using the calibrated target.".into());
+        }
+        Ok(())
+    }
+}
+
+fn release_button(result: Result<(), String>, button: LeftButton) -> Result<(), String> {
+    match (result, button.release()) {
+        (res, Ok(())) => res,
+        (Ok(()), Err(release)) => Err(format!(
+            "Could not release the Windows mouse button: {release}"
+        )),
+        (Err(error), Err(release)) => Err(format!(
+            "{error} Could not release the Windows mouse button: {release}"
+        )),
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct VirtualScreen {
+    origin: Point,
+    size: Point,
+}
+
+impl VirtualScreen {
+    fn read() -> Result<Self, String> {
+        // SAFETY: all metric indices are valid. The caller selected physical DPI awareness.
+        let screen = unsafe {
+            Self {
+                origin: [
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                ],
+                size: [
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                ],
+            }
+        };
+        if screen
+            .size
+            .into_iter()
+            .any(|size| !(1..=65_536).contains(&size))
+        {
+            return Err(
+                "The virtual screen cannot be addressed precisely with Windows pointer input."
+                    .into(),
+            );
+        }
+        Ok(screen)
+    }
+
+    fn normalize(self, point: Point) -> Result<Point, String> {
+        let mut absolute = [0; 2];
+        for axis in 0..2 {
+            let offset = i64::from(point[axis]) - i64::from(self.origin[axis]);
+            let size = i64::from(self.size[axis]);
+            if !(0..size).contains(&offset) {
+                return Err("The point is outside the virtual screen.".into());
+            }
+            // Address the center of the pixel's bucket in the 16-bit virtual desktop.
+            absolute[axis] = ((offset * 65_536 + 32_768) / size) as i32;
+        }
+        Ok(absolute)
+    }
+}
+
+struct Pacing<'a> {
+    root: HWND,
+    stop: &'a AtomicBool,
+}
+
+impl Pacing<'_> {
+    fn check(&self, pressed: bool) -> Result<(), String> {
+        if self.stop.load(Ordering::Acquire) {
+            return Err("External drawing was stopped.".into());
+        }
+        if root_ancestor(foreground()) != self.root {
+            return Err(FOREGROUND.into());
+        }
+        if mouse_buttons_down(pressed)
+            || [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+                .into_iter()
+                .any(key_down)
+        {
+            return Err("Release mouse buttons and modifier keys before drawing.".into());
+        }
+        Ok(())
+    }
+
+    fn check_near(&self, seg_a: Point, seg_b: Point, pressed: bool) -> Result<(), String> {
+        self.check(pressed)?;
+        let cursor = physical_cursor()?;
+        if !cursor_on_segment(cursor, seg_a, seg_b, USER_OVERRIDE_TOLERANCE_PX) {
+            return Err(POINTER_MOVED.into());
+        }
+        Ok(())
+    }
+
+    fn send_move(&self, desktop: VirtualScreen, point: Point) -> Result<(), String> {
+        let position = desktop.normalize(point)?;
+        send_mouse(
+            MOUSEEVENTF_MOVE
+                | MOUSEEVENTF_ABSOLUTE
+                | MOUSEEVENTF_VIRTUALDESK
+                | MOUSEEVENTF_MOVE_NOCOALESCE,
+            position,
+        )
+    }
+
+    fn move_and_settle(
+        &self,
+        desktop: VirtualScreen,
+        point: Point,
+        pressed: bool,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.check(pressed)?;
+        if cursor_within(physical_cursor()?, point, 0) {
+            return Ok(());
+        }
+        self.send_move(desktop, point)?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.check(pressed)?;
+            if cursor_within(physical_cursor()?, point, USER_OVERRIDE_TOLERANCE_PX) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err("Windows did not move the pointer to the calibrated point.".into());
+            }
+            thread::yield_now();
+        }
+    }
+
+    fn ensure_on_track(&self, prev_prev: Point, prev: Point, pressed: bool) -> Result<(), String> {
+        self.check(pressed)?;
+        let cursor = physical_cursor()?;
+        if cursor_within(cursor, prev, USER_OVERRIDE_TOLERANCE_PX) {
+            return Ok(());
+        }
+        if !cursor_on_segment(cursor, prev_prev, prev, USER_OVERRIDE_TOLERANCE_PX) {
+            return Err(POINTER_MOVED.into());
+        }
+        let deadline = Instant::now() + CATCHUP_WAIT;
+        loop {
+            self.check(pressed)?;
+            let cursor = physical_cursor()?;
+            if cursor_within(cursor, prev, USER_OVERRIDE_TOLERANCE_PX) {
+                return Ok(());
+            }
+            if !cursor_on_segment(cursor, prev_prev, prev, USER_OVERRIDE_TOLERANCE_PX) {
+                return Err(POINTER_MOVED.into());
+            }
+            if Instant::now() >= deadline {
+                // Cursor is still on-segment near the target; avoid spinning longer.
+                return Ok(());
+            }
+            thread::yield_now();
+        }
+    }
+}
+
+fn wait_precise(duration: Duration, check: impl Fn() -> Result<(), String>) -> Result<(), String> {
+    if duration.is_zero() {
+        return check();
+    }
+    let deadline = Instant::now() + duration;
+    loop {
+        check()?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        if remaining > Duration::from_millis(2) {
+            thread::sleep((remaining - Duration::from_millis(1)).min(INPUT_CHECK_INTERVAL));
+        } else {
+            thread::yield_now();
+        }
+    }
+}
+
+fn cursor_within(cursor: Point, target: Point, tolerance: i64) -> bool {
+    (i64::from(cursor[0]) - i64::from(target[0])).abs() <= tolerance
+        && (i64::from(cursor[1]) - i64::from(target[1])).abs() <= tolerance
+}
+
+fn cursor_on_segment(cursor: Point, a: Point, b: Point, tolerance: i64) -> bool {
+    point_to_segment_sq(cursor, a, b) <= tolerance * tolerance
+}
+
+fn point_to_segment_sq(p: Point, a: Point, b: Point) -> i64 {
+    let ax = i64::from(a[0]);
+    let ay = i64::from(a[1]);
+    let bx = i64::from(b[0]);
+    let by = i64::from(b[1]);
+    let px = i64::from(p[0]);
+    let py = i64::from(p[1]);
+    let abx = bx - ax;
+    let aby = by - ay;
+    let len_sq = abx * abx + aby * aby;
+    if len_sq == 0 {
+        let dx = px - ax;
+        let dy = py - ay;
+        return dx * dx + dy * dy;
+    }
+    let apx = px - ax;
+    let apy = py - ay;
+    let dot = (apx * abx + apy * aby).clamp(0, len_sq);
+    let num_x = apx * len_sq - abx * dot;
+    let num_y = apy * len_sq - aby * dot;
+    let dist_sq_scaled = (num_x as i128) * (num_x as i128) + (num_y as i128) * (num_y as i128);
+    let denom = (len_sq as i128) * (len_sq as i128);
+    ((dist_sq_scaled + denom - 1) / denom) as i64
+}
+
+fn slider_point(start: Point, end: Point, ratio: f32) -> Point {
+    let t = f64::from(ratio.clamp(0.0, 1.0));
+    std::array::from_fn(|axis| {
+        let s = f64::from(start[axis]);
+        let e = f64::from(end[axis]);
+        (s + (e - s) * t).round() as i32
+    })
+}
+
+struct LeftButton(bool);
+
+impl LeftButton {
+    fn press() -> Result<Self, String> {
+        send_mouse(MOUSEEVENTF_LEFTDOWN, [0; 2])?;
+        Ok(Self(true))
+    }
+
+    fn release(mut self) -> Result<(), String> {
+        self.0 = false;
+        send_mouse(MOUSEEVENTF_LEFTUP, [0; 2])
+    }
+}
+
+impl Drop for LeftButton {
+    fn drop(&mut self) {
+        if self.0 {
+            let _ = send_mouse(MOUSEEVENTF_LEFTUP, [0; 2]);
+        }
+    }
+}
+
+fn send_mouse(flags: MOUSE_EVENT_FLAGS, [dx, dy]: Point) -> Result<(), String> {
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    };
+    // SAFETY: INPUT has a matching mouse union member, valid size, and lives through the call.
+    let error = unsafe {
+        SetLastError(ERROR_SUCCESS);
+        if SendInput(1, &input, size_of::<INPUT>() as i32) == 1 {
+            return Ok(());
+        }
+        GetLastError()
+    };
+    if error == ERROR_SUCCESS {
+        Err("Windows rejected pointer input.".into())
+    } else {
+        Err(format!("Windows rejected pointer input (error {error})."))
+    }
+}
+
+fn validate_capture_size([w, h]: [u32; 2]) -> Result<(), String> {
+    if w == 0 || h == 0 || w > MAX_CAPTURE_DIM || h > MAX_CAPTURE_DIM {
+        return Err("Capture dimensions are empty or exceed the maximum supported size.".into());
+    }
+    if u64::from(w) * u64::from(h) > MAX_CAPTURE_PIXELS {
+        return Err("Capture area exceeds the maximum pixel budget.".into());
+    }
+    Ok(())
+}
+
+struct ScreenDc(HDC);
+
+impl ScreenDc {
+    fn acquire() -> Result<Self, String> {
+        // SAFETY: NULL requests the screen DC; released in Drop on the same thread.
+        let dc = unsafe { GetDC(null_mut()) };
+        if dc.is_null() {
+            Err("Could not acquire screen device context.".into())
+        } else {
+            Ok(Self(dc))
+        }
+    }
+}
+
+impl Drop for ScreenDc {
+    fn drop(&mut self) {
+        // SAFETY: self.0 was returned by GetDC(null_mut()).
+        unsafe { ReleaseDC(null_mut(), self.0) };
+    }
+}
+
+struct CompatibleDc(HDC);
+
+impl CompatibleDc {
+    fn create(reference: HDC) -> Result<Self, String> {
+        // SAFETY: reference is a valid screen HDC.
+        let dc = unsafe { CreateCompatibleDC(reference) };
+        if dc.is_null() {
+            Err("Could not create memory device context.".into())
+        } else {
+            Ok(Self(dc))
+        }
+    }
+}
+
+impl Drop for CompatibleDc {
+    fn drop(&mut self) {
+        // SAFETY: self.0 was created by CreateCompatibleDC.
+        unsafe { DeleteDC(self.0) };
+    }
+}
+
+struct CompatibleBitmap(HBITMAP);
+
+impl CompatibleBitmap {
+    fn create(reference: HDC, w: i32, h: i32) -> Result<Self, String> {
+        // SAFETY: reference is a valid screen HDC and dimensions are validated positive.
+        let bmp = unsafe { CreateCompatibleBitmap(reference, w, h) };
+        if bmp.is_null() {
+            Err("Could not allocate capture bitmap.".into())
+        } else {
+            Ok(Self(bmp))
+        }
+    }
+}
+
+impl Drop for CompatibleBitmap {
+    fn drop(&mut self) {
+        // SAFETY: self.0 was created by CreateCompatibleBitmap and is deselected first.
+        unsafe { DeleteObject(self.0 as HGDIOBJ) };
+    }
+}
+
+struct SelectedObject {
+    dc: HDC,
+    previous: HGDIOBJ,
+}
+
+impl SelectedObject {
+    fn select(dc: HDC, obj: HGDIOBJ) -> Result<Self, String> {
+        // SAFETY: dc and obj are valid GDI handles on this thread.
+        let previous = unsafe { SelectObject(dc, obj) };
+        if previous.is_null() {
+            Err("Could not select capture bitmap into memory DC.".into())
+        } else {
+            Ok(Self { dc, previous })
+        }
+    }
+}
+
+impl Drop for SelectedObject {
+    fn drop(&mut self) {
+        // SAFETY: restores the DC's original GDI object before bitmap destruction.
+        unsafe { SelectObject(self.dc, self.previous) };
+    }
+}
+
+fn bitblt_screen(origin: Point, [w, h]: [u32; 2]) -> Result<RgbaImage, String> {
+    let screen = ScreenDc::acquire()?;
+    let mem = CompatibleDc::create(screen.0)?;
+    let bitmap = CompatibleBitmap::create(screen.0, w as i32, h as i32)?;
+    let selected = SelectedObject::select(mem.0, bitmap.0 as HGDIOBJ)?;
+    // SAFETY: mem.0 has bitmap selected and coordinates were validated.
+    let ok = unsafe {
+        BitBlt(
+            mem.0, 0, 0, w as i32, h as i32, screen.0, origin[0], origin[1], SRCCOPY,
+        )
+    };
+    drop(selected);
+    if ok == 0 {
+        return Err("BitBlt screen capture failed.".into());
+    }
+    read_dib_rgba(screen.0, bitmap.0, w, h)
+}
+
+fn print_window_client(hwnd: HWND, [w, h]: [u32; 2]) -> Result<RgbaImage, String> {
+    let screen = ScreenDc::acquire()?;
+    let mem = CompatibleDc::create(screen.0)?;
+    let bitmap = CompatibleBitmap::create(screen.0, w as i32, h as i32)?;
+    let selected = SelectedObject::select(mem.0, bitmap.0 as HGDIOBJ)?;
+    // SAFETY: hwnd is a live window, mem.0 has a matching client-sized bitmap selected.
+    let ok = unsafe { PrintWindow(hwnd, mem.0, PW_CLIENTONLY | PW_RENDERFULLCONTENT) };
+    drop(selected);
+    if ok == 0 {
+        return Err("PrintWindow capture failed.".into());
+    }
+    read_dib_rgba_checked(screen.0, bitmap.0, w, h)
+}
+
+fn read_dib_rgba(dc: HDC, bitmap: HBITMAP, w: u32, h: u32) -> Result<RgbaImage, String> {
+    let mut buf = read_dib_bgra(dc, bitmap, w, h)?;
+    bgra_to_rgba(&mut buf);
+    RgbaImage::from_raw(w, h, buf).ok_or_else(|| "Invalid capture image dimensions.".into())
+}
+
+fn read_dib_rgba_checked(dc: HDC, bitmap: HBITMAP, w: u32, h: u32) -> Result<RgbaImage, String> {
+    let mut buf = read_dib_bgra(dc, bitmap, w, h)?;
+    if is_uniform_bgra_rgb(&buf) {
+        return Err("Window capture returned a blank or uniform surface.".into());
+    }
+    bgra_to_rgba(&mut buf);
+    RgbaImage::from_raw(w, h, buf).ok_or_else(|| "Invalid capture image dimensions.".into())
+}
+
+fn is_uniform_bgra_rgb(buf: &[u8]) -> bool {
+    let mut chunks = buf.as_chunks::<4>().0.iter();
+    let Some(&[b0, g0, r0, _]) = chunks.next() else {
+        return true;
+    };
+    chunks.all(|&[b, g, r, _]| b == b0 && g == g0 && r == r0)
+}
+
+fn read_dib_bgra(dc: HDC, bitmap: HBITMAP, w: u32, h: u32) -> Result<Vec<u8>, String> {
+    let mut bmi = BITMAPINFO::default();
+    bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = w as i32;
+    bmi.bmiHeader.biHeight = -(h as i32);
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+    // SAFETY: bitmap is deselected, buf has exact capacity for w*h*4 BGRA bytes, bmi is top-down.
+    let lines = unsafe {
+        GetDIBits(
+            dc,
+            bitmap,
+            0,
+            h,
+            buf.as_mut_ptr().cast(),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        )
+    };
+    if lines == 0 {
+        return Err("GetDIBits failed to read captured pixels.".into());
+    }
+    Ok(buf)
+}
+
+fn bgra_to_rgba(buf: &mut [u8]) {
+    for px in buf.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+        px[3] = 255;
+    }
+}
+
+fn crop_rgba(source: &RgbaImage, [ox, oy]: [u32; 2], [w, h]: [u32; 2]) -> RgbaImage {
+    image::imageops::crop_imm(source, ox, oy, w, h).to_image()
+}
+
+/// Checks only WipeInk's own windows (e.g., Monitor overlay) above `root` during capture,
+/// so we use `PrintWindow` instead of capturing our own overlay on top of the target.
+fn own_window_overlaps(root: HWND, origin: Point, size: [u32; 2]) -> bool {
+    // SAFETY: GetCurrentProcessId has no pointer arguments.
+    let own_pid = unsafe { GetCurrentProcessId() };
+    let right = i64::from(origin[0]) + i64::from(size[0]);
+    let bottom = i64::from(origin[1]) + i64::from(size[1]);
+    let mut window = root;
+    for _ in 0..64 {
+        // SAFETY: non-blocking User32 state queries.
+        unsafe {
+            window = GetWindow(window, GW_HWNDPREV);
+            if window.is_null() {
+                return false;
+            }
+            if IsWindowVisible(window) == 0 || IsIconic(window) != 0 {
+                continue;
+            }
+            let mut pid = 0;
+            GetWindowThreadProcessId(window, &mut pid);
+            if pid != own_pid {
+                continue;
+            }
+            let mut rect = RECT::default();
+            if GetWindowRect(window, &mut rect) == 0 {
+                continue;
+            }
+            if i64::from(rect.left) < right
+                && i64::from(rect.right) > i64::from(origin[0])
+                && i64::from(rect.top) < bottom
+                && i64::from(rect.bottom) > i64::from(origin[1])
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn current_process_id() -> u32 {
+    // SAFETY: GetCurrentProcessId takes no pointers or buffers.
+    unsafe { GetCurrentProcessId() }
+}
+
+#[allow(dead_code)]
+struct EnumWindowsState {
+    own_pid: u32,
+    candidates: Vec<WindowCandidate>,
+}
+
+#[allow(dead_code)]
+unsafe extern "system" fn collect_window_candidate(hwnd: HWND, lparam: LPARAM) -> i32 {
+    if hwnd.is_null() {
+        return 1;
+    }
+    // SAFETY: lparam was created from &mut EnumWindowsState for the duration of EnumWindows.
+    let state = unsafe { &mut *(lparam as *mut EnumWindowsState) };
+    // SAFETY: User32 queries operate on opaque window handles without dereferencing pointers.
+    let visible = unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 };
+    if !visible || is_cloaked(hwnd) == Some(true) {
+        return 1;
+    }
+    // SAFETY: GetAncestor validates and traverses the window's parent chain.
+    if unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd {
+        return 1;
+    }
+    let Some(win) = Window::get(hwnd) else {
+        return 1;
+    };
+    if win.process == state.own_pid {
+        return 1;
+    }
+    if is_class(hwnd, "Progman") {
+        return 1;
+    }
+    let mut rect = RECT::default();
+    // SAFETY: rect is writable local storage.
+    if unsafe { GetClientRect(hwnd, &mut rect) } == 0 {
+        return 1;
+    }
+    if rect.right < MIN_PICKER_WIDTH || rect.bottom < MIN_PICKER_HEIGHT {
+        return 1;
+    }
+
+    let title = read_window_title(hwnd);
+    let (process, _) = open_process_optional(win.process);
+    let process_name = process
+        .as_ref()
+        .and_then(|handle| process_exe_name(handle.as_raw_handle()))
+        .unwrap_or_default();
+    if title.is_empty() && process_name.is_empty() {
+        return 1;
+    }
+    let exe_opt = (!process_name.is_empty()).then_some(process_name.as_str());
+    let (kind, _) = classify_target(hwnd, exe_opt, &title);
+
+    state.candidates.push(WindowCandidate {
+        hwnd: hwnd as isize,
+        kind,
+        title,
+        process_name,
+        size: [rect.right as u32, rect.bottom as u32],
+    });
+    1
+}
+
+#[allow(dead_code)]
+fn sort_window_candidates(candidates: &mut [WindowCandidate]) {
+    candidates.sort_by_key(|candidate| match candidate.kind {
+        TargetKind::Rust => 0_u8,
+        TargetKind::Paint => 1_u8,
+        TargetKind::Custom => 2_u8,
+    });
+}
+
+#[allow(dead_code)]
+struct OwnWindowSearch {
+    own_pid: u32,
+    found: HWND,
+}
+
+#[allow(dead_code)]
+fn own_root_hwnd(hwnd: HWND, own_pid: u32) -> Option<HWND> {
+    if hwnd.is_null() {
+        return None;
+    }
+    let root = root_ancestor(hwnd);
+    let win = Window::get(root)?;
+    if win.process != own_pid {
+        return None;
+    }
+    // SAFETY: opaque HWND visibility checks.
+    let visible = unsafe { IsWindowVisible(root) != 0 && IsIconic(root) == 0 };
+    visible.then_some(root)
+}
+
+#[allow(dead_code)]
+unsafe extern "system" fn find_own_window_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
+    if hwnd.is_null() {
+        return 1;
+    }
+    // SAFETY: lparam was created from &mut OwnWindowSearch for the duration of EnumWindows.
+    let state = unsafe { &mut *(lparam as *mut OwnWindowSearch) };
+    if let Some(root) = own_root_hwnd(hwnd, state.own_pid) {
+        state.found = root;
+        return 0;
+    }
+    1
+}
+
+#[allow(dead_code)]
+fn bring_to_foreground(hwnd: HWND) -> bool {
+    // SAFETY: hwnd is a validated live root HWND.
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        let mut switched = SetForegroundWindow(hwnd) != 0;
+        if switched && root_ancestor(foreground()) == hwnd {
+            return true;
+        }
+        if switched {
+            thread::sleep(Duration::from_millis(10));
+            if root_ancestor(foreground()) == hwnd {
+                return true;
+            }
+        }
+        let fg = foreground();
+        let fg_tid = if fg.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(fg, null_mut())
+        };
+        let cur_tid = GetCurrentThreadId();
+        let attached =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+        BringWindowToTop(hwnd);
+        switched = SetForegroundWindow(hwnd) != 0 || switched;
+        if attached {
+            AttachThreadInput(cur_tid, fg_tid, 0);
+        }
+        if root_ancestor(foreground()) == hwnd {
+            return true;
+        }
+        let deadline = Instant::now() + Duration::from_millis(40);
+        while Instant::now() < deadline {
+            if root_ancestor(foreground()) == hwnd {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        switched
+    }
+}
+
+fn foreground() -> HWND {
+    // SAFETY: no inputs or out parameters.
+    unsafe { GetForegroundWindow() }
+}
+
+fn root_ancestor(hwnd: HWND) -> HWND {
+    if hwnd.is_null() {
+        return hwnd;
+    }
+    // SAFETY: GetAncestor returns the root window for an opaque HWND.
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    if root.is_null() { hwnd } else { root }
+}
+
+fn physical_cursor() -> Result<Point, String> {
+    let mut cursor = POINT::default();
+    // SAFETY: cursor is a valid out parameter; no system input state is changed.
+    if unsafe { GetPhysicalCursorPos(&mut cursor) } == 0 {
+        return Err("Could not read the physical cursor position.".into());
+    }
+    Ok([cursor.x, cursor.y])
+}
+
+fn mouse_buttons_down(own_left_down: bool) -> bool {
+    (!own_left_down && key_down(VK_LBUTTON))
+        || [VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+            .into_iter()
+            .any(key_down)
+}
+
+fn key_down(key: u16) -> bool {
+    // SAFETY: callers supply valid virtual keys. Only the high bit reports the current state.
+    unsafe { GetAsyncKeyState(i32::from(key)) < 0 }
+}
+
+fn open_process_optional(pid: u32) -> (Option<OwnedHandle>, bool) {
+    // SAFETY: only limited query/sync access requested; gracefully returns None if blocked (e.g. EAC).
+    unsafe {
+        let full = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        );
+        if !full.is_null() {
+            return (Some(OwnedHandle::from_raw_handle(full)), true);
+        }
+        let query = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if !query.is_null() {
+            return (Some(OwnedHandle::from_raw_handle(query)), false);
+        }
+        (None, false)
+    }
+}
+
+fn open_thread_optional(tid: u32) -> (Option<OwnedHandle>, bool) {
+    // SAFETY: only limited query/sync access requested; gracefully returns None if blocked.
+    unsafe {
+        let full = OpenThread(
+            THREAD_QUERY_LIMITED_INFORMATION | THREAD_SYNCHRONIZE,
+            0,
+            tid,
+        );
+        if !full.is_null() {
+            return (Some(OwnedHandle::from_raw_handle(full)), true);
+        }
+        let query = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, tid);
+        if !query.is_null() {
+            return (Some(OwnedHandle::from_raw_handle(query)), false);
+        }
+        (None, false)
+    }
+}
+
+fn is_class(hwnd: HWND, expected: &str) -> bool {
+    let mut class = [0u16; 128];
+    // SAFETY: class is a writable UTF-16 buffer with the specified capacity.
+    let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+    len > 0
+        && class[..len as usize]
+            .iter()
+            .copied()
+            .eq(expected.encode_utf16())
+}
+
+fn read_window_title(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    // SAFETY: buf is writable UTF-16 storage of length 256.
+    let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+        .trim()
+        .to_owned()
+}
+
+fn creation_time(process: HANDLE) -> Option<u64> {
+    let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: process is an open query handle; all four times have separate valid storage.
+    (unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) } != 0)
+        .then(|| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+fn process_exe_name(process: HANDLE) -> Option<String> {
+    let mut image = [0u16; MAX_PATH as usize];
+    let mut image_len = image.len() as u32;
+    // SAFETY: process is a query handle; image and image_len are valid outputs.
+    if unsafe { QueryFullProcessImageNameW(process, 0, image.as_mut_ptr(), &mut image_len) } == 0 {
+        return None;
+    }
+    let full = String::from_utf16(&image[..image_len as usize]).ok()?;
+    Path::new(&full)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+}
+
+fn classify_target(hwnd: HWND, exe_name: Option<&str>, title: &str) -> (TargetKind, String) {
+    let is_rust_exe = exe_name.is_some_and(|exe| {
+        exe.eq_ignore_ascii_case("RustClient.exe") || exe.eq_ignore_ascii_case("Rust.exe")
+    });
+    let is_paint_exe = exe_name.is_some_and(|exe| exe.eq_ignore_ascii_case("mspaint.exe"));
+    let is_unity = is_class(hwnd, "UnityWndClass");
+    let is_paint_class = is_class(hwnd, "MSPaintApp");
+
+    if is_paint_class || is_paint_exe {
+        return (TargetKind::Paint, "Microsoft Paint".to_owned());
+    }
+    if is_rust_exe || (is_unity && title.eq_ignore_ascii_case("Rust")) {
+        return (TargetKind::Rust, "Rust".to_owned());
+    }
+    let label = if !title.is_empty() {
+        title.to_owned()
+    } else if let Some(exe) = exe_name {
+        exe.to_owned()
+    } else {
+        "External window".to_owned()
+    };
+    (TargetKind::Custom, label)
+}
+
+struct DpiScope(DPI_AWARENESS_CONTEXT);
+
+impl DpiScope {
+    fn physical() -> Result<Self, String> {
+        // SAFETY: enter the physical DPI context for this thread only.
+        let previous =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        (!previous.is_null())
+            .then(|| Self(previous))
+            .ok_or_else(|| "Could not read physical Windows client coordinates.".into())
+    }
+}
+
+impl Drop for DpiScope {
+    fn drop(&mut self) {
+        // SAFETY: restores an OS-returned context on the same thread that entered it.
+        unsafe { SetThreadDpiAwarenessContext(self.0) };
+    }
+}
+
+fn client_geometry(hwnd: HWND) -> Option<Geometry> {
+    let mut client = RECT::default();
+    let mut origin = POINT::default();
+    // SAFETY: called in the physical DPI scope, with writable locals and only an opaque HWND.
+    let dpi = unsafe {
+        if GetClientRect(hwnd, &mut client) == 0 || ClientToScreen(hwnd, &mut origin) == 0 {
+            return None;
+        }
+        GetDpiForWindow(hwnd)
+    };
+    (client.right > 0 && client.bottom > 0 && dpi != 0).then_some(Geometry {
+        origin: [origin.x, origin.y],
+        size: [client.right as u32, client.bottom as u32],
+        dpi,
+    })
+}
+
+fn is_cloaked(hwnd: HWND) -> Option<bool> {
+    let mut cloaked = 0u32;
+    // SAFETY: DWMWA_CLOAKED returns a DWORD in the supplied, correctly sized buffer.
+    let result = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED as u32,
+            (&mut cloaked as *mut u32).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    (result >= 0).then_some(cloaked != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absolute_pointer_mapping_addresses_negative_and_last_pixels() {
+        let screen = VirtualScreen {
+            origin: [-1_920, -120],
+            size: [3_840, 1_200],
+        };
+        for point in [[-1_920, -120], [-1, -1], [0, 0], [1_919, 1_079]] {
+            let absolute = screen.normalize(point).unwrap();
+            let landed: Point = std::array::from_fn(|axis| {
+                screen.origin[axis] + absolute[axis] * screen.size[axis] / 65_536
+            });
+            assert_eq!(landed, point);
+        }
+        assert!(screen.normalize([1_920, 0]).is_err());
+        assert!(screen.normalize([-1_921, 0]).is_err());
+    }
+
+    #[test]
+    fn geometry_contains_points_and_subrects() {
+        let geo = Geometry {
+            origin: [-100, 50],
+            size: [800, 600],
+            dpi: 96,
+        };
+        assert!(geo.contains([-100, 50]));
+        assert!(geo.contains([699, 649]));
+        assert!(!geo.contains([700, 50]));
+        assert!(!geo.contains([-101, 50]));
+
+        assert!(geo.contains_rect([-100, 50], [800, 600]));
+        assert!(geo.contains_rect([0, 100], [100, 200]));
+        assert!(!geo.contains_rect([0, 100], [0, 200]));
+        assert!(!geo.contains_rect([601, 100], [100, 100]));
+    }
+
+    #[test]
+    fn point_to_segment_sq_detects_user_grab_outside_tolerance() {
+        assert_eq!(point_to_segment_sq([150, 100], [100, 100], [200, 100]), 0);
+        assert!(cursor_on_segment([150, 110], [100, 100], [200, 100], 12));
+        assert!(!cursor_on_segment([150, 113], [100, 100], [200, 100], 12));
+        assert!(!cursor_on_segment([80, 100], [100, 100], [200, 100], 12));
+        assert!(cursor_on_segment([105, 105], [100, 100], [100, 100], 12));
+    }
+
+    #[test]
+    fn slider_ratio_clamps_and_interpolates_endpoints() {
+        assert_eq!(slider_point([100, 50], [300, 50], -0.5), [100, 50]);
+        assert_eq!(slider_point([100, 50], [300, 50], 0.0), [100, 50]);
+        assert_eq!(slider_point([100, 50], [300, 50], 0.5), [200, 50]);
+        assert_eq!(slider_point([100, 50], [300, 50], 1.5), [300, 50]);
+    }
+
+    #[test]
+    fn speed_profile_presets_and_from_frame() {
+        let turbo = SpeedProfile::preset(SpeedPreset::Turbo);
+        let fast = SpeedProfile::preset(SpeedPreset::Fast);
+        let balanced = SpeedProfile::preset(SpeedPreset::Balanced);
+        let safe = SpeedProfile::preset(SpeedPreset::Safe);
+        assert!(turbo.step_px > fast.step_px && fast.step_px > balanced.step_px);
+        assert!(balanced.step_px > safe.step_px);
+        assert!(turbo.press_dwell <= fast.press_dwell);
+        assert_eq!(SpeedProfile::from_frame(Duration::from_millis(2)), turbo);
+        assert_eq!(SpeedProfile::from_frame(Duration::from_millis(8)), fast);
+    }
+
+    #[test]
+    fn bgra_to_rgba_swaps_channels_and_forces_opaque_alpha() {
+        let mut raw = [10_u8, 20, 30, 0, 200, 150, 100, 42];
+        bgra_to_rgba(&mut raw);
+        assert_eq!(raw, [30, 20, 10, 255, 100, 150, 200, 255]);
+    }
+
+    #[test]
+    fn uniform_bgra_rgb_detects_all_black_and_solid_frames() {
+        assert!(is_uniform_bgra_rgb(&[]));
+        assert!(is_uniform_bgra_rgb(&[0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(is_uniform_bgra_rgb(&[0, 0, 0, 255, 0, 0, 0, 255]));
+        assert!(is_uniform_bgra_rgb(&[12, 34, 56, 255, 12, 34, 56, 0]));
+        assert!(!is_uniform_bgra_rgb(&[0, 0, 0, 255, 1, 0, 0, 255]));
+    }
+
+    #[test]
+    fn sort_window_candidates_orders_rust_then_paint_then_custom() {
+        let make = |hwnd, kind, title: &str| WindowCandidate {
+            hwnd,
+            kind,
+            title: title.to_owned(),
+            process_name: String::new(),
+            size: [800, 600],
+        };
+        let mut list = vec![
+            make(1, TargetKind::Custom, "Browser"),
+            make(2, TargetKind::Paint, "Untitled - Paint"),
+            make(3, TargetKind::Custom, "Notes"),
+            make(4, TargetKind::Rust, "Rust"),
+            make(5, TargetKind::Paint, "Second - Paint"),
+        ];
+        sort_window_candidates(&mut list);
+        let ordered: Vec<(isize, TargetKind)> = list.iter().map(|c| (c.hwnd, c.kind)).collect();
+        assert_eq!(
+            ordered,
+            vec![
+                (4, TargetKind::Rust),
+                (2, TargetKind::Paint),
+                (5, TargetKind::Paint),
+                (1, TargetKind::Custom),
+                (3, TargetKind::Custom),
+            ]
+        );
+    }
+
+    #[test]
+    fn from_hwnd_rejects_null_and_list_windows_enforces_min_size() {
+        assert!(DesktopTarget::from_hwnd(0).is_err());
+        for candidate in list_windows() {
+            assert_ne!(candidate.hwnd, 0);
+            assert!(candidate.size[0] >= MIN_PICKER_WIDTH as u32);
+            assert!(candidate.size[1] >= MIN_PICKER_HEIGHT as u32);
+        }
+    }
+}

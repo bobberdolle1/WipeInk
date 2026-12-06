@@ -8,8 +8,10 @@ pub(crate) const LINE: Color32 = Color32::from_rgb(62, 62, 68);
 pub(crate) const BASE: Color32 = Color32::from_rgb(21, 21, 25);
 pub(crate) const SURFACE: Color32 = Color32::from_rgb(31, 31, 37);
 pub(crate) const SUCCESS: Color32 = Color32::from_rgb(141, 196, 158);
+pub(crate) const WARN: Color32 = Color32::from_rgb(245, 186, 86);
 
 pub(crate) fn theme(ctx: &egui::Context) {
+    install_cyrillic_font(ctx);
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = BASE;
     visuals.window_fill = SURFACE;
@@ -140,6 +142,58 @@ pub(crate) fn preview_over(
         );
     }
     (response, image_rect)
+}
+
+pub(crate) fn badge(ui: &mut Ui, label: &str, ok: bool) {
+    let (bg, border, fg) = if ok {
+        (
+            Color32::from_rgb(33, 55, 43),
+            Color32::from_rgb(76, 145, 102),
+            SUCCESS,
+        )
+    } else {
+        (
+            Color32::from_rgb(64, 44, 30),
+            Color32::from_rgb(164, 102, 58),
+            WARN,
+        )
+    };
+    egui::Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.label(RichText::new(label).size(12.5).strong().color(fg));
+        });
+}
+
+fn install_cyrillic_font(ctx: &egui::Context) {
+    #[cfg(windows)]
+    {
+        if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert(
+                "segoe_ui".to_owned(),
+                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                family.insert(0, "segoe_ui".to_owned());
+            }
+            if let Ok(emoji_bytes) = std::fs::read(r"C:\Windows\Fonts\seguiemj.ttf") {
+                fonts.font_data.insert(
+                    "segoe_emoji".to_owned(),
+                    std::sync::Arc::new(egui::FontData::from_owned(emoji_bytes)),
+                );
+                if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                    family.insert(1, "segoe_emoji".to_owned());
+                }
+            }
+            ctx.set_fonts(fonts);
+            return;
+        }
+    }
+    let _ = ctx;
 }
 
 pub(crate) fn logo(ui: &mut Ui, scale: f32) {

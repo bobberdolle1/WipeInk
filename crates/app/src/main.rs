@@ -1,12 +1,15 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod external_hotkeys;
+#[cfg(windows)]
+mod external_win;
 mod monitor;
 #[cfg(windows)]
 mod practice;
 mod render;
 mod state;
 mod studio;
-mod vision_panel;
 mod widgets;
 
 use eframe::egui;

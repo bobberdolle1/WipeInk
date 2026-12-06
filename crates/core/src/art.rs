@@ -709,7 +709,7 @@ fn transform(source: &RgbaImage, settings: &Adjustments, max_side: u32) -> RgbaI
     img
 }
 
-fn area_resize(
+pub(crate) fn area_resize(
     source: &RgbaImage,
     [left, top, width, height]: [u32; 4],
     [w, h]: [u32; 2],

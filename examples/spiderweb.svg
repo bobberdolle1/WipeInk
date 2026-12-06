@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <g fill="none" stroke="#222226" stroke-linecap="round" stroke-linejoin="round">
+    <line x1="128" y1="128" x2="128" y2="14" stroke-width="3.5"/>
+    <line x1="128" y1="128" x2="208" y2="48" stroke-width="3.5"/>
+    <line x1="128" y1="128" x2="242" y2="128" stroke-width="3.5"/>
+    <line x1="128" y1="128" x2="208" y2="208" stroke-width="3.5"/>
+    <line x1="128" y1="128" x2="128" y2="242" stroke-width="3.5"/>
+    <line x1="128" y1="128" x2="48" y2="208" stroke-width="3.5"/>
+    <line x1="128" y1="128" x2="14" y2="128" stroke-width="3.5"/>
+    <line x1="128" y1="128" x2="48" y2="48" stroke-width="3.5"/>
+    <path d="M128 96 Q139 103 150 106 Q153 117 160 128 Q153 139 150 150 Q139 153 128 160 Q117 153 106 150 Q103 139 96 128 Q103 117 106 106 Q117 103 128 96 Z" stroke-width="3"/>
+    <path d="M128 66 Q149 80 172 84 Q176 107 190 128 Q176 149 172 172 Q149 176 128 190 Q107 176 84 172 Q80 149 66 128 Q80 107 84 84 Q107 80 128 66 Z" stroke-width="3"/>
+    <path d="M128 34 Q161 55 195 61 Q201 95 222 128 Q201 161 195 195 Q161 201 128 222 Q95 201 61 195 Q55 161 34 128 Q55 95 61 61 Q95 55 128 34 Z" stroke-width="3.5"/>
+    <path d="M128 14 Q168 38 208 48 Q218 88 242 128 Q218 168 208 208 Q168 218 128 242 Q88 218 48 208 Q38 168 14 128 Q38 88 48 48 Q88 38 128 14 Z" stroke-width="3.5"/>
+    <circle cx="128" cy="128" r="9" fill="#222226"/>
+    <circle cx="128" cy="116" r="5" fill="#222226"/>
+  </g>
+</svg>

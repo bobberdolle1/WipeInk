@@ -10,7 +10,7 @@ use wipeink_core::{art, body, plan, project::Project};
 pub(crate) struct Rendered {
     pub selected: Option<(usize, usize, RgbaImage)>,
     pub body_ink: RgbaImage,
-    pub target: RgbaImage,
+    pub high_res: Option<RgbaImage>,
     pub plan: Result<Arc<plan::Plan>, String>,
     pub elapsed: std::time::Duration,
 }
@@ -106,6 +106,7 @@ impl Drop for Worker {
 fn render(job: Job) -> Rendered {
     let started = std::time::Instant::now();
     let project = &job.project;
+    let selected_idx = job.selected.min(project.layers.len().saturating_sub(1));
     let processed: Vec<_> = project
         .layers
         .iter()
@@ -119,8 +120,19 @@ fn render(job: Job) -> Rendered {
     );
     let selected = processed
         .into_iter()
-        .nth(job.selected)
-        .map(|image| (job.selected, project.layers[job.selected].asset, image));
+        .nth(selected_idx)
+        .map(|image| (selected_idx, project.layers[selected_idx].asset, image));
+    let high_res = if job.body_target {
+        (body_ink.width() > 0 && body_ink.height() > 0).then(|| body_ink.clone())
+    } else {
+        project.layers.get(selected_idx).map(|layer| {
+            art::process(
+                &project.assets[layer.asset].image,
+                &layer.settings,
+                art::MAX_PROCESS_SIDE,
+            )
+        })
+    };
     let source = if job.body_target {
         Some(&body_ink)
     } else {
@@ -139,8 +151,47 @@ fn render(job: Job) -> Rendered {
     Rendered {
         selected,
         body_ink,
-        target,
+        high_res,
         plan,
         elapsed: started.elapsed(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wipeink_core::project::{Asset, Layer};
+
+    #[test]
+    fn render_uses_full_res_designer_artwork_when_body_target_is_false() {
+        let mut project = Project::default();
+        let img = RgbaImage::from_pixel(1024, 1024, image::Rgba([220, 80, 40, 255]));
+        project.assets.push(Asset {
+            name: "BigArt".into(),
+            image: Arc::new(img),
+        });
+        project.layers.push(Layer {
+            asset: 0,
+            settings: art::Adjustments::default(),
+            placement: body::Placement::default(),
+        });
+
+        let full_res = render(Job {
+            generation: 1,
+            project: project.clone(),
+            selected: 0,
+            body_target: false,
+        });
+        let hr = full_res.high_res.expect("high_res must exist");
+        assert_eq!(hr.dimensions(), (1024, 1024));
+
+        let mannequin = render(Job {
+            generation: 2,
+            project,
+            selected: 0,
+            body_target: true,
+        });
+        let mhr = mannequin.high_res.expect("mannequin high_res");
+        assert_eq!(mhr.dimensions(), (body::WIDTH, body::HEIGHT));
     }
 }

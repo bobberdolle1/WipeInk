@@ -13,7 +13,7 @@ WipeInk's priority is a reliable standalone tattoo studio. This document describ
 
 - Owners approve license terms for WipeInk code and original assets, confirm contributor and dependency provenance, and approve notices. For a simple permissive code release, **MIT is a recommendation**, not a license grant or permission to redistribute any third-party material.
 - Complete a more thorough review of the WipeInk name; the [initial query](RESEARCH.md#name-review) is not clearance. Use only original branding and reviewed examples. Set up a private reporting channel and verify it is reachable before directing users to it.
-- Review the [draft notices](release/ANNOUNCEMENTS.md) against the actual artifact and the [draft permission request](release/FACEPUNCH-PERMISSION-REQUEST.md) as a separate outreach decision. Never imply that a draft was sent or a response granted approval.
+- Maintain clear release notes and SHA-256 checksums for every public Windows portable release.
 
 ## After feedback
 

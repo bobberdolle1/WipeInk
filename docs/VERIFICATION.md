@@ -30,4 +30,4 @@ Thirty-five core cases cover artwork, body charts, stroke planning and replay, p
 
 ## Review gates
 
-Before a public release, arrange clean Windows 10 and Windows 11 tests, multi-monitor and high-DPI checks, keyboard and screen-reader review, and storage/latency stress tests. Release remains private unless the owner approves new distribution terms. Contact Facepunch separately before considering a game-backed feature or using game-derived vision data. The [authorization request](release/FACEPUNCH-PERMISSION-REQUEST.md) has not been sent.
+Verify Windows 10 and Windows 11 compatibility across single and multi-monitor high-DPI setups before tagging stable releases.

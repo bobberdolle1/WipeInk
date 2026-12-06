@@ -1,5 +1,8 @@
 #[cfg(windows)]
-mod desktop_paint;
+mod external_job;
+#[cfg(windows)]
+mod external_paint;
+mod i18n;
 mod panels;
 mod session;
 
@@ -16,60 +19,81 @@ use wipeink_core::{
     project::{self, Asset, Layer, Project},
 };
 
+use self::i18n::{Lang, StudioPrefs, tr};
 use crate::{
     monitor::Monitor,
     render::{Rendered, Worker},
     state::LocalState,
-    vision_panel::VisionPanel,
     widgets::{self, ACCENT, MUTED, SUCCESS, SURFACE},
 };
-use session::Session;
 
-const EXAMPLES: [(&str, &str, &[u8]); 3] = [
+pub(super) const EXAMPLES: [(&str, &str, &str, &[u8]); 7] = [
+    (
+        "Воровские звёзды",
+        "Thief Stars (8-pt)",
+        "Классическая восьмиконечная звезда с чёткой гранью.",
+        include_bytes!("../../../examples/vorovskie-zvezdy.svg"),
+    ),
+    (
+        "Купола",
+        "Church Domes",
+        "Три золотых купола с крестами на грудь или спину.",
+        include_bytes!("../../../examples/kupola.svg"),
+    ),
+    (
+        "Паутина",
+        "Spiderweb",
+        "Плотная паутина для плеча или локтя.",
+        include_bytes!("../../../examples/spiderweb.svg"),
+    ),
+    (
+        "Кинжал и роза",
+        "Dagger & Rose",
+        "Олдскульный кинжал сквозь красную розу.",
+        include_bytes!("../../../examples/dagger-rose.svg"),
+    ),
     (
         "Last Light",
-        "A warm, bold mountain crest.",
+        "Last Light",
+        "Горный хребет в тёплой палитре.",
         include_bytes!("../../../examples/last-light.svg"),
     ),
     (
         "Tide Mark",
-        "Fine linework with a single rust accent.",
+        "Tide Mark",
+        "Тонкие линии и акцент.",
         include_bytes!("../../../examples/tide-mark.svg"),
     ),
     (
         "Wayfinder",
-        "A geometric compass with high contrast.",
+        "Wayfinder",
+        "Геометрический компас с высоким контрастом.",
         include_bytes!("../../../examples/wayfinder.svg"),
     ),
 ];
 const MAX_UNDO: usize = 14;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Page {
-    Home,
+pub(super) enum Page {
     Designer,
-    Body,
-    Vision,
-    Planner,
-    Library,
-    History,
+    Paint,
     Settings,
-    Diagnostics,
-    Help,
 }
 
-const NAV: [(Page, &str, &str); 10] = [
-    (Page::Home, "00", "Home"),
-    (Page::Designer, "01", "Tattoo Designer"),
-    (Page::Body, "02", "Body Studio"),
-    (Page::Vision, "03", "Smart Vision"),
-    (Page::Planner, "04", "Paint Planner"),
-    (Page::Library, "05", "Preset Library"),
-    (Page::History, "06", "Session History"),
-    (Page::Settings, "07", "Settings"),
-    (Page::Diagnostics, "08", "Diagnostics"),
-    (Page::Help, "09", "Help & shortcuts"),
-];
+impl Page {
+    const ALL: [Self; 3] = [Self::Designer, Self::Paint, Self::Settings];
+
+    const fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (Self::Designer, Lang::Ru) => "🎨 Эскиз",
+            (Self::Paint, Lang::Ru) => "🖌 Нанесение",
+            (Self::Settings, Lang::Ru) => "⚙ Настройки",
+            (Self::Designer, Lang::En) => "🎨 Sketch",
+            (Self::Paint, Lang::En) => "🖌 Paint",
+            (Self::Settings, Lang::En) => "⚙ Settings",
+        }
+    }
+}
 
 #[derive(Default)]
 struct Textures {
@@ -78,15 +102,12 @@ struct Textures {
     processed: Option<egui::TextureHandle>,
     body: Option<egui::TextureHandle>,
     surface: Option<(body::View, egui::TextureHandle)>,
-    target: Option<egui::TextureHandle>,
-    simulated: Option<egui::TextureHandle>,
 }
 
 #[derive(Clone)]
 enum Replace {
     New,
     Open(PathBuf),
-    Pack(PathBuf),
     Recover(PathBuf),
     Quit,
 }
@@ -97,51 +118,57 @@ struct Import {
 }
 
 pub(crate) struct Studio {
-    project: Project,
+    pub(super) project: Project,
     path: Option<PathBuf>,
-    local: LocalState,
-    page: Page,
-    selected: usize,
+    pub(super) local: LocalState,
+    pub(super) prefs: StudioPrefs,
+    pub(super) page: Page,
+    pub(super) selected: usize,
     undo: Vec<Project>,
     redo: Vec<Project>,
-    drag_checkpoint: Option<Project>,
+    pub(super) drag_checkpoint: Option<Project>,
     mask_size: f32,
     mask_enabled: bool,
     mask_erase: bool,
     last_mask: Option<[f32; 2]>,
-    generation: u64,
+    pub(super) generation: u64,
     worker: Worker,
-    rendered: Option<Rendered>,
+    pub(super) rendered: Option<Rendered>,
     textures: Textures,
-    rendering: bool,
-    body_target: bool,
+    pub(super) rendering: bool,
+    pub(super) body_target: bool,
     dirty: bool,
     next_autosave: Option<Instant>,
     status: String,
     error: bool,
     replace: Option<Replace>,
     allow_close: bool,
-    dialog: rfd::FileDialog,
+    pub(super) dialog: rfd::FileDialog,
     import: Option<Import>,
-    vision: VisionPanel,
-    monitor: Monitor,
-    session: Session,
+    pub(super) monitor: Monitor,
     #[cfg(windows)]
-    desktop_paint: desktop_paint::DesktopPaint,
-    guide: Option<usize>,
-    frame_ms: u64,
-    frame_hz: u32,
+    external_paint: external_paint::ExternalPaint,
 }
 
 impl Studio {
     pub(crate) fn new(ctx: egui::Context, path: Option<PathBuf>) -> Self {
         let local = LocalState::new();
+        let prefs = StudioPrefs::load();
         ctx.set_zoom_factor(local.prefs.ui_scale);
+        let mut monitor = Monitor::default();
+        monitor.ru = prefs.lang.is_ru();
+        #[cfg(windows)]
+        let mut external_paint = external_paint::ExternalPaint::load();
+        #[cfg(windows)]
+        external_paint.scan_windows(&ctx, false);
+
         let mut app = Self {
             project: Project::default(),
             path: None,
             local,
-            page: Page::Home,
+            body_target: prefs.use_mannequin_layout,
+            prefs,
+            page: Page::Designer,
             selected: 0,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -155,23 +182,17 @@ impl Studio {
             rendered: None,
             textures: Textures::default(),
             rendering: false,
-            body_target: false,
             dirty: false,
             next_autosave: None,
-            status: "Ready · No game connection".into(),
+            status: "Готов к работе".into(),
             error: false,
             replace: None,
             allow_close: false,
             dialog: rfd::FileDialog::new(),
             import: None,
-            vision: VisionPanel::default(),
-            monitor: Monitor::default(),
-            session: Session::default(),
+            monitor,
             #[cfg(windows)]
-            desktop_paint: desktop_paint::DesktopPaint::default(),
-            guide: None,
-            frame_ms: 0,
-            frame_hz: 60,
+            external_paint,
         };
         if let Some(path) = path {
             app.open_path(path);
@@ -181,17 +202,17 @@ impl Studio {
         app
     }
 
-    fn tell(&mut self, message: impl Into<String>) {
+    pub(super) fn tell(&mut self, message: impl Into<String>) {
         self.status = message.into();
         self.error = false;
     }
 
-    fn fail(&mut self, message: impl Into<String>) {
+    pub(super) fn fail(&mut self, message: impl Into<String>) {
         self.status = message.into();
         self.error = true;
     }
 
-    fn request_render(&mut self) {
+    pub(super) fn request_render(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.worker.submit(
             self.generation,
@@ -200,7 +221,6 @@ impl Studio {
             self.body_target,
         );
         self.rendering = true;
-        self.guide = None;
     }
 
     fn apply_render(&mut self, ctx: &egui::Context, output: Rendered) {
@@ -228,32 +248,27 @@ impl Studio {
             self.textures.original_asset = None;
             self.textures.processed = None;
         }
-        let mut mannequin = body::canvas(self.project.view);
-        if self
-            .textures
-            .surface
-            .as_ref()
-            .is_none_or(|(view, _)| *view != self.project.view)
-        {
-            self.textures.surface = Some((
-                self.project.view,
-                widgets::upload(ctx, "standalone surface", &mannequin),
-            ));
+        if self.prefs.use_mannequin_layout {
+            let mut mannequin = body::canvas(self.project.view);
+            if self
+                .textures
+                .surface
+                .as_ref()
+                .is_none_or(|(view, _)| *view != self.project.view)
+            {
+                self.textures.surface = Some((
+                    self.project.view,
+                    widgets::upload(ctx, "body surface", &mannequin),
+                ));
+            }
+            image::imageops::overlay(&mut mannequin, &output.body_ink, 0, 0);
+            self.textures.body = Some(widgets::upload(ctx, "body studio", &mannequin));
         }
-        image::imageops::overlay(&mut mannequin, &output.body_ink, 0, 0);
-        self.textures.body = Some(widgets::upload(ctx, "body studio", &mannequin));
-        self.textures.target = (output.target.width() > 0)
-            .then(|| widgets::upload(ctx, "palette target", &output.target));
-        self.textures.simulated = output
-            .plan
-            .as_ref()
-            .ok()
-            .map(|plan| widgets::upload(ctx, "simulated strokes", plan.preview()));
         self.rendered = Some(output);
         self.rendering = false;
     }
 
-    fn push_undo(&mut self, previous: Project) {
+    pub(super) fn push_undo(&mut self, previous: Project) {
         if self.undo.len() >= MAX_UNDO {
             self.undo.remove(0);
         }
@@ -261,11 +276,11 @@ impl Studio {
         self.redo.clear();
     }
 
-    fn checkpoint(&mut self) {
+    pub(super) fn checkpoint(&mut self) {
         self.push_undo(self.project.clone());
     }
 
-    fn changed(&mut self) {
+    pub(super) fn changed(&mut self) {
         self.dirty = true;
         self.next_autosave = Some(Instant::now() + Duration::from_secs(8));
         self.request_render();
@@ -279,7 +294,7 @@ impl Studio {
                 .selected
                 .min(self.project.layers.len().saturating_sub(1));
             self.changed();
-            self.tell("Undone");
+            self.tell(tr(self.prefs.lang, "Отменено", "Undone"));
         }
     }
 
@@ -291,19 +306,23 @@ impl Studio {
                 .selected
                 .min(self.project.layers.len().saturating_sub(1));
             self.changed();
-            self.tell("Redone");
+            self.tell(tr(self.prefs.lang, "Повторено", "Redone"));
         }
     }
 
     fn import_file(&mut self, ctx: &egui::Context, path: PathBuf) {
         if self.import.is_some() {
-            self.fail("One image is already importing. Wait for it to finish first.");
+            self.fail(tr(
+                self.prefs.lang,
+                "Идёт импорт другого изображения…",
+                "Another image is currently importing.",
+            ));
             return;
         }
         let name = path
             .file_stem()
             .and_then(|value| value.to_str())
-            .unwrap_or("Imported artwork")
+            .unwrap_or("Эскиз")
             .to_owned();
         let (tx, rx) = mpsc::sync_channel(1);
         let ctx = ctx.clone();
@@ -312,14 +331,18 @@ impl Studio {
             ctx.request_repaint();
         });
         self.import = Some(Import { name, result: rx });
-        self.tell("Importing local artwork…");
+        self.tell(tr(
+            self.prefs.lang,
+            "Загрузка эскиза…",
+            "Importing artwork…",
+        ));
     }
 
     fn choose_art(&mut self, ctx: &egui::Context) {
         if let Some(path) = self
             .dialog
             .clone()
-            .set_title("WipeInk — Import artwork")
+            .set_title("WipeInk — Выбрать картинку")
             .add_filter("Artwork", &["png", "jpg", "jpeg", "webp", "bmp", "svg"])
             .pick_file()
         {
@@ -342,35 +365,32 @@ impl Studio {
                     raw.height as u32,
                     raw.bytes.into_owned(),
                 ) {
-                    Some(image) => {
-                        self.add_art("Clipboard artwork".into(), image, art::Style::FullColor)
-                    }
-                    None => self.fail("Clipboard image contains invalid pixel data."),
+                    Some(image) => self.add_art("Из буфера".into(), image, art::Style::FullColor),
+                    None => self.fail("Некорректные данные изображения в буфере."),
                 }
             }
-            Ok(_) => self.fail("Clipboard image exceeds 8,192 px per side or 24 million pixels."),
-            Err(error) => self.fail(format!("Copy an image, then try Clipboard again. {error}")),
+            Ok(_) => self.fail("Картинка в буфере слишком большая (> 8192 px)."),
+            Err(error) => self.fail(format!("В буфере нет картинки: {error}")),
         }
     }
 
-    fn can_add_pixels(&self, pixels: u64) -> bool {
+    fn add_art(&mut self, name: String, image: RgbaImage, style: art::Style) {
         let total: u64 = self
             .project
             .assets
             .iter()
             .map(|asset| u64::from(asset.image.width()) * u64::from(asset.image.height()))
             .sum();
-        self.project.assets.len() < project::MAX_ASSETS
-            && total + pixels <= project::MAX_TOTAL_PIXELS
-    }
-
-    fn add_art(&mut self, name: String, image: RgbaImage, style: art::Style) {
+        let px = u64::from(image.width()) * u64::from(image.height());
         if self.project.layers.len() >= project::MAX_LAYERS
-            || !self.can_add_pixels(u64::from(image.width()) * u64::from(image.height()))
+            || self.project.assets.len() >= project::MAX_ASSETS
+            || total + px > project::MAX_TOTAL_PIXELS
         {
-            self.fail(
-                "Project image budget reached. Remove unused layers or import into a new project.",
-            );
+            self.fail(tr(
+                self.prefs.lang,
+                "Достигнут лимит слоёв проекта. Удалите лишние слои.",
+                "Project image budget reached.",
+            ));
             return;
         }
         self.checkpoint();
@@ -399,9 +419,14 @@ impl Studio {
             placement,
         });
         self.selected = self.project.layers.len() - 1;
+        self.body_target = self.prefs.use_mannequin_layout;
         self.page = Page::Designer;
         self.changed();
-        self.tell("Artwork imported · Adjust it in Designer or place it in Body Studio.");
+        self.tell(tr(
+            self.prefs.lang,
+            "Эскиз загружен — можно убрать фон или сразу перейти в «Нанесение».",
+            "Artwork loaded — adjust or continue to Paint.",
+        ));
     }
 
     fn select_layer(&mut self, layer: usize) {
@@ -434,12 +459,12 @@ impl Studio {
             .selected
             .min(self.project.layers.len().saturating_sub(1));
         self.changed();
-        self.tell("Layer removed · Undo restores it.");
+        self.tell(tr(self.prefs.lang, "Слой удалён", "Layer removed"));
     }
 
     fn duplicate_layer(&mut self) {
         if self.project.layers.len() >= 256 {
-            self.fail("Project layer budget reached (256 layers).");
+            self.fail("Лимит слоёв (256).");
         } else if let Some(layer) = self.project.layers.get(self.selected).cloned() {
             self.checkpoint();
             self.selected += 1;
@@ -449,8 +474,6 @@ impl Studio {
     }
 
     fn ask_replace(&mut self, action: Replace, ctx: &egui::Context) {
-        #[cfg(windows)]
-        self.desktop_paint.pause();
         if self.dirty {
             self.replace = Some(action);
         } else {
@@ -460,25 +483,24 @@ impl Studio {
 
     fn perform(&mut self, action: Replace, ctx: &egui::Context) {
         match action {
-            Replace::New => self.install(Project::default(), None, Page::Home),
+            Replace::New => self.install(Project::default(), None, Page::Designer),
             Replace::Open(path) => self.open_path(path),
-            Replace::Pack(path) => match project::pack_load(&path) {
-                Ok(project) => {
-                    self.install(project, None, Page::Body);
-                    self.changed();
-                    self.tell(
-                        "Pack opened as a new project. Save a local copy to keep your changes.",
-                    );
-                }
-                Err(error) => self.fail(format!("Cannot open tattoo pack: {error}")),
-            },
             Replace::Recover(path) => match project::load(&path) {
                 Ok(project) => {
-                    self.install(project, None, Page::Body);
+                    let page = if project.layers.is_empty() {
+                        Page::Designer
+                    } else {
+                        Page::Paint
+                    };
+                    self.install(project, None, page);
                     self.changed();
-                    self.tell("Recovered local draft. Use Save As to give it a permanent home.");
+                    self.tell(tr(
+                        self.prefs.lang,
+                        "Черновик восстановлен в полном разрешении.",
+                        "Draft recovered in full resolution.",
+                    ));
                 }
-                Err(error) => self.fail(format!("Cannot recover draft: {error}")),
+                Err(error) => self.fail(format!("Не удалось восстановить черновик: {error}")),
             },
             Replace::Quit => {
                 self.allow_close = true;
@@ -488,10 +510,8 @@ impl Studio {
     }
 
     fn install(&mut self, project: Project, path: Option<PathBuf>, page: Page) {
-        self.stop_session();
-        self.session = Session::default();
         #[cfg(windows)]
-        self.desktop_paint.reset();
+        self.external_paint.reset();
         self.project = project;
         self.path = path;
         self.selected = 0;
@@ -503,7 +523,8 @@ impl Studio {
         self.import = None;
         self.dirty = false;
         self.next_autosave = None;
-        self.body_target = page == Page::Body;
+        // Never silently force 360x480 mannequin mode; respect explicit Settings toggle (default false).
+        self.body_target = self.prefs.use_mannequin_layout;
         self.page = page;
         self.request_render();
     }
@@ -515,18 +536,28 @@ impl Studio {
         {
             match project::pack_load(&path) {
                 Ok(project) => {
-                    self.install(project, None, Page::Body);
+                    let page = if project.layers.is_empty() {
+                        Page::Designer
+                    } else {
+                        Page::Paint
+                    };
+                    self.install(project, None, page);
                     self.changed();
-                    self.tell("Tattoo pack opened · Save As creates your own project.");
+                    self.tell(tr(self.prefs.lang, "Пак открыт", "Pack opened"));
                 }
-                Err(error) => self.fail(format!("Cannot open tattoo pack: {error}")),
+                Err(error) => self.fail(format!("Cannot open pack: {error}")),
             }
             return;
         }
         match project::load(&path) {
             Ok(project) => {
-                self.install(project, Some(path.clone()), Page::Designer);
-                self.tell("Project opened");
+                let page = if project.layers.is_empty() {
+                    Page::Designer
+                } else {
+                    Page::Paint
+                };
+                self.install(project, Some(path.clone()), page);
+                self.tell(tr(self.prefs.lang, "Проект открыт", "Project opened"));
                 self.remember(&path);
             }
             Err(error) => self.fail(format!("Cannot open project: {error}")),
@@ -537,7 +568,7 @@ impl Studio {
         if let Some(path) = self
             .dialog
             .clone()
-            .set_title("WipeInk — Open project")
+            .set_title("WipeInk — Открыть проект")
             .add_filter("WipeInk files", &["wipeink", "wipeinkpack"])
             .pick_file()
         {
@@ -547,9 +578,7 @@ impl Studio {
 
     fn remember(&mut self, path: &Path) {
         if let Err(error) = self.local.remember(path) {
-            self.fail(format!(
-                "Project is available, but recent files could not be updated: {error}"
-            ));
+            self.fail(format!("Recent files error: {error}"));
         }
     }
 
@@ -558,9 +587,9 @@ impl Studio {
             let dialog = self
                 .dialog
                 .clone()
-                .set_title("WipeInk — Save project")
+                .set_title("WipeInk — Сохранить проект")
                 .add_filter("WipeInk project", &["wipeink"])
-                .set_file_name("Untitled.wipeink");
+                .set_file_name("Tattoo.wipeink");
             let dialog = if let Some(dir) = self.path.as_deref().and_then(Path::parent) {
                 dialog.set_directory(dir)
             } else {
@@ -577,12 +606,12 @@ impl Studio {
                 self.dirty = false;
                 self.next_autosave = None;
                 self.local.clear_recovery();
-                self.tell("Project saved · Original assets and edits are embedded.");
+                self.tell(tr(self.prefs.lang, "Проект сохранён", "Project saved"));
                 self.remember(&path);
                 true
             }
             Err(error) => {
-                self.fail(format!("Project not saved: {error}"));
+                self.fail(format!("Save error: {error}"));
                 false
             }
         }
@@ -590,22 +619,30 @@ impl Studio {
 
     fn export_png(&mut self) {
         if self.rendering {
-            self.fail("Wait until the current preview finishes updating.");
+            self.fail(tr(
+                self.prefs.lang,
+                "Дождитесь окончания обработки эскиза.",
+                "Wait until rendering completes.",
+            ));
             return;
         }
         let Some(output) = &self.rendered else { return };
-        let Some(image) = (match self.page {
-            Page::Body => Some(&output.body_ink),
-            Page::Planner => output.plan.as_ref().ok().map(|plan| plan.preview()),
-            _ => output.selected.as_ref().map(|(_, _, image)| image),
-        }) else {
-            self.fail("There is no current preview to export.");
+        let Some(image) = output
+            .high_res
+            .as_ref()
+            .or_else(|| output.selected.as_ref().map(|(_, _, img)| img))
+        else {
+            self.fail(tr(
+                self.prefs.lang,
+                "Нет изображения для экспорта.",
+                "Nothing to export.",
+            ));
             return;
         };
         let Some(path) = self
             .dialog
             .clone()
-            .set_title("WipeInk — Export PNG")
+            .set_title("WipeInk — Экспорт PNG")
             .add_filter("PNG image", &["png"])
             .set_file_name("Tattoo.png")
             .save_file()
@@ -613,14 +650,14 @@ impl Studio {
             return;
         };
         match image.save_with_format(extension(path, "png"), image::ImageFormat::Png) {
-            Ok(()) => self.tell("Exported transparent PNG"),
-            Err(error) => self.fail(format!("PNG not exported: {error}")),
+            Ok(()) => self.tell(tr(self.prefs.lang, "PNG экспортирован", "PNG exported")),
+            Err(error) => self.fail(format!("PNG export error: {error}")),
         }
     }
 
     fn prefs_write(&mut self) {
         if let Err(error) = self.local.persist() {
-            self.fail(format!("Settings were not saved: {error}"));
+            self.fail(format!("Settings error: {error}"));
         }
     }
 
@@ -631,12 +668,12 @@ impl Studio {
                     let import = self.import.take().unwrap();
                     match result {
                         Ok(image) => self.add_art(import.name, image, art::Style::FullColor),
-                        Err(error) => self.fail(format!("Cannot import artwork: {error}")),
+                        Err(error) => self.fail(format!("Import error: {error}")),
                     }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.import = None;
-                    self.fail("Image import stopped unexpectedly.");
+                    self.fail("Import interrupted.");
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
@@ -653,15 +690,35 @@ impl Studio {
                 if let Some(path) = self.local.recovery()
                     && let Err(error) = project::save(&path, &self.project)
                 {
-                    self.fail(format!("Recovery draft not saved: {error}"));
+                    self.fail(format!("Recovery error: {error}"));
                 }
             } else {
                 ctx.request_repaint_after(due.saturating_duration_since(Instant::now()));
             }
         }
-        self.tick_session(ctx);
         #[cfg(windows)]
-        self.tick_desktop_paint(ctx);
+        if let Some(entry) = self.external_paint.tick(ctx, self.generation) {
+            let summary = format!(
+                "{} · {} ({} {}, {:.1} s)",
+                entry.plan,
+                if entry.finished {
+                    tr(self.prefs.lang, "готово", "completed")
+                } else {
+                    tr(self.prefs.lang, "остановлено", "stopped")
+                },
+                entry.strokes,
+                tr(self.prefs.lang, "штрихов", "strokes"),
+                entry.elapsed_ms as f64 / 1000.0
+            );
+            let ok = entry.finished;
+            if let Err(err) = self.local.log(entry) {
+                self.fail(format!("{summary} · {err}"));
+            } else if ok {
+                self.tell(summary);
+            } else {
+                self.fail(summary);
+            }
+        }
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
@@ -694,72 +751,105 @@ impl Studio {
         }
         if key(Modifiers::NONE, Key::Escape) {
             #[cfg(windows)]
-            self.stop_desktop_paint();
-            self.stop_session();
+            self.external_paint.stop();
         }
     }
 
     fn shell(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        let lang = self.prefs.lang;
+
+        // Top 3-tab navigation + quick file actions
         egui::Panel::top("toolbar")
-            .frame(egui::Frame::new().fill(SURFACE).inner_margin(10))
+            .frame(
+                egui::Frame::new()
+                    .fill(SURFACE)
+                    .inner_margin(egui::Margin::symmetric(14, 9)),
+            )
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    if widgets::action(ui, "Import artwork")
-                        .on_hover_text("Ctrl+I · Local raster or vector image")
+                    widgets::logo(ui, 0.72);
+                    ui.label(RichText::new("WipeInk").size(19.0).strong());
+                    ui.add_space(10.0);
+
+                    // 3 clean primary tabs
+                    for tab in Page::ALL {
+                        let selected = self.page == tab;
+                        let btn = egui::Button::selectable(
+                            selected,
+                            RichText::new(tab.label(lang)).size(14.5).strong(),
+                        )
+                        .min_size(egui::vec2(126.0, 32.0));
+                        if ui.add(btn).clicked() {
+                            self.page = tab;
+                        }
+                    }
+
+                    ui.separator();
+                    if ui
+                        .button(tr(lang, "📂 Импорт", "📂 Import"))
+                        .on_hover_text("Ctrl+I")
                         .clicked()
                     {
                         self.choose_art(&ctx);
                     }
-                    if ui
-                        .button("Clipboard")
-                        .on_hover_text("Read image data from the clipboard")
-                        .clicked()
-                    {
+                    if ui.button(tr(lang, "📋 Буфер", "📋 Paste")).clicked() {
                         self.import_paste();
                     }
-                    ui.separator();
                     if ui
-                        .button("Open")
-                        .on_hover_text("Ctrl+O · Open a project or pack")
-                        .clicked()
-                    {
-                        self.choose_open(&ctx);
-                    }
-                    if ui
-                        .button("Save")
-                        .on_hover_text("Ctrl+S · Save editable project")
+                        .button(tr(lang, "💾 Сохранить", "💾 Save"))
+                        .on_hover_text("Ctrl+S")
                         .clicked()
                     {
                         self.save(false);
                     }
-                    if ui.button("Save As").on_hover_text("Ctrl+Shift+S").clicked() {
-                        self.save(true);
-                    }
                     if ui
-                        .button("Export PNG")
-                        .on_hover_text("Export this workspace's current transparent preview")
-                        .clicked()
-                    {
-                        self.export_png();
-                    }
-                    ui.separator();
-                    if ui
-                        .add_enabled(!self.undo.is_empty(), egui::Button::new("Undo"))
+                        .add_enabled(!self.undo.is_empty(), egui::Button::new("↶"))
+                        .on_hover_text("Ctrl+Z")
                         .clicked()
                     {
                         self.undo();
                     }
                     if ui
-                        .add_enabled(!self.redo.is_empty(), egui::Button::new("Redo"))
+                        .add_enabled(!self.redo.is_empty(), egui::Button::new("↷"))
+                        .on_hover_text("Ctrl+Y")
                         .clicked()
                     {
                         self.redo();
                     }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // Quick RU / EN switcher
+                        if ui.small_button(lang.code()).clicked() {
+                            self.prefs.lang = match lang {
+                                Lang::Ru => Lang::En,
+                                Lang::En => Lang::Ru,
+                            };
+                            self.monitor.ru = self.prefs.lang.is_ru();
+                            self.prefs.save();
+                        }
+                        #[cfg(windows)]
+                        {
+                            let (label, active) = self.external_paint.topbar_status(lang);
+                            ui.label(RichText::new(label).size(12.5).color(if active {
+                                SUCCESS
+                            } else {
+                                MUTED
+                            }));
+                            let (dot, _) =
+                                ui.allocate_exact_size(egui::vec2(8.0, 12.0), egui::Sense::hover());
+                            ui.painter().circle_filled(
+                                dot.center(),
+                                3.5,
+                                if active { SUCCESS } else { MUTED },
+                            );
+                        }
+                    });
                 });
             });
+
         egui::Panel::bottom("status")
-            .frame(egui::Frame::new().fill(SURFACE).inner_margin(8))
+            .frame(egui::Frame::new().fill(SURFACE).inner_margin(7))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let (dot, _) =
@@ -769,86 +859,65 @@ impl Studio {
                         3.2,
                         if self.error { ACCENT } else { SUCCESS },
                     );
-                    ui.label(RichText::new(&self.status).color(if self.error {
+                    ui.label(RichText::new(&self.status).size(12.5).color(if self.error {
                         ACCENT
                     } else {
                         MUTED
                     }));
                     if self.dirty {
-                        ui.label(RichText::new("UNSAVED").color(ACCENT).size(11.0));
+                        ui.label(
+                            RichText::new(tr(lang, "НЕ СОХРАНЕНО", "UNSAVED"))
+                                .color(ACCENT)
+                                .size(11.0),
+                        );
                     }
                     if self.rendering {
                         ui.spinner();
                     }
                 });
             });
-        egui::Panel::left("navigation")
-            .exact_size(179.0)
-            .frame(egui::Frame::new().fill(SURFACE).inner_margin(13))
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(widgets::BASE).inner_margin(16))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    widgets::logo(ui, 0.85);
-                    ui.label(RichText::new("WipeInk").size(23.0).strong());
-                });
-                widgets::eyebrow(ui, "TATTOO STUDIO");
-                ui.add_space(16.0);
-                for (page, index, text) in NAV {
-                    let label = format!("{index}   {text}");
-                    let button = egui::Button::selectable(self.page == page, label)
-                        .min_size(egui::vec2(ui.available_width(), 37.0));
-                    if ui.add(button).clicked() {
-                        self.page = page;
-                    }
-                }
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    ui.label(RichText::new("STANDALONE ONLY").color(MUTED).size(11.0));
-                });
-            });
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(widgets::BASE).inner_margin(23)).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                if !self.project.layers.is_empty() {
-                    ui.label(RichText::new(self.project.title.as_str()).size(12.0).color(MUTED));
-                }
-                match self.page {
-                    Page::Home => self.home(ui),
-                    Page::Designer => self.designer(ui),
-                    Page::Body => self.body(ui),
-                    Page::Vision => {
-                        widgets::heading(ui, "03 / CALIBRATE", "Smart Vision", "Review a local screenshot, then correct and apply only the swatches you trust.");
-                        if let Some(palette) = self.vision.show(ui, self.dialog.clone()) {
-                            self.checkpoint();
-                            self.project.palette = palette;
-                            self.changed();
-                            self.tell("Screenshot palette applied to the project");
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.page {
+                        Page::Designer => self.designer(ui),
+                        Page::Paint => {
+                            #[cfg(windows)]
+                            self.paint_workspace(ui);
+                            #[cfg(not(windows))]
+                            ui.label("External desktop painting is available on Windows.");
                         }
-                    }
-                    Page::Planner => self.planner(ui),
-                    Page::Library => self.library(ui),
-                    Page::History => self.history(ui),
-                    Page::Settings => self.settings(ui),
-                    Page::Diagnostics => self.diagnostics(ui),
-                    Page::Help => self.help(ui),
-                }
+                        Page::Settings => self.settings_tab(ui),
+                    });
             });
-        });
     }
 
     fn replacement_prompt(&mut self, ctx: &egui::Context) {
+        let lang = self.prefs.lang;
         if let Some(action) = self.replace.clone() {
             egui::Modal::new(egui::Id::unique("unsaved-project")).show(ctx, |ui| {
-                ui.heading("Keep your project changes?");
-                ui.label("Save before continuing, or discard the current unsaved changes.");
+                ui.heading(tr(lang, "Сохранить изменения?", "Keep project changes?"));
+                ui.label(tr(
+                    lang,
+                    "Сохранить текущий проект перед продолжением?",
+                    "Save before continuing, or discard unsaved changes.",
+                ));
                 ui.horizontal(|ui| {
-                    if widgets::action(ui, "Save and continue").clicked() && self.save(false) {
+                    if widgets::action(ui, tr(lang, "Сохранить", "Save and continue")).clicked()
+                        && self.save(false)
+                    {
                         self.replace = None;
                         self.perform(action.clone(), ctx);
                     }
-                    if ui.button("Discard changes").clicked() {
+                    if ui.button(tr(lang, "Не сохранять", "Discard")).clicked() {
                         self.local.clear_recovery();
                         self.replace = None;
                         self.perform(action, ctx);
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(tr(lang, "Отмена", "Cancel")).clicked() {
                         self.replace = None;
                     }
                 });
@@ -864,6 +933,10 @@ impl eframe::App for Studio {
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        #[cfg(windows)]
+        if ctx.input(|input| input.viewport().close_requested()) {
+            self.external_paint.stop();
+        }
         if ctx.input(|input| input.viewport().close_requested()) && !self.allow_close && self.dirty
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -901,4 +974,36 @@ fn extension(path: PathBuf, ext: &str) -> PathBuf {
     } else {
         path
     }
+}
+
+/// Detects whether an artwork image still has an opaque uniform backdrop around its outer edges.
+pub(super) fn has_opaque_background(image: &RgbaImage) -> bool {
+    let (w, h) = image.dimensions();
+    if w < 8 || h < 8 {
+        return false;
+    }
+    let mut border = Vec::with_capacity(((w + h) * 2) as usize);
+    for x in 0..w {
+        border.push(image.get_pixel(x, 0).0);
+        border.push(image.get_pixel(x, h - 1).0);
+    }
+    for y in 1..h - 1 {
+        border.push(image.get_pixel(0, y).0);
+        border.push(image.get_pixel(w - 1, y).0);
+    }
+    let opaque_count = border.iter().filter(|px| px[3] >= 235).count();
+    if opaque_count * 100 < border.len() * 82 {
+        return false;
+    }
+    let ref_px = image.get_pixel(0, 0).0;
+    let similar = border
+        .iter()
+        .filter(|px| {
+            px[3] >= 235
+                && px[0].abs_diff(ref_px[0]) <= 28
+                && px[1].abs_diff(ref_px[1]) <= 28
+                && px[2].abs_diff(ref_px[2]) <= 28
+        })
+        .count();
+    similar * 100 >= border.len() * 72
 }

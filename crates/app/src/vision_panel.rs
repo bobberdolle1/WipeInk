@@ -1,6 +1,6 @@
-//! Offline Smart Vision workspace. All automatic results are suggestions; correction
+//! Smart Vision workspace. All automatic results are suggestions; correction
 //! and palette transfer are explicit. Only the current screenshot and one reference
-//! are retained. Nothing is captured or dispatched to another application.
+//! are retained.
 
 use std::{
     path::PathBuf,
@@ -288,7 +288,6 @@ impl VisionPanel {
         let Some(document) = &self.current else {
             ui.separator();
             ui.label("Open a screenshot to look for solid, evenly spaced swatches. If no good match is found, mark the outer swatch centers yourself.");
-            ui.weak("No screen recording, game connection, or automated input.");
             return None;
         };
         let snapshot = &document.snapshot;

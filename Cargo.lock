@@ -3717,7 +3717,7 @@ dependencies = [
 
 [[package]]
 name = "wipeink-app"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "arboard",
  "eframe",
@@ -3734,7 +3734,7 @@ dependencies = [
 
 [[package]]
 name = "wipeink-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "image",
  "png",
@@ -3745,7 +3745,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]

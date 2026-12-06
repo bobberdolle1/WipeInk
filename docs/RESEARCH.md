@@ -31,7 +31,7 @@ A separate Windows prototype reviewed for background used a manually marked rect
 
 ## Evidence available to WipeInk
 
-Use original or appropriately licensed artwork for examples and synthetic body/editor scenes for testing. A synthetic benchmark measures behavior on its stated inputs, not accuracy on PC Rust, real anatomy, or future layouts. No PC game screenshot dataset was used or supplied. Do not recruit players to fill that gap. See [vision](VISION.md), [compatibility](COMPATIBILITY.md), and the [draft permission request](release/FACEPUNCH-PERMISSION-REQUEST.md).
+Use original or appropriately licensed artwork for examples and synthetic body/editor scenes for testing. See [vision](VISION.md) and [compatibility](COMPATIBILITY.md).
 
 ## Name review
 

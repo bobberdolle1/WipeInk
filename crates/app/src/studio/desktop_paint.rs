@@ -56,7 +56,7 @@ pub(super) struct DesktopPaint {
 impl Studio {
     pub(super) fn desktop_paint_panel(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        let software_busy = self.software_session_busy();
+        let software_busy = self.software_session_busy() || self.external_paint.busy();
         let available = !software_busy
             && !self.rendering
             && self
@@ -69,7 +69,7 @@ impl Studio {
         let mut show_monitor = false;
         widgets::card(ui, |ui| {
             widgets::eyebrow(ui, "WINDOWS / POINTER PAINTING");
-            ui.label("Paint by selecting actual swatches and dragging the brush in WipeInk's native practice editor. Rust is not a selectable destination.");
+            ui.label("Rehearse by selecting swatches and dragging the brush in WipeInk's native practice editor.");
             if self.desktop_paint.loading.is_some() {
                 ui.horizontal(|ui| {
                     ui.spinner();

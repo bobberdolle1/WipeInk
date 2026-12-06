@@ -1,0 +1,656 @@
+//! Calibrates a fixed opaque brush and plans its strokes in a logical grid.
+
+use std::sync::Arc;
+
+use image::{Rgba, RgbaImage, imageops};
+use thiserror::Error;
+
+use crate::{art, plan, vision};
+
+// Even a design with one stroke per cell fits the underlying planner's limit.
+const MAX_GRID_CELLS: u64 = plan::MAX_STROKES as u64;
+
+/// Inclusive top-left and bottom-right corners in physical screen pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Canvas {
+    pub first: [i32; 2],
+    pub last: [i32; 2],
+}
+
+/// A selectable palette color and its calibrated physical screen location.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Swatch {
+    pub point: [i32; 2],
+    pub color: [u8; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Artwork,
+    Solid([u8; 3]),
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ExternalError {
+    #[error("Calibrate the canvas from its top-left to its bottom-right corner.")]
+    InvertedCanvas,
+    #[error("Brush diameter must be at least one physical pixel.")]
+    ZeroDiameter,
+    #[error("The brush does not fit inside the calibrated canvas margins.")]
+    BrushDoesNotFit,
+    #[error(
+        "The calibrated grid exceeds {limit} cells. Use a larger brush or a smaller canvas.",
+        limit = MAX_GRID_CELLS
+    )]
+    GridTooLarge,
+    #[error("Record at least one palette swatch.")]
+    MissingSwatches,
+    #[error("Two colors are recorded for the same palette point.")]
+    ConflictingSwatch,
+    #[error("Record no more than {limit} distinct palette colors.", limit = art::MAX_PALETTE_COLORS)]
+    TooManyColors,
+    #[error("Load artwork before planning an artwork run.")]
+    MissingArtwork,
+    #[error("Artwork dimensions must both be nonzero.")]
+    EmptyArtwork,
+    #[error(transparent)]
+    Plan(#[from] plan::PlanError),
+}
+
+/// An evenly spaced lattice of brush centers, all inside the calibrated canvas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mapping {
+    origin: [i32; 2],
+    size: [u32; 2],
+    pitch: u32,
+}
+
+impl Mapping {
+    /// `diameter` is the actual brush diameter measured in physical screen pixels.
+    pub fn new(canvas: Canvas, diameter: u32) -> Result<Self, ExternalError> {
+        if diameter == 0 {
+            return Err(ExternalError::ZeroDiameter);
+        }
+        // Widen before subtracting because corners can span the signed screen range.
+        let spans: [i64; 2] = std::array::from_fn(|axis| {
+            i64::from(canvas.last[axis]) - i64::from(canvas.first[axis])
+        });
+        if spans.iter().any(|&span| span < 0) {
+            return Err(ExternalError::InvertedCanvas);
+        }
+        // Reserve a full rounded-up radius on both sides, even for an even diameter.
+        let margin = i64::from(diameter.div_ceil(2));
+        let available = spans.map(|span| span - 2 * margin);
+        if available.iter().any(|&span| span < 0) {
+            return Err(ExternalError::BrushDoesNotFit);
+        }
+        let pitch = i64::from(diameter);
+        let size = available.map(|span| (span / pitch + 1) as u32);
+        if u64::from(size[0]) * u64::from(size[1]) > MAX_GRID_CELLS {
+            return Err(ExternalError::GridTooLarge);
+        }
+        let origin = std::array::from_fn(|axis| {
+            (i64::from(canvas.first[axis]) + margin + (available[axis] % pitch) / 2) as i32
+        });
+        Ok(Self {
+            origin,
+            size,
+            pitch: diameter,
+        })
+    }
+
+    pub fn size(&self) -> [u32; 2] {
+        self.size
+    }
+
+    pub fn pitch(&self) -> u32 {
+        self.pitch
+    }
+
+    pub fn screen(&self, [x, y]: [u32; 2]) -> Option<[i32; 2]> {
+        if x >= self.size[0] || y >= self.size[1] {
+            return None;
+        }
+        let pitch = i64::from(self.pitch);
+        // Valid lattice indices cannot extend beyond the calibrated i32 corners.
+        Some([
+            (i64::from(self.origin[0]) + i64::from(x) * pitch) as i32,
+            (i64::from(self.origin[1]) + i64::from(y) * pitch) as i32,
+        ])
+    }
+}
+
+/// Continuous physical diameter range controlled by an external editor's brush-size slider.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BrushRange {
+    pub min_diameter_px: f32,
+    pub max_diameter_px: f32,
+}
+
+impl BrushRange {
+    /// Physical brush diameter (in screen pixels) represented by a planned `Stroke.radius`.
+    pub fn physical_diameter(self, grid_pitch: u32, radius: u8) -> u32 {
+        (2 * u32::from(radius) + 1).saturating_mul(grid_pitch.max(1))
+    }
+
+    /// Maps a planned `Stroke.radius` to a normalized `[0.0, 1.0]` slider ratio.
+    pub fn slider_ratio(self, grid_pitch: u32, radius: u8) -> f32 {
+        let span = self.max_diameter_px - self.min_diameter_px;
+        if !span.is_finite() || span <= f32::EPSILON {
+            return 0.0;
+        }
+        let target = self.physical_diameter(grid_pitch, radius) as f32;
+        ((target - self.min_diameter_px) / span).clamp(0.0, 1.0)
+    }
+
+    /// Largest `coarse_radius` whose physical diameter fits within `max_diameter_px`.
+    pub fn max_coarse_radius(self, grid_pitch: u32) -> u8 {
+        let pitch = grid_pitch.max(1) as f32;
+        if !self.max_diameter_px.is_finite() || self.max_diameter_px < pitch {
+            return 0;
+        }
+        let max_cells = ((self.max_diameter_px + 0.5) / pitch).floor() as i32;
+        let radius = ((max_cells - 1) / 2).clamp(0, i32::from(plan::MAX_BRUSH_RADIUS));
+        radius as u8
+    }
+}
+
+/// Coordinate frame of a `vision::Mask` passed to `prepare_with_options`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaskSpace {
+    /// Sample via `mapping.screen([x, y])` against `mask.bounds`.
+    Screen,
+    /// Sample normalized `(x + 0.5) / width` across `mask.bounds`.
+    Canvas,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BodyMask<'a> {
+    pub mask: &'a vision::Mask,
+    pub space: MaskSpace,
+}
+
+#[derive(Clone, Debug)]
+pub struct PrepareOptions<'a> {
+    pub canvas: Canvas,
+    pub diameter: u32,
+    pub swatches: &'a [Swatch],
+    pub mode: Mode,
+    pub quality: plan::Quality,
+    pub coarse_radius: u8,
+    pub dither: bool,
+    pub alpha_threshold: u8,
+    pub body_mask: Option<BodyMask<'a>>,
+    pub brush_range: Option<BrushRange>,
+}
+
+impl<'a> PrepareOptions<'a> {
+    pub fn new(
+        canvas: Canvas,
+        diameter: u32,
+        swatches: &'a [Swatch],
+        mode: Mode,
+        coarse_radius: u8,
+    ) -> Self {
+        Self {
+            canvas,
+            diameter,
+            swatches,
+            mode,
+            quality: plan::Quality::Custom,
+            coarse_radius,
+            dither: false,
+            alpha_threshold: 128,
+            body_mask: None,
+            brush_range: None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Prepared {
+    pub mapping: Mapping,
+    pub plan: Arc<plan::Plan>,
+    pub swatches: Vec<Swatch>,
+    pub brush_range: Option<BrushRange>,
+}
+
+impl Prepared {
+    pub fn physical_diameter(&self, radius: u8) -> u32 {
+        (2 * u32::from(radius) + 1).saturating_mul(self.mapping.pitch)
+    }
+
+    pub fn slider_ratio(&self, radius: u8) -> Option<f32> {
+        self.brush_range
+            .map(|range| range.slider_ratio(self.mapping.pitch, radius))
+    }
+
+    pub fn brush_radii(&self) -> Vec<u8> {
+        let mut radii: Vec<u8> = self.plan.strokes.iter().map(|s| s.radius).collect();
+        radii.sort_unstable();
+        radii.dedup();
+        radii
+    }
+}
+
+pub fn prepare(
+    image: Option<&RgbaImage>,
+    canvas: Canvas,
+    diameter: u32,
+    swatches: &[Swatch],
+    mode: Mode,
+    coarse_radius: u8,
+) -> Result<Prepared, ExternalError> {
+    let options = PrepareOptions::new(canvas, diameter, swatches, mode, coarse_radius);
+    prepare_with_options(image, &options)
+}
+
+pub fn prepare_with_options(
+    image: Option<&RgbaImage>,
+    options: &PrepareOptions<'_>,
+) -> Result<Prepared, ExternalError> {
+    let mapping = Mapping::new(options.canvas, options.diameter)?;
+    let swatches = unique_swatches(options.swatches)?;
+    let palette = art::Palette {
+        name: String::new(),
+        colors: swatches.iter().map(|swatch| swatch.color).collect(),
+    };
+    let [width, height] = mapping.size();
+    let mut target = match options.mode {
+        Mode::Artwork => {
+            let image = image.ok_or(ExternalError::MissingArtwork)?;
+            if image.width() == 0 || image.height() == 0 {
+                return Err(ExternalError::EmptyArtwork);
+            }
+            fit_artwork(
+                image,
+                mapping.size(),
+                &palette,
+                options.dither,
+                options.alpha_threshold,
+            )
+        }
+        Mode::Solid([r, g, b]) => {
+            let sample = RgbaImage::from_pixel(1, 1, Rgba([r, g, b, 255]));
+            let matched = art::quantize(&sample, &palette, false);
+            RgbaImage::from_pixel(width, height, *matched.get_pixel(0, 0))
+        }
+    };
+    if let Some(body) = options.body_mask {
+        apply_body_mask(&mut target, &mapping, body);
+    }
+    let coarse_radius = match (options.quality, options.brush_range) {
+        (plan::Quality::Custom, Some(range)) => options
+            .coarse_radius
+            .min(range.max_coarse_radius(options.diameter)),
+        _ => options.coarse_radius,
+    };
+    let plan = Arc::new(plan::plan(&target, options.quality, coarse_radius)?);
+    Ok(Prepared {
+        mapping,
+        plan,
+        swatches,
+        brush_range: options.brush_range,
+    })
+}
+
+fn apply_body_mask(target: &mut RgbaImage, mapping: &Mapping, body: BodyMask<'_>) {
+    let [width, height] = mapping.size();
+    for y in 0..height {
+        let v = (y as f32 + 0.5) / height as f32;
+        for x in 0..width {
+            let inside = match body.space {
+                MaskSpace::Screen => mapping
+                    .screen([x, y])
+                    .is_some_and(|pt| body.mask.at_screen(pt)),
+                MaskSpace::Canvas => {
+                    let u = (x as f32 + 0.5) / width as f32;
+                    body.mask.at_normalized(u, v)
+                }
+            };
+            if !inside {
+                target.put_pixel(x, y, Rgba([0; 4]));
+            }
+        }
+    }
+}
+
+fn unique_swatches(swatches: &[Swatch]) -> Result<Vec<Swatch>, ExternalError> {
+    if swatches.is_empty() {
+        return Err(ExternalError::MissingSwatches);
+    }
+    for (i, &swatch) in swatches.iter().enumerate() {
+        if swatches[i + 1..]
+            .iter()
+            .any(|other| other.point == swatch.point && other.color != swatch.color)
+        {
+            return Err(ExternalError::ConflictingSwatch);
+        }
+    }
+    let mut selected: Vec<Swatch> = Vec::new();
+    for &swatch in swatches {
+        if selected.iter().any(|other| other.color == swatch.color) {
+            continue;
+        }
+        if selected.len() == art::MAX_PALETTE_COLORS {
+            return Err(ExternalError::TooManyColors);
+        }
+        selected.push(swatch);
+    }
+    Ok(selected)
+}
+
+fn fit_artwork(
+    image: &RgbaImage,
+    [width, height]: [u32; 2],
+    palette: &art::Palette,
+    dither: bool,
+    alpha_threshold: u8,
+) -> RgbaImage {
+    let (source_width, source_height) = image.dimensions();
+    let [w, h] = [width, height].map(u64::from);
+    let [sw, sh] = [source_width, source_height].map(u64::from);
+    let (fit_width, fit_height) = if w * sh <= h * sw {
+        (width, ((w * sh + sw / 2) / sw).max(1) as u32)
+    } else {
+        (((h * sw + sh / 2) / sh).max(1) as u32, height)
+    };
+    let mut fitted = if (fit_width, fit_height) == (source_width, source_height) {
+        image.clone()
+    } else {
+        art::area_resize(
+            image,
+            [0, 0, source_width, source_height],
+            [fit_width, fit_height],
+        )
+    };
+    let threshold = alpha_threshold.max(1);
+    for pixel in fitted.pixels_mut() {
+        if pixel[3] >= threshold {
+            pixel[3] = 255;
+        } else {
+            *pixel = Rgba([0; 4]);
+        }
+    }
+    let fitted = art::quantize(&fitted, palette, dither);
+    if (fit_width, fit_height) == (width, height) {
+        return fitted;
+    }
+    let mut target = RgbaImage::new(width, height);
+    imageops::replace(
+        &mut target,
+        &fitted,
+        i64::from((width - fit_width) / 2),
+        i64::from((height - fit_height) / 2),
+    );
+    target
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WHITE: Swatch = Swatch {
+        point: [-20, -35],
+        color: [255; 3],
+    };
+    const BLACK: Swatch = Swatch {
+        point: [-25, -35],
+        color: [0; 3],
+    };
+    const CANVAS: Canvas = Canvas {
+        first: [-14, -11],
+        last: [0, 0],
+    };
+
+    #[test]
+    fn physical_brush_pitch_and_margins_include_negative_coordinates() {
+        let fine = Mapping::new(CANVAS, 2).unwrap();
+        assert_eq!(fine.size(), [7, 5]);
+        assert_eq!(fine.screen([0, 0]), Some([-13, -10]));
+        assert_eq!(fine.screen([6, 4]), Some([-1, -2]));
+        assert_eq!(fine.screen([7, 4]), None);
+        assert_eq!(fine.screen([6, u32::MAX]), None);
+
+        let coarse = Mapping::new(CANVAS, 5).unwrap();
+        assert_eq!(coarse.size(), [2, 2]);
+        assert_eq!(coarse.screen([0, 0]), Some([-10, -8]));
+        assert_eq!(coarse.screen([1, 1]), Some([-5, -3]));
+    }
+
+    #[test]
+    fn extreme_corners_do_not_wrap_or_bypass_the_grid_limit() {
+        let canvas = Canvas {
+            first: [i32::MIN; 2],
+            last: [i32::MAX; 2],
+        };
+        assert_eq!(Mapping::new(canvas, 1), Err(ExternalError::GridTooLarge));
+        assert_eq!(
+            Mapping::new(canvas, u32::MAX),
+            Err(ExternalError::BrushDoesNotFit)
+        );
+        let mapping = Mapping::new(canvas, u32::MAX - 1).unwrap();
+        assert_eq!(mapping.size(), [1, 1]);
+        assert_eq!(mapping.screen([0, 0]), Some([-1; 2]));
+
+        let mapping = Mapping::new(canvas, 1 << 30).unwrap();
+        assert_eq!(mapping.size(), [3, 3]);
+        assert_eq!(mapping.screen([2, 2]), Some([1_073_741_823; 2]));
+    }
+
+    #[test]
+    fn inverted_and_undersized_calibrations_are_rejected() {
+        assert_eq!(Mapping::new(CANVAS, 0), Err(ExternalError::ZeroDiameter));
+        assert_eq!(
+            Mapping::new(
+                Canvas {
+                    first: [-14, 1],
+                    last: [0, 0],
+                },
+                2,
+            ),
+            Err(ExternalError::InvertedCanvas)
+        );
+        assert_eq!(
+            Mapping::new(CANVAS, 11),
+            Err(ExternalError::BrushDoesNotFit)
+        );
+    }
+
+    #[test]
+    fn solid_uses_the_first_swatch_for_the_perceptually_closest_color() {
+        let duplicate = Swatch {
+            point: [-30, -35],
+            ..WHITE
+        };
+        let prepared = prepare(
+            None,
+            CANVAS,
+            2,
+            &[BLACK, WHITE, duplicate, WHITE],
+            Mode::Solid([112; 3]),
+            0,
+        )
+        .unwrap();
+        assert_eq!(prepared.swatches, [BLACK, WHITE]);
+        // RGB distance would choose black for this input; OKLab chooses white.
+        let expected = RgbaImage::from_pixel(7, 5, Rgba([255; 4]));
+        assert_eq!(prepared.plan.preview(), &expected);
+        assert_eq!(prepared.plan.strokes.len(), 5);
+        assert!(
+            prepared
+                .plan
+                .strokes
+                .iter()
+                .all(|stroke| stroke.radius == 0)
+        );
+    }
+
+    #[test]
+    fn calibrated_coarse_brush_reduces_runs_without_leaving_grid_ink_uncovered() {
+        let canvas = Canvas {
+            first: [8, 8],
+            last: [100, 100],
+        };
+        let fine = prepare(None, canvas, 1, &[BLACK], Mode::Solid([0; 3]), 0).unwrap();
+        let coarse = prepare(None, canvas, 1, &[BLACK], Mode::Solid([0; 3]), 1).unwrap();
+        assert_eq!(fine.plan.preview(), coarse.plan.preview());
+        assert!(coarse.plan.strokes.iter().any(|stroke| stroke.radius == 1));
+        assert!(coarse.plan.strokes.len() < fine.plan.strokes.len());
+    }
+
+    #[test]
+    fn missing_or_conflicting_calibration_is_reported() {
+        assert_eq!(
+            prepare(None, CANVAS, 2, &[], Mode::Solid([0; 3]), 0).unwrap_err(),
+            ExternalError::MissingSwatches
+        );
+        assert_eq!(
+            prepare(None, CANVAS, 2, &[BLACK], Mode::Artwork, 0).unwrap_err(),
+            ExternalError::MissingArtwork
+        );
+        assert_eq!(
+            prepare(
+                None,
+                CANVAS,
+                2,
+                &[
+                    WHITE,
+                    Swatch {
+                        point: BLACK.point,
+                        ..WHITE
+                    },
+                    BLACK,
+                ],
+                Mode::Solid([0; 3]),
+                0,
+            )
+            .unwrap_err(),
+            ExternalError::ConflictingSwatch
+        );
+    }
+
+    #[test]
+    fn portrait_fit_replays_with_clear_margins_and_binary_alpha() {
+        let source = RgbaImage::from_fn(1, 3, |_, y| match y {
+            0 => Rgba([0, 0, 0, 127]),
+            1 => Rgba([0, 0, 0, 128]),
+            _ => Rgba([255; 4]),
+        });
+        let prepared =
+            prepare(Some(&source), CANVAS, 2, &[BLACK, WHITE], Mode::Artwork, 0).unwrap();
+        let expected = RgbaImage::from_fn(7, 5, |x, y| match (x, y) {
+            (2..=3, 2) => Rgba([0, 0, 0, 255]),
+            (2..=3, 3..=4) => Rgba([255; 4]),
+            _ => Rgba([0; 4]),
+        });
+        assert_eq!(prepared.plan.preview(), &expected);
+        let stroke_count = prepared.plan.strokes.len();
+        let mut replay = plan::Simulator::new(prepared.plan);
+        assert!(replay.start());
+        assert!(replay.pause());
+        for _ in 0..stroke_count {
+            assert!(replay.redo());
+        }
+        assert_eq!(replay.canvas(), &expected);
+    }
+
+    #[test]
+    fn multi_radius_coarse_fill_and_brush_range_mapping_work_above_radius_one() {
+        let canvas = Canvas {
+            first: [0, 0],
+            last: [120, 120],
+        };
+        let range = BrushRange {
+            min_diameter_px: 2.0,
+            max_diameter_px: 26.0,
+        };
+        // Max physical diameter 26 px with pitch 2 px -> max cell diameter 13 -> radius 6.
+        assert_eq!(range.max_coarse_radius(2), 6);
+        let mut opts = PrepareOptions::new(canvas, 2, &[BLACK], Mode::Solid([0; 3]), 8);
+        opts.brush_range = Some(range);
+        let prepared = prepare_with_options(None, &opts).unwrap();
+        let radii = prepared.brush_radii();
+        assert!(
+            radii.iter().any(|&r| r > 1),
+            "expected radius > 1, got {radii:?}"
+        );
+        assert!(radii.iter().all(|&r| r <= 6));
+        assert_eq!(prepared.physical_diameter(0), 2);
+        assert_eq!(prepared.physical_diameter(6), 26);
+        assert!((prepared.slider_ratio(0).unwrap() - 0.0).abs() < 1e-5);
+        assert!((prepared.slider_ratio(6).unwrap() - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn conflicting_swatch_is_caught_even_when_color_duplicates_earlier_swatch() {
+        let result = prepare(
+            None,
+            CANVAS,
+            2,
+            &[
+                WHITE,
+                Swatch {
+                    point: [-40, -40],
+                    ..BLACK
+                },
+                Swatch {
+                    point: BLACK.point,
+                    ..WHITE
+                },
+                BLACK,
+            ],
+            Mode::Solid([0; 3]),
+            0,
+        );
+        assert_eq!(result.unwrap_err(), ExternalError::ConflictingSwatch);
+    }
+
+    #[test]
+    fn options_support_dithering_area_resize_and_body_mask_clipping() {
+        let canvas = Canvas {
+            first: [0, 0],
+            last: [39, 39],
+        };
+        // Smooth mid-gray gradient image that benefits from dithering.
+        let gray = RgbaImage::from_pixel(40, 40, Rgba([112, 112, 112, 255]));
+        // Body mask covering only the inner 10..30 box in screen coordinates.
+        let mut marked = vec![false; 40 * 40];
+        for y in 10..30 {
+            for x in 10..30 {
+                marked[y * 40 + x] = true;
+            }
+        }
+        let mask = vision::Mask {
+            bounds: vision::PixelRect::new(0, 0, 40, 40),
+            size: [40, 40],
+            marked,
+        };
+        let mut opts = PrepareOptions::new(canvas, 1, &[BLACK, WHITE], Mode::Artwork, 0);
+        opts.dither = true;
+        opts.body_mask = Some(BodyMask {
+            mask: &mask,
+            space: MaskSpace::Screen,
+        });
+        let prepared = prepare_with_options(Some(&gray), &opts).unwrap();
+        let preview = prepared.plan.preview();
+        // Inside mask has both black and white dithered pixels; outside mask is cleared.
+        let mut has_black = false;
+        let mut has_white = false;
+        for y in 0..preview.height() {
+            for x in 0..preview.width() {
+                let pt = prepared.mapping.screen([x, y]).unwrap();
+                let inside = (10..30).contains(&pt[0]) && (10..30).contains(&pt[1]);
+                let p = preview.get_pixel(x, y).0;
+                if inside {
+                    assert_eq!(p[3], 255);
+                    has_black |= p[..3] == [0; 3];
+                    has_white |= p[..3] == [255; 3];
+                } else {
+                    assert_eq!(p[3], 0);
+                }
+            }
+        }
+        assert!(has_black && has_white);
+    }
+}
