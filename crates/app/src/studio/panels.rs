@@ -324,6 +324,19 @@ impl Studio {
                     settings.saturation = -1.0;
                     settings.contrast = settings.contrast.max(0.25);
                 }
+                if ui
+                    .button(tr(lang, "🖋 Трафарет", "🖋 Stencil"))
+                    .on_hover_text(tr(
+                        lang,
+                        "Выделить контуры как чёткий трафарет для быстрой набивки",
+                        "Convert artwork to crisp outline stencil",
+                    ))
+                    .clicked()
+                {
+                    settings.style = art::Style::FineLine;
+                    settings.filter = art::Filter::Outline;
+                    settings.contrast = settings.contrast.max(0.3);
+                }
                 egui::ComboBox::from_id_salt("style")
                     .selected_text(settings.style.label())
                     .show_ui(ui, |ui| {

@@ -1,13 +1,7 @@
 name: Dependency policy
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-  schedule:
-    - cron: '24 7 * * 2'
   workflow_dispatch:
-  workflow_call:
 
 permissions:
   contents: read

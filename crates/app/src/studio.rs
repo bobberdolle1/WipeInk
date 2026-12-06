@@ -697,26 +697,48 @@ impl Studio {
             }
         }
         #[cfg(windows)]
-        if let Some(entry) = self.external_paint.tick(ctx, self.generation) {
-            let summary = format!(
-                "{} · {} ({} {}, {:.1} s)",
-                entry.plan,
-                if entry.finished {
-                    tr(self.prefs.lang, "готово", "completed")
+        {
+            if self.external_paint.swatches_dirty_for_palette {
+                self.external_paint.swatches_dirty_for_palette = false;
+                if matches!(self.project.palette.name.as_str(), "Studio Ink" | "Rust 32") {
+                    let mut cols = Vec::with_capacity(self.external_paint.profile.swatches.len());
+                    for sw in &self.external_paint.profile.swatches {
+                        if !cols.contains(&sw.color) && cols.len() < project::MAX_PALETTE_COLORS {
+                            cols.push(sw.color);
+                        }
+                    }
+                    if !cols.is_empty() {
+                        self.project.palette.name = "Rust 32".into();
+                        self.project.palette.colors = cols;
+                        self.request_render();
+                    }
+                }
+            }
+            if let Some(entry) = self.external_paint.tick(ctx, self.generation) {
+                let summary = format!(
+                    "{} · {} ({} {}, {:.1} s)",
+                    entry.plan,
+                    if entry.finished {
+                        tr(self.prefs.lang, "готово", "completed")
+                    } else {
+                        tr(self.prefs.lang, "остановлено", "stopped")
+                    },
+                    entry.strokes,
+                    tr(self.prefs.lang, "штрихов", "strokes"),
+                    entry.elapsed_ms as f64 / 1000.0
+                );
+                let ok = entry.finished;
+                if let Err(err) = self.local.log(entry) {
+                    self.fail(format!("{summary} · {err}"));
+                } else if ok {
+                    self.tell(summary);
                 } else {
-                    tr(self.prefs.lang, "остановлено", "stopped")
-                },
-                entry.strokes,
-                tr(self.prefs.lang, "штрихов", "strokes"),
-                entry.elapsed_ms as f64 / 1000.0
-            );
-            let ok = entry.finished;
-            if let Err(err) = self.local.log(entry) {
-                self.fail(format!("{summary} · {err}"));
-            } else if ok {
-                self.tell(summary);
-            } else {
-                self.fail(summary);
+                    self.fail(summary);
+                }
+            }
+            if self.external_paint.hotkey_start_requested {
+                self.external_paint.hotkey_start_requested = false;
+                self.start_external_painting(ctx, false);
             }
         }
     }

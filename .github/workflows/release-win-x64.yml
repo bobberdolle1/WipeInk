@@ -2,8 +2,6 @@ name: Windows x64 release candidate
 
 on:
   workflow_dispatch:
-  push:
-    tags: ['v*']
 
 permissions:
   contents: read

@@ -159,6 +159,7 @@ pub(super) struct CalibrationProfile {
     pub(super) alpha_threshold: u8,
     pub(super) dither: bool,
     pub(super) verify_swatches: bool,
+    pub(super) tile_repeat: u8,
 }
 
 impl Default for CalibrationProfile {
@@ -179,6 +180,7 @@ impl Default for CalibrationProfile {
             alpha_threshold: 128,
             dither: false,
             verify_swatches: false,
+            tile_repeat: 1,
         }
     }
 }
@@ -188,6 +190,7 @@ impl CalibrationProfile {
         self.brush_min_px = self.brush_min_px.clamp(1, 64);
         self.brush_max_px = self.brush_max_px.clamp(self.brush_min_px, 128);
         self.alpha_threshold = self.alpha_threshold.max(1);
+        self.tile_repeat = self.tile_repeat.clamp(1, 3);
         self.swatches.truncate(256);
         if let Some([a, b]) = self.slider_track {
             let width = (b[0] - a[0]).abs();
@@ -355,6 +358,8 @@ pub(super) struct ExternalPaint {
     pub(super) solid: bool,
     pub(super) color: usize,
     pub(super) delay: u64,
+    pub(super) hotkey_start_requested: bool,
+    pub(super) swatches_dirty_for_palette: bool,
     generation: u64,
 }
 
@@ -397,6 +402,8 @@ impl ExternalPaint {
             solid: false,
             color: 0,
             delay: 0,
+            hotkey_start_requested: false,
+            swatches_dirty_for_palette: false,
             generation: 0,
         }
     }
@@ -533,6 +540,9 @@ impl ExternalPaint {
                     }
                 }
                 Key::StartResume if self.busy() => self.command(Command::StartResume),
+                Key::StartResume if !self.busy() && self.is_prepared() => {
+                    self.hotkey_start_requested = true;
+                }
                 _ => {}
             }
         }
@@ -542,6 +552,7 @@ impl ExternalPaint {
 
     pub(super) fn scan_windows(&mut self, ctx: &egui::Context, silent_capture: bool) {
         self.has_auto_scanned = true;
+        self.ensure_hotkeys(ctx);
         self.windows = external_win::list_windows();
         let still_present = self
             .selected_hwnd
@@ -630,6 +641,7 @@ impl ExternalPaint {
         let summary = if run_cv {
             let s = self.run_cv_detection();
             self.ensure_sensible_canvas();
+            self.swatches_dirty_for_palette = !self.profile.swatches.is_empty();
             s
         } else {
             "Скриншот обновлён".into()
@@ -956,6 +968,7 @@ impl ExternalPaint {
         self.profile.corners.hash(&mut hasher);
         self.preview_rust_palette.hash(&mut hasher);
         self.profile.dither.hash(&mut hasher);
+        self.profile.tile_repeat.hash(&mut hasher);
         self.profile.swatches.len().hash(&mut hasher);
         let mask_len = self.body_mask.as_ref().map_or(0, |m| m.marked.len());
         mask_len.hash(&mut hasher);
@@ -967,14 +980,15 @@ impl ExternalPaint {
             return Some(tex.clone());
         }
 
+        let tiled = tile_artwork(art, self.profile.tile_repeat);
         let max_side = 420u32;
-        let scale = (max_side as f32 / art.width().max(art.height()) as f32).min(1.0);
-        let pw = ((art.width() as f32 * scale).round() as u32).max(1);
-        let ph = ((art.height() as f32 * scale).round() as u32).max(1);
-        let mut preview = if pw == art.width() && ph == art.height() {
-            art.clone()
+        let scale = (max_side as f32 / tiled.width().max(tiled.height()) as f32).min(1.0);
+        let pw = ((tiled.width() as f32 * scale).round() as u32).max(1);
+        let ph = ((tiled.height() as f32 * scale).round() as u32).max(1);
+        let mut preview = if pw == tiled.width() && ph == tiled.height() {
+            tiled
         } else {
-            image::imageops::resize(art, pw, ph, FilterType::Triangle)
+            image::imageops::resize(&tiled, pw, ph, FilterType::Triangle)
         };
 
         if self.preview_rust_palette && !self.profile.swatches.is_empty() {
@@ -2022,6 +2036,7 @@ impl Studio {
             let mut speed = self.external_paint.profile.speed;
             let mut body_mask = self.external_paint.profile.body_mask;
             let mut multi_brush = self.external_paint.profile.use_multi_brush;
+            let mut tile_repeat = self.external_paint.profile.tile_repeat.clamp(1, 3);
 
             ui.horizontal(|ui| {
                 ui.label(tr(lang, "Скорость:", "Speed:"));
@@ -2050,6 +2065,13 @@ impl Studio {
                     });
             });
 
+            ui.horizontal(|ui| {
+                ui.label(tr(lang, "Повтор (паттерн):", "Pattern repeat:"));
+                for (n, lbl) in [(1u8, "1×"), (2, "2×2"), (3, "3×3")] {
+                    ui.selectable_value(&mut tile_repeat, n, lbl);
+                }
+            });
+
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut dither, tr(lang, "Дизеринг", "Dithering"));
                 ui.checkbox(&mut body_mask, tr(lang, "Маска тела", "Body mask"));
@@ -2061,6 +2083,11 @@ impl Studio {
 
             if speed != self.external_paint.profile.speed {
                 self.external_paint.profile.speed = speed;
+                *save_profile = true;
+            }
+            if tile_repeat != self.external_paint.profile.tile_repeat {
+                self.external_paint.profile.tile_repeat = tile_repeat;
+                self.external_paint.tattoo_overlay_cache = None;
                 *save_profile = true;
             }
             if dither != self.external_paint.profile.dither {
@@ -2293,7 +2320,7 @@ impl Studio {
         });
     }
 
-    fn start_external_painting(&mut self, ctx: &egui::Context, is_touchup: bool) {
+    pub(super) fn start_external_painting(&mut self, ctx: &egui::Context, is_touchup: bool) {
         let artwork = if is_touchup {
             self.external_paint
                 .verification
@@ -2302,9 +2329,11 @@ impl Studio {
         } else if self.external_paint.solid {
             None
         } else {
+            let repeat = self.external_paint.profile.tile_repeat;
             self.rendered
                 .as_ref()
-                .and_then(|render| render.high_res.clone())
+                .and_then(|render| render.high_res.as_ref())
+                .map(|img| tile_artwork(img, repeat))
         };
         let result = self.external_paint.prepare(
             ctx,
@@ -2567,6 +2596,29 @@ pub(super) fn extract_canvas_body_mask(
     }
 }
 
+fn tile_artwork(image: &RgbaImage, repeat: u8) -> RgbaImage {
+    let n = repeat.clamp(1, 3);
+    if n <= 1 || image.width() == 0 || image.height() == 0 {
+        return image.clone();
+    }
+    let tile_side = (480 / u32::from(n)).max(64);
+    let scale = (tile_side as f32 / image.width().max(image.height()) as f32).min(1.0);
+    let tw = ((image.width() as f32 * scale).round() as u32).max(1);
+    let th = ((image.height() as f32 * scale).round() as u32).max(1);
+    let tile = if tw == image.width() && th == image.height() {
+        image.clone()
+    } else {
+        image::imageops::resize(image, tw, th, FilterType::Triangle)
+    };
+    let mut out = RgbaImage::new(tw * u32::from(n), th * u32::from(n));
+    for ry in 0..u32::from(n) {
+        for rx in 0..u32::from(n) {
+            image::imageops::overlay(&mut out, &tile, i64::from(rx * tw), i64::from(ry * th));
+        }
+    }
+    out
+}
+
 fn quality_label(quality: Quality, lang: Lang) -> &'static str {
     match (quality, lang) {
         (Quality::Turbo, Lang::Ru) => "Турбо",
@@ -2692,6 +2744,7 @@ mod tests {
             alpha_threshold: 96,
             dither: true,
             verify_swatches: false,
+            tile_repeat: 1,
         };
         let geom = Geometry {
             origin: [100, 50],
@@ -2851,5 +2904,8 @@ mod tests {
             }
         }
         assert!(!has_opaque_background(&transparent_bg));
+
+        let tiled = tile_artwork(&transparent_bg, 2);
+        assert_eq!(tiled.dimensions(), (64, 64));
     }
 }
