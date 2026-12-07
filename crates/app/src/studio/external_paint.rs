@@ -23,10 +23,11 @@ use wipeink_core::{
 };
 
 use super::{
-    Studio,
+    EXAMPLES, Studio,
     external_job::{Command, Config, Job, Progress},
     has_opaque_background,
     i18n::{Lang, tr},
+    is_camo_name,
 };
 use crate::{
     external_hotkeys::{Hotkeys, Key},
@@ -1384,7 +1385,10 @@ impl Studio {
                 });
             });
             ui.add_space(8.0);
-            widgets::eyebrow(ui, tr(lang, "ГОТОВЫЕ ТАТУ-ШАБЛОНЫ", "READY TATTOO PRESETS"));
+            widgets::eyebrow(
+                ui,
+                tr(lang, "ГОТОВЫЕ ТАТУ И КАМУФЛЯЖ", "READY TATTOOS & CAMO"),
+            );
             self.preset_gallery(ui, true);
             return;
         }
@@ -1485,9 +1489,42 @@ impl Studio {
         let overlay_tex = self
             .external_paint
             .tattoo_overlay_texture(ctx, art_image, generation);
-        let session = &mut self.external_paint;
-
         widgets::card(ui, |ui| {
+            // Quick 1-click Full-Body Camo bar right above preview
+            let mut chosen_camo: Option<(&str, &[u8])> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.small(
+                    RichText::new(tr(lang, "🎭 Камуфляж (фулл-бади):", "🎭 Full-body camo:"))
+                        .color(MUTED),
+                );
+                for (idx, icon_ru, icon_en) in [
+                    (4usize, "🌲 Лес", "🌲 Forest"),
+                    (5, "❄ Зима", "❄ Winter"),
+                    (6, "🏜 Пустыня", "🏜 Desert"),
+                    (7, "🌑 Ночь", "🌑 Urban"),
+                ] {
+                    if let Some((name_ru, name_en, _, bytes)) = EXAMPLES.get(idx)
+                        && ui
+                            .small_button(tr(lang, icon_ru, icon_en))
+                            .on_hover_text(tr(
+                                lang,
+                                "Натянуть бесшовный камуфляж на всё тело (2×2 + маска тела)",
+                                "Apply seamless camo across full body (2×2 + body mask)",
+                            ))
+                            .clicked()
+                    {
+                        chosen_camo = Some((tr(lang, name_ru, name_en), *bytes));
+                    }
+                }
+            });
+            if let Some((camo_name, camo_bytes)) = chosen_camo {
+                self.apply_preset_by_bytes(ctx, camo_name, camo_bytes, false);
+                *save_profile = true;
+                *refresh_mask = true;
+                return;
+            }
+
+            let session = &mut self.external_paint;
             // Top preview toolbar: zone presets + overlay controls
             ui.horizontal_wrapped(|ui| {
                 let has_attach = session.attached.is_some();
@@ -1829,8 +1866,10 @@ impl Studio {
                 .is_some();
         let selected_layer = self.project.layers.get(self.selected);
         let show_bg_fix = selected_layer.is_some_and(|l| {
+            let asset = &self.project.assets[l.asset];
             !l.settings.remove_background
-                && has_opaque_background(&self.project.assets[l.asset].image)
+                && !is_camo_name(&asset.name)
+                && has_opaque_background(&asset.image)
         });
         let stroke_hint = self
             .rendered

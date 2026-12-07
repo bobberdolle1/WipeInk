@@ -6,6 +6,7 @@ use wipeink_core::{art, body};
 use super::{
     EXAMPLES, Page, Replace, Studio, has_opaque_background,
     i18n::{Lang, tr},
+    is_camo_name,
 };
 use crate::widgets::{self, ACCENT, MUTED, SUCCESS, WARN};
 
@@ -157,11 +158,13 @@ impl Studio {
             return;
         }
 
-        // Direct 1-click opaque background warning
+        // Direct 1-click opaque background warning (skip intentional edge-to-edge camo fills)
         let layer_idx = self.selected;
         let show_bg_warn = self.project.layers.get(layer_idx).is_some_and(|layer| {
+            let asset = &self.project.assets[layer.asset];
             !layer.settings.remove_background
-                && has_opaque_background(&self.project.assets[layer.asset].image)
+                && !is_camo_name(&asset.name)
+                && has_opaque_background(&asset.image)
         });
         if show_bg_warn {
             widgets::card(ui, |ui| {
@@ -552,9 +555,13 @@ impl Studio {
                         (1, Lang::En) => "Three orthodox domes with crosses.",
                         (2, Lang::En) => "Crisp radial elbow/shoulder web.",
                         (3, Lang::En) => "Traditional dagger & crimson rose.",
-                        (4, Lang::En) => "Warm, bold mountain crest.",
-                        (5, Lang::En) => "Fine linework with a rust accent.",
-                        (6, Lang::En) => "High-contrast geometric compass.",
+                        (4, Lang::En) => "Seamless woodland camo for full-body fill.",
+                        (5, Lang::En) => "Angular snow-biome winter camo.",
+                        (6, Lang::En) => "Seamless sand-and-brown desert camo.",
+                        (7, Lang::En) => "Dark charcoal stealth camo for night raids.",
+                        (8, Lang::En) => "Warm, bold mountain crest.",
+                        (9, Lang::En) => "Fine linework with a rust accent.",
+                        (10, Lang::En) => "High-contrast geometric compass.",
                         _ => desc_ru,
                     };
                     widgets::card(&mut col_uis[offset], |ui| {
@@ -584,15 +591,37 @@ impl Studio {
             });
         }
         if let Some((name, bytes)) = chosen {
-            match art::decode(bytes) {
-                Ok(image) => {
-                    self.add_art(name.to_owned(), image, art::Style::FullColor);
-                    if jump_to_paint {
-                        self.page = Page::Paint;
+            self.apply_preset_by_bytes(ui.ctx(), name, bytes, jump_to_paint);
+        }
+    }
+
+    pub(super) fn apply_preset_by_bytes(
+        &mut self,
+        ctx: &egui::Context,
+        name: &str,
+        bytes: &[u8],
+        jump_to_paint: bool,
+    ) {
+        match art::decode(bytes) {
+            Ok(image) => {
+                self.add_art(name.to_owned(), image, art::Style::FullColor);
+                #[cfg(windows)]
+                if is_camo_name(name) {
+                    self.external_paint.profile.tile_repeat =
+                        self.external_paint.profile.tile_repeat.max(2);
+                    self.external_paint.profile.body_mask = true;
+                    if self.external_paint.attached.is_some() {
+                        self.external_paint
+                            .place_canvas_on_zone(wipeink_core::vision::BodyZone::FullBody);
                     }
+                    self.external_paint.refresh_body_mask(ctx);
+                    self.external_paint.profile.save();
                 }
-                Err(error) => self.fail(format!("Decode error: {error}")),
+                if jump_to_paint {
+                    self.page = Page::Paint;
+                }
             }
+            Err(error) => self.fail(format!("Decode error: {error}")),
         }
     }
 

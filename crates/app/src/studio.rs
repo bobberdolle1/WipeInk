@@ -27,7 +27,7 @@ use crate::{
     widgets::{self, ACCENT, MUTED, SUCCESS, SURFACE},
 };
 
-pub(super) const EXAMPLES: [(&str, &str, &str, &[u8]); 7] = [
+pub(super) const EXAMPLES: [(&str, &str, &str, &[u8]); 11] = [
     (
         "Воровские звёзды",
         "Thief Stars (8-pt)",
@@ -51,6 +51,30 @@ pub(super) const EXAMPLES: [(&str, &str, &str, &[u8]); 7] = [
         "Dagger & Rose",
         "Олдскульный кинжал сквозь красную розу.",
         include_bytes!("../../../examples/dagger-rose.svg"),
+    ),
+    (
+        "Лесной камуфляж",
+        "Forest Camo",
+        "Бесшовный лесной камуфляж для фулл-бади заливки тела.",
+        include_bytes!("../../../examples/camo-forest.svg"),
+    ),
+    (
+        "Зимний камуфляж",
+        "Winter Camo",
+        "Снежно-серый осколочный камуфляж для зимнего биома.",
+        include_bytes!("../../../examples/camo-snow.svg"),
+    ),
+    (
+        "Пустынный камуфляж",
+        "Desert Camo",
+        "Песочно-коричневый бесшовный камуфляж для пустыни.",
+        include_bytes!("../../../examples/camo-desert.svg"),
+    ),
+    (
+        "Ночной камуфляж",
+        "Urban Stealth Camo",
+        "Тёмно-графитовый тактический камуфляж для ночных рейдов.",
+        include_bytes!("../../../examples/camo-urban.svg"),
     ),
     (
         "Last Light",
@@ -999,6 +1023,11 @@ fn extension(path: PathBuf, ext: &str) -> PathBuf {
 }
 
 /// Detects whether an artwork image still has an opaque uniform backdrop around its outer edges.
+pub(super) fn is_camo_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.contains("camo") || lower.contains("камуфляж")
+}
+
 pub(super) fn has_opaque_background(image: &RgbaImage) -> bool {
     let (w, h) = image.dimensions();
     if w < 8 || h < 8 {
