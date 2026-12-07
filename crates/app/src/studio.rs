@@ -178,6 +178,7 @@ impl Studio {
     pub(crate) fn new(ctx: egui::Context, path: Option<PathBuf>) -> Self {
         let local = LocalState::new();
         let prefs = StudioPrefs::load();
+        let initial_lang = prefs.lang;
         ctx.set_zoom_factor(local.prefs.ui_scale);
         let mut monitor = Monitor::default();
         monitor.ru = prefs.lang.is_ru();
@@ -208,7 +209,7 @@ impl Studio {
             rendering: false,
             dirty: false,
             next_autosave: None,
-            status: "Готов к работе".into(),
+            status: tr(initial_lang, "Готов к работе", "Ready").into(),
             error: false,
             replace: None,
             allow_close: false,
@@ -343,10 +344,11 @@ impl Studio {
             ));
             return;
         }
+        let fallback_name = tr(self.prefs.lang, "Эскиз", "Sketch");
         let name = path
             .file_stem()
             .and_then(|value| value.to_str())
-            .unwrap_or("Эскиз")
+            .unwrap_or(fallback_name)
             .to_owned();
         let (tx, rx) = mpsc::sync_channel(1);
         let ctx = ctx.clone();
@@ -375,6 +377,7 @@ impl Studio {
     }
 
     fn import_paste(&mut self) {
+        let lang = self.prefs.lang;
         let image = arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_image());
         match image {
             Ok(raw)
@@ -389,12 +392,27 @@ impl Studio {
                     raw.height as u32,
                     raw.bytes.into_owned(),
                 ) {
-                    Some(image) => self.add_art("Из буфера".into(), image, art::Style::FullColor),
-                    None => self.fail("Некорректные данные изображения в буфере."),
+                    Some(image) => self.add_art(
+                        tr(lang, "Из буфера", "Clipboard").into(),
+                        image,
+                        art::Style::FullColor,
+                    ),
+                    None => self.fail(tr(
+                        lang,
+                        "Некорректные данные изображения в буфере.",
+                        "Clipboard image data was invalid.",
+                    )),
                 }
             }
-            Ok(_) => self.fail("Картинка в буфере слишком большая (> 8192 px)."),
-            Err(error) => self.fail(format!("В буфере нет картинки: {error}")),
+            Ok(_) => self.fail(tr(
+                lang,
+                "Картинка в буфере слишком большая (> 8192 px).",
+                "Clipboard image exceeds 8192 px.",
+            )),
+            Err(error) => self.fail(format!(
+                "{}: {error}",
+                tr(lang, "В буфере нет картинки", "Clipboard has no image")
+            )),
         }
     }
 
@@ -738,7 +756,10 @@ impl Studio {
                     }
                 }
             }
-            if let Some(entry) = self.external_paint.tick(ctx, self.generation) {
+            if let Some(entry) = self
+                .external_paint
+                .tick(ctx, self.generation, self.prefs.lang)
+            {
                 let summary = format!(
                     "{} · {} ({} {}, {:.1} s)",
                     entry.plan,

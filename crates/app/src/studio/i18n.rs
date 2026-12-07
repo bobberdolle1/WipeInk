@@ -8,11 +8,27 @@ use serde::{Deserialize, Serialize};
 
 const STUDIO_PREFS_FILE: &str = "wipeink_studio_prefs.json";
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Lang {
-    #[default]
     Ru,
     En,
+}
+
+impl Default for Lang {
+    fn default() -> Self {
+        #[cfg(windows)]
+        {
+            if crate::external_win::system_prefers_russian() {
+                Self::Ru
+            } else {
+                Self::En
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Self::En
+        }
+    }
 }
 
 impl Lang {

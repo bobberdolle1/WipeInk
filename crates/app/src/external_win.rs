@@ -17,6 +17,7 @@ use windows_sys::Win32::Foundation::{
     ERROR_SUCCESS, FILETIME, GetLastError, HANDLE, HWND, LPARAM, MAX_PATH, POINT, RECT,
     SetLastError, WAIT_TIMEOUT,
 };
+use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, ClientToScreen, CreateCompatibleBitmap,
@@ -264,6 +265,14 @@ const MIN_PICKER_WIDTH: i32 = 200;
 const MIN_PICKER_HEIGHT: i32 = 150;
 #[allow(dead_code)]
 const FOCUS_COMPOSE_WAIT: Duration = Duration::from_millis(100);
+
+/// Returns true when the Windows display UI language is Russian or a CIS language
+/// commonly using Russian UI (ru, uk, be, kk); otherwise defaults to English.
+pub fn system_prefers_russian() -> bool {
+    // SAFETY: GetUserDefaultUILanguage takes no pointers and returns a LANGID u16.
+    let lang_id = unsafe { GetUserDefaultUILanguage() };
+    matches!(lang_id & 0x03FF, 0x19 | 0x22 | 0x23 | 0x3F)
+}
 
 /// Enumerates visible, non-minimized top-level windows suitable for target attachment,
 /// sorted with `TargetKind::Rust` first, then `Paint`, then `Custom`.

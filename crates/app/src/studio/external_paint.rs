@@ -478,7 +478,12 @@ impl ExternalPaint {
         self.armed = None;
     }
 
-    pub(super) fn tick(&mut self, ctx: &egui::Context, generation: u64) -> Option<Entry> {
+    pub(super) fn tick(
+        &mut self,
+        ctx: &egui::Context,
+        generation: u64,
+        lang: Lang,
+    ) -> Option<Entry> {
         if self.busy() && self.generation != generation {
             self.stop();
         }
@@ -505,12 +510,12 @@ impl ExternalPaint {
         {
             self.job_logged = true;
             let suffix = if self.job_is_touchup {
-                " (Докрас)"
+                tr(lang, " (Докрас)", " (Touch-up)")
             } else {
                 ""
             };
             let target_name = if self.job_target_label.is_empty() {
-                "Внешнее окно"
+                tr(lang, "Внешнее окно", "External window")
             } else {
                 self.job_target_label.as_str()
             };
@@ -532,7 +537,7 @@ impl ExternalPaint {
             match key {
                 Key::Capture if !self.busy() => {
                     let capture = self.armed.unwrap_or(Capture::Target);
-                    match self.capture_hotkey(ctx, capture) {
+                    match self.capture_hotkey(ctx, capture, lang) {
                         Ok(message) => {
                             self.report(message, false);
                             self.armed = None;
@@ -576,7 +581,7 @@ impl ExternalPaint {
             if let Ok(target) = DesktopTarget::from_hwnd(hwnd)
                 && let Ok((geom, capture)) = target.capture_client_with_geometry()
             {
-                let msg = self.apply_capture(ctx, target, geom, capture, true);
+                let msg = self.apply_capture(ctx, target, geom, capture, true, Lang::default());
                 self.report(msg, false);
             }
         }
@@ -606,7 +611,7 @@ impl ExternalPaint {
         self.selected_hwnd = Some(hwnd);
         let target = DesktopTarget::from_hwnd(hwnd)?;
         let (geometry, capture) = target.focus_and_capture(external_win::current_app_hwnd())?;
-        let msg = self.apply_capture(ctx, target, geometry, capture, true);
+        let msg = self.apply_capture(ctx, target, geometry, capture, true, lang);
         Ok(msg)
     }
 
@@ -617,6 +622,7 @@ impl ExternalPaint {
         geometry: Geometry,
         capture: RgbaImage,
         run_cv: bool,
+        lang: Lang,
     ) -> String {
         let label = target.label().to_owned();
         if let (Some(old_origin), Some(old_size)) = (self.profile.origin, self.profile.size)
@@ -640,12 +646,12 @@ impl ExternalPaint {
         });
 
         let summary = if run_cv {
-            let s = self.run_cv_detection();
+            let s = self.run_cv_detection(lang);
             self.ensure_sensible_canvas();
             self.swatches_dirty_for_palette = !self.profile.swatches.is_empty();
             s
         } else {
-            "Скриншот обновлён".into()
+            tr(lang, "Скриншот обновлён", "Screenshot updated").into()
         };
         if self.profile.body_mask {
             self.refresh_body_mask(ctx);
@@ -678,9 +684,9 @@ impl ExternalPaint {
         self.report(format!("{} — Ctrl+Shift+F8.", capture.prompt(lang)), false);
     }
 
-    fn run_cv_detection(&mut self) -> String {
+    fn run_cv_detection(&mut self, lang: Lang) -> String {
         let Some(attached) = &self.attached else {
-            return "Нет скриншота".into();
+            return tr(lang, "Нет скриншота", "No screenshot").into();
         };
         let origin = attached.geometry.origin;
         let mut parts = Vec::new();
@@ -691,7 +697,11 @@ impl ExternalPaint {
             self.color = self
                 .color
                 .min(self.profile.swatches.len().saturating_sub(1));
-            parts.push(format!("Палитра {}/32", self.profile.swatches.len()));
+            parts.push(format!(
+                "{} {}/32",
+                tr(lang, "Палитра", "Palette"),
+                self.profile.swatches.len()
+            ));
         } else if let Some(grid_det) = vision::detect_swatch_grid(&attached.capture, None) {
             let swatches: Vec<SavedSwatch> = grid_det
                 .grid
@@ -711,12 +721,16 @@ impl ExternalPaint {
                 self.color = self
                     .color
                     .min(self.profile.swatches.len().saturating_sub(1));
-                parts.push(format!("Палитра {} цв.", self.profile.swatches.len()));
+                parts.push(format!(
+                    "{} {}",
+                    tr(lang, "Палитра", "Palette"),
+                    self.profile.swatches.len()
+                ));
             } else {
-                parts.push("Палитра не найдена".into());
+                parts.push(tr(lang, "Палитра не найдена", "Palette not found").into());
             }
         } else {
-            parts.push("Палитра не найдена".into());
+            parts.push(tr(lang, "Палитра не найдена", "Palette not found").into());
         }
 
         if let Some(slider) = vision::detect_brush_slider(&attached.capture) {
@@ -731,14 +745,17 @@ impl ExternalPaint {
             let width = (end[0] - start[0]).abs();
             if width >= MIN_VALID_SLIDER_WIDTH_PX {
                 self.profile.slider_track = Some([start, end]);
-                parts.push(format!("Слайдер РАЗМЕР {width}px"));
+                parts.push(format!(
+                    "{} {width}px",
+                    tr(lang, "Слайдер РАЗМЕР", "Size slider")
+                ));
             } else {
                 self.profile.slider_track = None;
-                parts.push("Слайдер не найден".into());
+                parts.push(tr(lang, "Слайдер не найден", "Slider not found").into());
             }
         } else {
             self.profile.slider_track = None;
-            parts.push("Слайдер не найден".into());
+            parts.push(tr(lang, "Слайдер не найден", "Slider not found").into());
         }
 
         parts.join(" · ")
@@ -1028,16 +1045,24 @@ impl ExternalPaint {
         Some(tex)
     }
 
-    fn capture_hotkey(&mut self, ctx: &egui::Context, capture: Capture) -> Result<String, String> {
+    fn capture_hotkey(
+        &mut self,
+        ctx: &egui::Context,
+        capture: Capture,
+        lang: Lang,
+    ) -> Result<String, String> {
         if matches!(capture, Capture::Target) {
             let target = DesktopTarget::from_foreground()?;
             let (geom, img) = target.capture_client_with_geometry()?;
-            return Ok(self.apply_capture(ctx, target, geom, img, true));
+            return Ok(self.apply_capture(ctx, target, geom, img, true, lang));
         }
-        let attached = self
-            .attached
-            .as_ref()
-            .ok_or("Сначала захватите окно Rust.")?;
+        let attached = self.attached.as_ref().ok_or_else(|| {
+            tr(
+                lang,
+                "Сначала захватите окно Rust.",
+                "Capture the Rust window first.",
+            )
+        })?;
         let point = attached.target.cursor(attached.geometry)?;
         let result = match capture {
             Capture::Target => unreachable!(),
@@ -1046,55 +1071,103 @@ impl ExternalPaint {
                 if self.profile.body_mask {
                     self.refresh_body_mask(ctx);
                 }
-                Ok(format!("Левый верхний угол: {}, {}", point[0], point[1]))
+                Ok(format!(
+                    "{}: {}, {}",
+                    tr(lang, "Левый верхний угол", "Top-left"),
+                    point[0],
+                    point[1]
+                ))
             }
             Capture::Last => {
                 self.profile.corners[1] = Some(point);
                 if self.profile.body_mask {
                     self.refresh_body_mask(ctx);
                 }
-                Ok(format!("Правый нижний угол: {}, {}", point[0], point[1]))
+                Ok(format!(
+                    "{}: {}, {}",
+                    tr(lang, "Правый нижний угол", "Bottom-right"),
+                    point[0],
+                    point[1]
+                ))
             }
             Capture::SliderStart => {
                 let end = self.profile.slider_track.map_or(point, |[_, e]| e);
                 self.profile.slider_track = Some([point, end]);
-                Ok(format!("Начало слайдера: {}, {}", point[0], point[1]))
+                Ok(format!(
+                    "{}: {}, {}",
+                    tr(lang, "Начало слайдера", "Slider start"),
+                    point[0],
+                    point[1]
+                ))
             }
             Capture::SliderEnd => {
                 let start = self.profile.slider_track.map_or(point, |[s, _]| s);
                 self.profile.slider_track = Some([start, point]);
-                Ok(format!("Конец слайдера: {}, {}", point[0], point[1]))
+                Ok(format!(
+                    "{}: {}, {}",
+                    tr(lang, "Конец слайдера", "Slider end"),
+                    point[0],
+                    point[1]
+                ))
             }
             Capture::Fine => {
                 self.profile.brush_points[0] = Some(point);
-                Ok(format!("Тонкая кисть: {}, {}", point[0], point[1]))
+                Ok(format!(
+                    "{}: {}, {}",
+                    tr(lang, "Тонкая кисть", "Fine brush"),
+                    point[0],
+                    point[1]
+                ))
             }
             Capture::Coarse => {
                 self.profile.brush_points[1] = Some(point);
-                Ok(format!("Толстая кисть: {}, {}", point[0], point[1]))
+                Ok(format!(
+                    "{}: {}, {}",
+                    tr(lang, "Толстая кисть", "Coarse brush"),
+                    point[0],
+                    point[1]
+                ))
             }
             Capture::BrushLeft => {
                 self.brush_first = Some(point);
-                Ok(format!("Левый край точки: {}, {}", point[0], point[1]))
+                Ok(format!(
+                    "{}: {}, {}",
+                    tr(lang, "Левый край точки", "Mark left"),
+                    point[0],
+                    point[1]
+                ))
             }
             Capture::BrushRight => {
-                let first = self
-                    .brush_first
-                    .ok_or("Сначала отметьте левый край точки.")?;
+                let first = self.brush_first.ok_or_else(|| {
+                    tr(
+                        lang,
+                        "Сначала отметьте левый край точки.",
+                        "Capture the left mark edge first.",
+                    )
+                })?;
                 if first[1].abs_diff(point[1]) > 1
                     || point[0] < first[0]
                     || point[0].abs_diff(first[0]) >= 64
                 {
-                    return Err("Измеряйте слева направо по одной строке (< 64 px).".into());
+                    return Err(tr(
+                        lang,
+                        "Измеряйте слева направо по одной строке (< 64 px).",
+                        "Measure left-to-right on the same row (< 64 px).",
+                    )
+                    .into());
                 }
                 self.profile.brush_min_px = point[0].abs_diff(first[0]) + 1;
                 self.profile.brush_max_px =
                     self.profile.brush_max_px.max(self.profile.brush_min_px);
-                Ok(format!("Тонкая кисть: {} px", self.profile.brush_min_px))
+                Ok(format!(
+                    "{}: {} px",
+                    tr(lang, "Тонкая кисть", "Fine brush"),
+                    self.profile.brush_min_px
+                ))
             }
             Capture::Swatch => {
                 if self.profile.swatches.len() >= 256 {
-                    return Err("Максимум 256 цветов.".into());
+                    return Err(tr(lang, "Максимум 256 цветов.", "Maximum 256 swatches.").into());
                 }
                 let color = attached.target.sample(attached.geometry, point)?;
                 if let Some(index) = self
@@ -1110,8 +1183,11 @@ impl ExternalPaint {
                     self.color = self.profile.swatches.len() - 1;
                 }
                 Ok(format!(
-                    "Цвет #{:02X}{:02X}{:02X} добавлен.",
-                    color[0], color[1], color[2]
+                    "{} #{:02X}{:02X}{:02X}",
+                    tr(lang, "Цвет добавлен:", "Added swatch"),
+                    color[0],
+                    color[1],
+                    color[2]
                 ))
             }
         };
@@ -1130,6 +1206,7 @@ impl ExternalPaint {
             && !self.profile.swatches.is_empty()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare(
         &mut self,
         ctx: &egui::Context,
@@ -1138,13 +1215,16 @@ impl ExternalPaint {
         custom_radius: u8,
         generation: u64,
         is_touchup: bool,
+        lang: Lang,
     ) -> Result<(), String> {
         self.ensure_hotkeys(ctx);
         if !self.is_prepared() {
-            return Err(
-                "Сначала захватите окно Rust (Vision найдёт палитру) и выберите область тату."
-                    .into(),
-            );
+            return Err(tr(
+                lang,
+                "Сначала захватите окно Rust (Vision найдёт палитру) и выберите область тату.",
+                "Capture the Rust window first (so Vision detects the palette) and place the tattoo box.",
+            )
+            .into());
         }
         let (target, geometry) = {
             let attached = self.attached.as_ref().unwrap();
@@ -1156,14 +1236,22 @@ impl ExternalPaint {
         let in_canvas =
             |point: Point| (0..2).all(|axis| (first[axis]..=last[axis]).contains(&point[axis]));
         if self.profile.swatches.iter().any(|s| in_canvas(s.point)) {
-            return Err(
-                "Область тату залезает на палитру справа — сдвиньте прямоугольник на тело.".into(),
-            );
+            return Err(tr(
+                lang,
+                "Область тату залезает на палитру справа — сдвиньте прямоугольник на тело.",
+                "Tattoo box overlaps the right palette — move the rectangle onto the character.",
+            )
+            .into());
         }
         if let Some([s, e]) = self.profile.slider_track
             && (in_canvas(s) || in_canvas(e))
         {
-            return Err("Область тату перекрывает слайдер РАЗМЕР — сдвиньте её левее.".into());
+            return Err(tr(
+                lang,
+                "Область тату перекрывает слайдер РАЗМЕР — сдвиньте её левее.",
+                "Tattoo box overlaps the Size slider — move it left.",
+            )
+            .into());
         }
         if self
             .profile
@@ -1172,7 +1260,12 @@ impl ExternalPaint {
             .flatten()
             .any(in_canvas)
         {
-            return Err("Кнопки кисти не должны попадать внутрь области тату.".into());
+            return Err(tr(
+                lang,
+                "Кнопки кисти не должны попадать внутрь области тату.",
+                "Brush buttons must stay outside the tattoo box.",
+            )
+            .into());
         }
 
         let mode = if self.solid && !is_touchup {
@@ -1180,7 +1273,13 @@ impl ExternalPaint {
                 .profile
                 .swatches
                 .get(self.color)
-                .ok_or("Выберите цвет из палитры.")?
+                .ok_or_else(|| {
+                    tr(
+                        lang,
+                        "Выберите цвет из палитры.",
+                        "Select a swatch color first.",
+                    )
+                })?
                 .color;
             Mode::Solid(color)
         } else {
@@ -1269,27 +1368,37 @@ impl ExternalPaint {
         Ok(())
     }
 
-    pub(super) fn verify_coverage(&mut self, ctx: &egui::Context) -> Result<(), String> {
-        let attached = self
-            .attached
-            .as_ref()
-            .ok_or("Сначала захватите окно Rust.")?;
-        let expected = self
-            .last_expected_target
-            .as_ref()
-            .ok_or("Сначала нанесите татуировку, чтобы было с чем сравнивать.")?;
+    pub(super) fn verify_coverage(
+        &mut self,
+        ctx: &egui::Context,
+        lang: Lang,
+    ) -> Result<(), String> {
+        let attached = self.attached.as_ref().ok_or_else(|| {
+            tr(
+                lang,
+                "Сначала захватите окно Rust.",
+                "Capture the Rust window first.",
+            )
+        })?;
+        let expected = self.last_expected_target.as_ref().ok_or_else(|| {
+            tr(
+                lang,
+                "Сначала нанесите татуировку, чтобы было с чем сравнивать.",
+                "Paint a tattoo first before verifying coverage.",
+            )
+        })?;
         let canvas = self
             .last_canvas
             .or(match self.profile.corners {
                 [Some(first), Some(last)] => Some(Canvas { first, last }),
                 _ => None,
             })
-            .ok_or("Не задана область тату.")?;
+            .ok_or_else(|| tr(lang, "Не задана область тату.", "Tattoo box is not set."))?;
 
         let width = u32::try_from(i64::from(canvas.last[0]) - i64::from(canvas.first[0]) + 1)
-            .map_err(|_| "Некорректная ширина области.")?;
+            .map_err(|_| tr(lang, "Некорректная ширина области.", "Invalid box width."))?;
         let height = u32::try_from(i64::from(canvas.last[1]) - i64::from(canvas.first[1]) + 1)
-            .map_err(|_| "Некорректная высота области.")?;
+            .map_err(|_| tr(lang, "Некорректная высота области.", "Invalid box height."))?;
 
         // Focus target briefly so BitBlt sees fresh rendered skin, then restore WipeInk
         let _ = attached
@@ -1324,8 +1433,13 @@ impl ExternalPaint {
 
         let coverage_pct = missed.coverage * 100.0;
         let msg = format!(
-            "Покрытие: {:.1}% ({} / {} px, пропущено {})",
-            coverage_pct, missed.matched_pixels, missed.target_pixels, missed.missed_pixels
+            "{}: {:.1}% ({} / {} px, {} {})",
+            tr(lang, "Покрытие", "Coverage"),
+            coverage_pct,
+            missed.matched_pixels,
+            missed.target_pixels,
+            tr(lang, "пропущено", "missed"),
+            missed.missed_pixels
         );
         self.verification = Some(Verification {
             coverage: missed.coverage,
@@ -2331,7 +2445,7 @@ impl Studio {
                         .button(tr(lang, "🔍 Проверить и докрасить", "🔍 Verify & Touch-up"))
                         .clicked()
                     {
-                        match session.verify_coverage(ctx) {
+                        match session.verify_coverage(ctx, lang) {
                             Ok(()) => {
                                 if session
                                     .verification
@@ -2381,6 +2495,7 @@ impl Studio {
             self.project.custom_radius,
             self.generation,
             is_touchup,
+            self.prefs.lang,
         );
         match result {
             Ok(()) => {
