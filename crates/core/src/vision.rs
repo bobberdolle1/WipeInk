@@ -2076,7 +2076,9 @@ fn detect_brush_slider_above(
         let mut track_right = right;
         let mut track_ref: Option<[u8; 3]> = None;
         let mut knob_skip = 0_u32;
-        for tx in right..search_right {
+        let max_text_gap = (w / 48).clamp(16, 48);
+        let mut tx = right;
+        while tx < search_right {
             let col = median_column_rgb(image, tx, mid_top, mid_bot);
             let near_bg = bg_color.is_some_and(|bg| rgb_delta(col, bg) <= 8);
             if near_bg {
@@ -2085,8 +2087,29 @@ fn detect_brush_slider_above(
             if let Some(ref_rgb) = track_ref {
                 if rgb_delta(col, ref_rgb) <= 18 {
                     track_right = tx + 1;
+                    tx += 1;
                 } else {
-                    break;
+                    // Rust paints numeric labels (e.g. "8.00") directly over the right end of
+                    // the slider track. Look ahead over narrow text strokes to see if the track
+                    // resumes cleanly after the label instead of chopping the right 40-50px off.
+                    let mut resumed_at = None;
+                    let look_limit = (tx + max_text_gap).min(search_right);
+                    for lx in (tx + 1)..look_limit {
+                        let lcol = median_column_rgb(image, lx, mid_top, mid_bot);
+                        if bg_color.is_some_and(|bg| rgb_delta(lcol, bg) <= 8) {
+                            break;
+                        }
+                        if rgb_delta(lcol, ref_rgb) <= 18 {
+                            resumed_at = Some(lx);
+                            break;
+                        }
+                    }
+                    if let Some(next_tx) = resumed_at {
+                        track_right = next_tx + 1;
+                        tx = next_tx + 1;
+                    } else {
+                        break;
+                    }
                 }
             } else {
                 // Allow a short thumb/knob (<= 14 px) immediately after the green fill.
@@ -2100,6 +2123,7 @@ fn detect_brush_slider_above(
                     track_ref = Some(col);
                     track_right = tx + 1;
                 }
+                tx += 1;
             }
         }
         let track_w = track_right - left;
@@ -2109,7 +2133,7 @@ fn detect_brush_slider_above(
         let bounds = PixelRect::new(left, top, track_right, bottom);
         let fill_bounds = PixelRect::new(left, top, right, bottom);
         let y_mid = top as f32 + bar_h as f32 * 0.5;
-        let pad = (bar_h as f32 * 0.25).clamp(1.0, 4.0);
+        let pad = (bar_h as f32 * 0.30).clamp(3.0, 6.0);
         let track_start = Point::new(left as f32 + pad, y_mid);
         let track_end = Point::new((track_right as f32 - pad).max(track_start.x), y_mid);
         let current_ratio = ((right - left) as f32 / track_w as f32).clamp(0.0, 1.0);

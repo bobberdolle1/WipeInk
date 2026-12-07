@@ -390,13 +390,13 @@ const INITIAL_SETTLE_WAIT: Duration = Duration::from_millis(20);
 const UI_HOVER_SETTLE: Duration = Duration::from_millis(25);
 const UI_CLICK_HOLD: Duration = Duration::from_millis(55);
 const UI_POST_CLICK_SETTLE: Duration = Duration::from_millis(40);
-const SLIDER_MIN_STEP_PX: u32 = 4;
-const SLIDER_MAX_STEP_PX: u32 = 16;
-const SLIDER_MIN_MOVE_DELAY: Duration = Duration::from_millis(2);
-const SLIDER_MIN_PRESS_DWELL: Duration = Duration::from_millis(25);
-const SLIDER_MIN_STEP_DWELL: Duration = Duration::from_millis(4);
-const SLIDER_MIN_RELEASE_DWELL: Duration = Duration::from_millis(25);
-const SLIDER_MIN_CLICK_DWELL: Duration = Duration::from_millis(30);
+const SLIDER_MIN_STEP_PX: u32 = 6;
+const SLIDER_MAX_STEP_PX: u32 = 14;
+const SLIDER_MIN_MOVE_DELAY: Duration = Duration::from_millis(8);
+const SLIDER_MIN_PRESS_DWELL: Duration = Duration::from_millis(55);
+const SLIDER_MIN_STEP_DWELL: Duration = Duration::from_millis(10);
+const SLIDER_MIN_RELEASE_DWELL: Duration = Duration::from_millis(55);
+const SLIDER_MIN_CLICK_DWELL: Duration = Duration::from_millis(60);
 const ESTIMATED_SLIDER_SPAN_PX: u64 = 150;
 const ROTATION_MIN_STEPS: usize = 18;
 const ROTATION_MAX_STEPS: usize = 24;
@@ -998,7 +998,8 @@ impl DesktopTarget {
     }
 
     /// Sets a continuous horizontal/linear slider (`track_start` .. `track_end`) to `ratio` in `0.0..=1.0`.
-    /// Drags from the further track endpoint to the target point to reset any handle click offset.
+    /// Drags from an interior anchor point (away from edge borders and numeric readout labels)
+    /// cleanly to `target` with Unity-frame-safe hold/release dwells, then verifies with a tap if needed.
     pub fn set_slider_ratio(
         &self,
         geometry: Geometry,
@@ -1008,22 +1009,19 @@ impl DesktopTarget {
         profile: SpeedProfile,
         stop: &AtomicBool,
     ) -> Result<(), String> {
-        let target = slider_point(track_start, track_end, ratio);
+        let clamped = ratio.clamp(0.0, 1.0);
+        let target = slider_point(track_start, track_end, clamped);
+        let anchor_ratio = if clamped <= 0.5 { 0.72 } else { 0.28 };
+        let anchor = slider_point(track_start, track_end, anchor_ratio);
         let dist_sq = |a: Point, b: Point| {
             let dx = i64::from(a[0]) - i64::from(b[0]);
             let dy = i64::from(a[1]) - i64::from(b[1]);
             dx * dx + dy * dy
         };
-        let anchor = if dist_sq(target, track_start) >= dist_sq(target, track_end) {
-            track_start
-        } else {
-            track_end
-        };
         if dist_sq(anchor, target) >= 16 {
-            self.drag_slider(geometry, anchor, target, profile, stop)
-        } else {
-            self.click_ui(geometry, target, stop)
+            self.drag_slider(geometry, anchor, target, profile, stop)?;
         }
+        self.click_ui(geometry, target, stop)
     }
 
     fn root_is_live(&self) -> bool {

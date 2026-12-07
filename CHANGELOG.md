@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.3 (Reliable Rust Brush Size Slider Detection & Drag Timing)
+
+- **Full-Width `РАЗМЕР` Slider Detection**: Fixed `detect_brush_slider` stopping early at the white `"8.00"` numeric readout overlay (`1852` instead of `1897` on 1080p), recovering the full track span and cleaner endpoint padding (`3..6 px` inset).
+- **Unity-Safe Slider Drag + Confirm Tap (`set_slider_ratio`)**: Replaced outer-border drag anchors (which could hit the numeric label or border collider) with interior track anchors (`28% / 72%`), bumped `SLIDER_MIN_PRESS_DWELL` / `SLIDER_MIN_RELEASE_DWELL` to `55 ms` + `60 ms` confirm tap so brush size changes register consistently even at `30-40 FPS`.
+
 ## 0.3.2 (WYSIWYG Preview Match & Optional Stretch Fill)
 
 - **1:1 WYSIWYG Preview Overlay**: The live overlay inside the placement rectangle now uses the exact same centered contain-aspect geometry as the painter (`fit_artwork`), so wide boxes on square artwork no longer stretch the preview falsely before painting.
