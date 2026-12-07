@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.2 (WYSIWYG Preview Match & Optional Stretch Fill)
+
+- **1:1 WYSIWYG Preview Overlay**: The live overlay inside the placement rectangle now uses the exact same centered contain-aspect geometry as the painter (`fit_artwork`), so wide boxes on square artwork no longer stretch the preview falsely before painting.
+- **Optional `↔ Растянуть` (`↔ Stretch`) Toggle**: Added a toggle next to `🔒 Пропорции` when users explicitly want artwork stretched to fill an entire wide wooden sign edge-to-edge (both preview and painted strokes scale together).
+
 ## 0.3.1 (Sign Editor 1080p 64-Color Detection, Aspect Resize & Standalone Text Fix)
 
 - **Fixed 1080p Sign Editor Palette Detection (`4x16`, 64 swatches)**: Added a dedicated right-sidebar ROI + horizontal-contrast band detector (`x >= 74%`, `y = 32%..93%`) so dark brown/olive upper rows (rows 0..6) of Rust's `4x16` palette are no longer dropped, avoiding the `★` quick-favorites strip and detecting all 64 swatches, the rectangular sign canvas, and top-left `↺ ✛ ↻` viewport controls reliably at `1920x1080`.

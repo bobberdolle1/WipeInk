@@ -172,6 +172,7 @@ pub(super) struct CalibrationProfile {
     pub(super) rotate_step_px: f32,
     pub(super) rotate_right_button: bool,
     pub(super) record_timelapse: bool,
+    pub(super) stretch_fill: bool,
 }
 
 impl Default for CalibrationProfile {
@@ -200,6 +201,7 @@ impl Default for CalibrationProfile {
             rotate_step_px: 220.0,
             rotate_right_button: true,
             record_timelapse: false,
+            stretch_fill: false,
         }
     }
 }
@@ -1518,6 +1520,23 @@ impl ExternalPaint {
             None
         };
 
+        let artwork = if !is_touchup && self.profile.stretch_fill {
+            artwork.map(|img| {
+                let cw = (last[0] - first[0] + 1).max(1) as u32;
+                let ch = (last[1] - first[1] + 1).max(1) as u32;
+                let max_side = wipeink_core::art::MAX_PROCESS_SIDE.max(1);
+                let scale = (max_side as f32 / cw.max(ch) as f32).min(1.0);
+                let tw = ((cw as f32 * scale).round() as u32).max(1);
+                let th = ((ch as f32 * scale).round() as u32).max(1);
+                if (tw, th) == img.dimensions() {
+                    img
+                } else {
+                    image::imageops::resize(&img, tw, th, FilterType::Triangle)
+                }
+            })
+        } else {
+            artwork
+        };
         let canvas = Canvas { first, last };
         let target_label = target.label().to_owned();
         let origin = geometry.origin;
@@ -2227,12 +2246,32 @@ impl Studio {
                         tr(lang, "🔒 Пропорции", "🔒 Aspect"),
                     )
                     .changed()
-                    && session.aspect_lock
-                    && let Some(aspect) = art_aspect
                 {
-                    session.fit_canvas_to_aspect(aspect);
+                    if session.aspect_lock {
+                        session.profile.stretch_fill = false;
+                        if let Some(aspect) = art_aspect {
+                            session.fit_canvas_to_aspect(aspect);
+                        }
+                    }
                     *save_profile = true;
                     *refresh_mask = true;
+                }
+                if ui
+                    .checkbox(
+                        &mut session.profile.stretch_fill,
+                        tr(lang, "↔ Растянуть", "↔ Stretch"),
+                    )
+                    .on_hover_text(tr(
+                        lang,
+                        "Растянуть рисунок на всю ширину/высоту рамки (без пустых полей по бокам)",
+                        "Stretch artwork to fill the entire box width and height",
+                    ))
+                    .changed()
+                {
+                    if session.profile.stretch_fill {
+                        session.aspect_lock = false;
+                    }
+                    *save_profile = true;
                 }
                 ui.checkbox(
                     &mut session.preview_rust_palette,
@@ -2351,13 +2390,50 @@ impl Studio {
                         }
 
                         if let Some(t_tex) = &overlay_tex {
+                            let draw_ui = if session.profile.stretch_fill {
+                                canvas_ui
+                            } else {
+                                let [tw, th] = t_tex.resolution();
+                                if tw > 0
+                                    && th > 0
+                                    && canvas_ui.width() > 1.0
+                                    && canvas_ui.height() > 1.0
+                                {
+                                    let img_aspect = tw as f32 / th as f32;
+                                    let box_aspect = canvas_ui.width() / canvas_ui.height();
+                                    let size = if box_aspect > img_aspect {
+                                        Vec2::new(
+                                            canvas_ui.height() * img_aspect,
+                                            canvas_ui.height(),
+                                        )
+                                    } else {
+                                        Vec2::new(canvas_ui.width(), canvas_ui.width() / img_aspect)
+                                    };
+                                    Rect::from_center_size(canvas_ui.center(), size)
+                                } else {
+                                    canvas_ui
+                                }
+                            };
                             let alpha = (session.overlay_opacity.clamp(0.1, 1.0) * 255.0) as u8;
                             painter.image(
                                 t_tex.id(),
-                                canvas_ui,
+                                draw_ui,
                                 uv,
                                 Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
                             );
+                            if (draw_ui.width() - canvas_ui.width()).abs() > 3.0
+                                || (draw_ui.height() - canvas_ui.height()).abs() > 3.0
+                            {
+                                painter.rect_stroke(
+                                    draw_ui,
+                                    0.0,
+                                    Stroke::new(
+                                        1.0,
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 130),
+                                    ),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
                         }
 
                         painter.rect_stroke(
