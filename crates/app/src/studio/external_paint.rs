@@ -7,7 +7,9 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
+    thread,
     time::Duration,
 };
 
@@ -15,24 +17,26 @@ use eframe::egui::{self, Color32, Pos2, Rect, RichText, Stroke, Ui, Vec2};
 use image::{Rgba, RgbaImage, imageops::FilterType};
 use serde::{Deserialize, Serialize};
 use wipeink_core::{
-    art,
-    execution::ExecutionState,
-    external::{BrushRange, Canvas, Mode, Swatch},
-    plan::Quality,
-    vision::{self, BodyZone, Mask, PixelRect},
+    art, creative,
+    execution::{self, ExecutionState},
+    external::{BrushRange, Canvas, Mapping, Mode, Swatch},
+    plan::{self, Plan, Quality},
+    vision::{self, BodyZone, EditorKind, Mask, PixelPoint, PixelRect, ViewportControls},
 };
 
 use super::{
     EXAMPLES, Studio,
-    external_job::{Command, Config, Job, Progress},
+    external_job::{CheckpointResume, Command, Config, Job, Progress},
     has_opaque_background,
     i18n::{Lang, tr},
     is_camo_name,
+    session::{PaintCheckpoint, app_data_dir},
 };
 use crate::{
     external_hotkeys::{Hotkeys, Key},
     external_win::{
-        self, DesktopTarget, Geometry, Point, SpeedPreset, TargetKind, WindowCandidate,
+        self, DesktopTarget, Geometry, Point, SpeedPreset, SpeedProfile, TargetKind,
+        WindowCandidate,
     },
     monitor::{Action, RunState, Snapshot},
     state::Entry,
@@ -161,6 +165,13 @@ pub(super) struct CalibrationProfile {
     pub(super) dither: bool,
     pub(super) verify_swatches: bool,
     pub(super) tile_repeat: u8,
+    pub(super) bucket_prefill: bool,
+    pub(super) mural_cols: u8,
+    pub(super) mural_rows: u8,
+    pub(super) mural_tile: usize,
+    pub(super) rotate_step_px: f32,
+    pub(super) rotate_right_button: bool,
+    pub(super) record_timelapse: bool,
 }
 
 impl Default for CalibrationProfile {
@@ -182,6 +193,13 @@ impl Default for CalibrationProfile {
             dither: false,
             verify_swatches: false,
             tile_repeat: 1,
+            bucket_prefill: false,
+            mural_cols: 1,
+            mural_rows: 1,
+            mural_tile: 0,
+            rotate_step_px: 220.0,
+            rotate_right_button: true,
+            record_timelapse: false,
         }
     }
 }
@@ -192,6 +210,15 @@ impl CalibrationProfile {
         self.brush_max_px = self.brush_max_px.clamp(self.brush_min_px, 128);
         self.alpha_threshold = self.alpha_threshold.max(1);
         self.tile_repeat = self.tile_repeat.clamp(1, 3);
+        self.mural_cols = self.mural_cols.clamp(1, 3);
+        self.mural_rows = self.mural_rows.clamp(1, 3);
+        let mural_total = usize::from(self.mural_cols) * usize::from(self.mural_rows);
+        self.mural_tile = self.mural_tile.min(mural_total.saturating_sub(1));
+        self.rotate_step_px = if self.rotate_step_px.is_finite() {
+            self.rotate_step_px.clamp(80.0, 500.0)
+        } else {
+            220.0
+        };
         self.swatches.truncate(256);
         if let Some([a, b]) = self.slider_track {
             let width = (b[0] - a[0]).abs();
@@ -328,6 +355,21 @@ pub(super) struct Verification {
     pub(super) overlay_tex: Option<egui::TextureHandle>,
 }
 
+#[derive(Clone, Copy)]
+enum RotateAction {
+    Left90,
+    Flip180,
+    Right90,
+    Reset,
+}
+
+struct RotateOutcome {
+    target: DesktopTarget,
+    geometry: Geometry,
+    capture: RgbaImage,
+    message: String,
+}
+
 pub(super) struct ExternalPaint {
     keys: Option<Hotkeys>,
     stop: Arc<AtomicBool>,
@@ -337,9 +379,14 @@ pub(super) struct ExternalPaint {
     pub(super) has_auto_scanned: bool,
     pub(super) profile: CalibrationProfile,
     pub(super) attached: Option<AttachedTarget>,
+    pub(super) detected_editor: Option<EditorKind>,
+    pub(super) bucket_tool: Option<PixelPoint>,
+    pub(super) brush_slot1: Option<PixelPoint>,
+    pub(super) rotate_controls: Option<ViewportControls>,
     pub(super) body_mask: Option<Mask>,
     body_mask_tex: Option<egui::TextureHandle>,
     tattoo_overlay_cache: Option<(u64, egui::TextureHandle)>,
+    mural_plan_cache: Option<(u64, Arc<Plan>)>,
     pub(super) aspect_lock: bool,
     pub(super) preview_rust_palette: bool,
     pub(super) overlay_opacity: f32,
@@ -361,6 +408,9 @@ pub(super) struct ExternalPaint {
     pub(super) delay: u64,
     pub(super) hotkey_start_requested: bool,
     pub(super) swatches_dirty_for_palette: bool,
+    pub(super) saved_checkpoint: Option<PaintCheckpoint>,
+    pub(super) last_timelapse_path: Option<PathBuf>,
+    rotate_rx: Option<mpsc::Receiver<Result<RotateOutcome, String>>>,
     generation: u64,
 }
 
@@ -381,9 +431,14 @@ impl ExternalPaint {
             has_auto_scanned: false,
             profile: CalibrationProfile::load(),
             attached: None,
+            detected_editor: None,
+            bucket_tool: None,
+            brush_slot1: None,
+            rotate_controls: None,
             body_mask: None,
             body_mask_tex: None,
             tattoo_overlay_cache: None,
+            mural_plan_cache: None,
             aspect_lock: true,
             preview_rust_palette: false,
             overlay_opacity: 0.78,
@@ -405,6 +460,9 @@ impl ExternalPaint {
             delay: 0,
             hotkey_start_requested: false,
             swatches_dirty_for_palette: false,
+            saved_checkpoint: PaintCheckpoint::load(),
+            last_timelapse_path: None,
+            rotate_rx: None,
             generation: 0,
         }
     }
@@ -493,6 +551,35 @@ impl ExternalPaint {
             self.stop.store(false, Ordering::Release);
         }
 
+        if let Some(rx) = &self.rotate_rx {
+            match rx.try_recv() {
+                Ok(Ok(outcome)) => {
+                    self.rotate_rx = None;
+                    let capture_tex =
+                        widgets::upload(ctx, "external-target-capture", &outcome.capture);
+                    self.attached = Some(AttachedTarget {
+                        target: outcome.target,
+                        geometry: outcome.geometry,
+                        capture: outcome.capture,
+                        capture_tex,
+                    });
+                    if self.profile.body_mask {
+                        self.refresh_body_mask(ctx);
+                    }
+                    self.tattoo_overlay_cache = None;
+                    self.report(outcome.message, false);
+                }
+                Ok(Err(err)) => {
+                    self.rotate_rx = None;
+                    self.report(err, true);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.rotate_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
         if let Some(progress) = self.progress()
             && !self.job_is_touchup
             && let Some(target_img) = progress.expected_target
@@ -509,6 +596,14 @@ impl ExternalPaint {
             && !self.job_logged
         {
             self.job_logged = true;
+            if progress.state == ExecutionState::Completed {
+                self.saved_checkpoint = None;
+            } else {
+                self.saved_checkpoint = PaintCheckpoint::load();
+            }
+            if let Some(tl) = progress.timelapse_path.clone() {
+                self.last_timelapse_path = Some(tl);
+            }
             let suffix = if self.job_is_touchup {
                 tr(lang, " (Докрас)", " (Touch-up)")
             } else {
@@ -681,7 +776,7 @@ impl ExternalPaint {
     fn arm(&mut self, ctx: &egui::Context, capture: Capture, lang: Lang) {
         self.ensure_hotkeys(ctx);
         self.armed = Some(capture);
-        self.report(format!("{} — Ctrl+Shift+F8.", capture.prompt(lang)), false);
+        self.report(format!("{}: Ctrl+Shift+F8.", capture.prompt(lang)), false);
     }
 
     fn run_cv_detection(&mut self, lang: Lang) -> String {
@@ -690,50 +785,105 @@ impl ExternalPaint {
         };
         let origin = attached.geometry.origin;
         let mut parts = Vec::new();
+        let prev_editor = self.detected_editor;
 
-        if let Some(rust_pal) = vision::detect_rust_palette(&attached.capture) {
-            let swatches = rust_pal.to_external_swatches(origin);
+        let detected_slider = if let Some(layout) = vision::detect_editor_layout(&attached.capture)
+        {
+            self.detected_editor = Some(layout.editor_kind);
+            self.bucket_tool = layout.bucket_tool;
+            self.rotate_controls = layout.rotate_controls;
+            let swatches = layout.palette.to_external_swatches(origin);
             self.profile.swatches = swatches.into_iter().map(SavedSwatch::from).collect();
             self.color = self
                 .color
                 .min(self.profile.swatches.len().saturating_sub(1));
+
+            let sidebar_x = self
+                .detect_sidebar_x()
+                .unwrap_or(attached.capture.width() * 55 / 100);
+            self.brush_slot1 = layout.bucket_tool.and_then(|bucket| {
+                detect_brush_slot1(
+                    &attached.capture,
+                    bucket,
+                    sidebar_x,
+                    layout.slider.map(|s| s.bounds.top),
+                )
+            });
+
+            if layout.editor_kind == EditorKind::SignEditor {
+                if let Some(rect) = layout.sign_canvas {
+                    self.profile.corners = [
+                        Some([origin[0] + rect.left as i32, origin[1] + rect.top as i32]),
+                        Some([
+                            origin[0] + (rect.right as i32 - 1).max(rect.left as i32 + 16),
+                            origin[1] + (rect.bottom as i32 - 1).max(rect.top as i32 + 16),
+                        ]),
+                    ];
+                }
+                if prev_editor != Some(EditorKind::SignEditor) {
+                    self.profile.body_mask = false;
+                    self.body_mask = None;
+                    self.body_mask_tex = None;
+                }
+            }
+
+            let expected = match layout.editor_kind {
+                EditorKind::SignEditor => 64,
+                EditorKind::TattooChair => 32,
+            };
+            parts.push(match layout.editor_kind {
+                EditorKind::SignEditor => tr(lang, "Табличка/Картина", "Sign Editor").into(),
+                EditorKind::TattooChair => tr(lang, "Тату-кресло", "Tattoo Chair").into(),
+            });
             parts.push(format!(
-                "{} {}/32",
+                "{} {}/{}",
                 tr(lang, "Палитра", "Palette"),
-                self.profile.swatches.len()
+                self.profile.swatches.len(),
+                expected
             ));
-        } else if let Some(grid_det) = vision::detect_swatch_grid(&attached.capture, None) {
-            let swatches: Vec<SavedSwatch> = grid_det
-                .grid
-                .valid_swatches()
-                .filter_map(|swatch| {
-                    swatch.color.map(|color| SavedSwatch {
-                        point: [
-                            origin[0] + swatch.center.x.round() as i32,
-                            origin[1] + swatch.center.y.round() as i32,
-                        ],
-                        color,
+
+            layout
+                .slider
+                .or_else(|| vision::detect_brush_slider(&attached.capture))
+        } else {
+            self.detected_editor = None;
+            self.bucket_tool = None;
+            self.brush_slot1 = None;
+            self.rotate_controls = None;
+            if let Some(grid_det) = vision::detect_swatch_grid(&attached.capture, None) {
+                let swatches: Vec<SavedSwatch> = grid_det
+                    .grid
+                    .valid_swatches()
+                    .filter_map(|swatch| {
+                        swatch.color.map(|color| SavedSwatch {
+                            point: [
+                                origin[0] + swatch.center.x.round() as i32,
+                                origin[1] + swatch.center.y.round() as i32,
+                            ],
+                            color,
+                        })
                     })
-                })
-                .collect();
-            if !swatches.is_empty() {
-                self.profile.swatches = swatches;
-                self.color = self
-                    .color
-                    .min(self.profile.swatches.len().saturating_sub(1));
-                parts.push(format!(
-                    "{} {}",
-                    tr(lang, "Палитра", "Palette"),
-                    self.profile.swatches.len()
-                ));
+                    .collect();
+                if !swatches.is_empty() {
+                    self.profile.swatches = swatches;
+                    self.color = self
+                        .color
+                        .min(self.profile.swatches.len().saturating_sub(1));
+                    parts.push(format!(
+                        "{} {}",
+                        tr(lang, "Палитра", "Palette"),
+                        self.profile.swatches.len()
+                    ));
+                } else {
+                    parts.push(tr(lang, "Палитра не найдена", "Palette not found").into());
+                }
             } else {
                 parts.push(tr(lang, "Палитра не найдена", "Palette not found").into());
             }
-        } else {
-            parts.push(tr(lang, "Палитра не найдена", "Palette not found").into());
-        }
+            vision::detect_brush_slider(&attached.capture)
+        };
 
-        if let Some(slider) = vision::detect_brush_slider(&attached.capture) {
+        if let Some(slider) = detected_slider {
             let start = [
                 origin[0] + slider.track_start.x.round() as i32,
                 origin[1] + slider.track_start.y.round() as i32,
@@ -806,6 +956,37 @@ impl ExternalPaint {
             [Some(a), Some(b)]
                 if geom.contains(a) && geom.contains(b) && b[0] > a[0] + 15 && b[1] > a[1] + 15
         );
+        if self.detected_editor == Some(EditorKind::SignEditor) {
+            if !valid || self.canvas_overlaps_sidebar() {
+                let sidebar_x = self
+                    .detect_sidebar_x()
+                    .unwrap_or(attached.capture.width() * 72 / 100);
+                if let Some(rect) = vision::detect_sign_canvas(&attached.capture, sidebar_x) {
+                    self.profile.corners = [
+                        Some([
+                            geom.origin[0] + rect.left as i32,
+                            geom.origin[1] + rect.top as i32,
+                        ]),
+                        Some([
+                            geom.origin[0] + (rect.right as i32 - 1).max(rect.left as i32 + 16),
+                            geom.origin[1] + (rect.bottom as i32 - 1).max(rect.top as i32 + 16),
+                        ]),
+                    ];
+                } else {
+                    let w = geom.size[0] as i32;
+                    let h = geom.size[1] as i32;
+                    let right_limit = (sidebar_x as i32 - 20).max(80).min(w - 1);
+                    self.profile.corners = [
+                        Some([geom.origin[0] + w * 14 / 100, geom.origin[1] + h * 18 / 100]),
+                        Some([
+                            geom.origin[0] + right_limit,
+                            geom.origin[1] + (h * 84 / 100).min(h - 1),
+                        ]),
+                    ];
+                }
+            }
+            return;
+        }
         let needs_reposition =
             !valid || self.profile.is_canvas_oversized(geom) || self.canvas_overlaps_sidebar();
         if needs_reposition {
@@ -987,6 +1168,9 @@ impl ExternalPaint {
         self.preview_rust_palette.hash(&mut hasher);
         self.profile.dither.hash(&mut hasher);
         self.profile.tile_repeat.hash(&mut hasher);
+        self.profile.mural_cols.hash(&mut hasher);
+        self.profile.mural_rows.hash(&mut hasher);
+        self.profile.mural_tile.hash(&mut hasher);
         self.profile.swatches.len().hash(&mut hasher);
         let mask_len = self.body_mask.as_ref().map_or(0, |m| m.marked.len());
         mask_len.hash(&mut hasher);
@@ -998,7 +1182,13 @@ impl ExternalPaint {
             return Some(tex.clone());
         }
 
-        let tiled = tile_artwork(art, self.profile.tile_repeat);
+        let tiled = apply_mural_and_tile(
+            art,
+            self.profile.tile_repeat,
+            self.profile.mural_cols,
+            self.profile.mural_rows,
+            self.profile.mural_tile,
+        );
         let max_side = 420u32;
         let scale = (max_side as f32 / tiled.width().max(tiled.height()) as f32).min(1.0);
         let pw = ((tiled.width() as f32 * scale).round() as u32).max(1);
@@ -1238,8 +1428,8 @@ impl ExternalPaint {
         if self.profile.swatches.iter().any(|s| in_canvas(s.point)) {
             return Err(tr(
                 lang,
-                "Область тату залезает на палитру справа — сдвиньте прямоугольник на тело.",
-                "Tattoo box overlaps the right palette — move the rectangle onto the character.",
+                "Область тату залезает на палитру справа: сдвиньте прямоугольник на тело.",
+                "Tattoo box overlaps the right palette: move the rectangle onto the character.",
             )
             .into());
         }
@@ -1248,8 +1438,8 @@ impl ExternalPaint {
         {
             return Err(tr(
                 lang,
-                "Область тату перекрывает слайдер РАЗМЕР — сдвиньте её левее.",
-                "Tattoo box overlaps the Size slider — move it left.",
+                "Область тату перекрывает слайдер РАЗМЕР: сдвиньте её левее.",
+                "Tattoo box overlaps the Size slider: move it left.",
             )
             .into());
         }
@@ -1325,6 +1515,27 @@ impl ExternalPaint {
 
         let canvas = Canvas { first, last };
         let target_label = target.label().to_owned();
+        let origin = geometry.origin;
+        let bucket_tool = self
+            .bucket_tool
+            .map(|p| [origin[0] + p.x as i32, origin[1] + p.y as i32]);
+        let brush_slot1 = self
+            .brush_slot1
+            .map(|p| [origin[0] + p.x as i32, origin[1] + p.y as i32]);
+        let artwork_sig = artwork.as_ref().map_or(0, artwork_signature);
+        let checkpoint_label = if is_touchup {
+            format!("{target_label} (Touch-up)")
+        } else if self.profile.mural_cols > 1 || self.profile.mural_rows > 1 {
+            let total = usize::from(self.profile.mural_cols) * usize::from(self.profile.mural_rows);
+            let idx = self.profile.mural_tile.min(total.saturating_sub(1)) + 1;
+            format!(
+                "{target_label} ({}x{} #{idx}/{total})",
+                self.profile.mural_cols, self.profile.mural_rows
+            )
+        } else {
+            target_label.clone()
+        };
+
         let config = Config {
             target,
             geometry,
@@ -1352,6 +1563,13 @@ impl ExternalPaint {
             delay: Duration::from_millis(self.delay),
             speed_preset: self.profile.speed.to_preset(),
             verify_swatches: self.profile.verify_swatches,
+            bucket_prefill: !is_touchup && self.profile.bucket_prefill && bucket_tool.is_some(),
+            bucket_tool,
+            brush_slot1,
+            record_timelapse: !is_touchup && self.profile.record_timelapse,
+            artwork_sig,
+            checkpoint_label,
+            checkpoint_resume: None,
         };
 
         self.job_target_label = target_label;
@@ -1366,6 +1584,288 @@ impl ExternalPaint {
         self.generation = generation;
         self.report("", false);
         Ok(())
+    }
+
+    fn start_resume_checkpoint(
+        &mut self,
+        ctx: &egui::Context,
+        cp: &PaintCheckpoint,
+        generation: u64,
+        lang: Lang,
+    ) -> Result<bool, String> {
+        self.ensure_hotkeys(ctx);
+        let attached = self.attached.as_ref().ok_or_else(|| {
+            tr(
+                lang,
+                "Сначала захватите окно Rust.",
+                "Capture the Rust window first.",
+            )
+        })?;
+        let target = attached.target.clone();
+        let geometry = attached.geometry;
+        let canvas = Canvas {
+            first: cp.canvas_first,
+            last: cp.canvas_last,
+        };
+        let mapping = Mapping::new(canvas, cp.brush_diameter).map_err(|e| e.to_string())?;
+        let swatches: Vec<Swatch> = cp
+            .swatches
+            .iter()
+            .map(|s| Swatch {
+                point: s.point,
+                color: s.color,
+            })
+            .collect();
+        let brush_range = cp.brush_range.map(|[min_d, max_d]| BrushRange {
+            min_diameter_px: min_d,
+            max_diameter_px: max_d,
+        });
+        let plan = cp.to_plan()?;
+        let target_label = target.label().to_owned();
+        let config = Config {
+            target: target.clone(),
+            geometry,
+            canvas,
+            brush: cp.brush_diameter,
+            brush_slider: self.profile.slider_track,
+            brush_points: self.profile.brush_points,
+            brush_range,
+            coarse_radius: self.profile.coarse_radius,
+            quality: Quality::Balanced,
+            dither: self.profile.dither,
+            alpha_threshold: self.profile.alpha_threshold,
+            body_mask: None,
+            swatches: swatches.clone(),
+            mode: Mode::Artwork,
+            artwork: None,
+            delay: Duration::from_millis(self.delay),
+            speed_preset: self.profile.speed.to_preset(),
+            verify_swatches: self.profile.verify_swatches,
+            bucket_prefill: false,
+            bucket_tool: None,
+            brush_slot1: None,
+            record_timelapse: self.profile.record_timelapse,
+            artwork_sig: cp.artwork_sig,
+            checkpoint_label: cp.label.clone(),
+            checkpoint_resume: Some(CheckpointResume {
+                plan,
+                mapping,
+                swatches,
+                brush_range,
+                cursor: cp.cursor,
+                elapsed_ms: cp.elapsed_ms,
+            }),
+        };
+
+        self.job_target_label = target_label;
+        self.job_is_touchup = false;
+        self.job_logged = false;
+        self.last_canvas = Some(canvas);
+        self.job = Some(Job::spawn(ctx, config, Arc::clone(&self.stop))?);
+        self.armed = None;
+        self.generation = generation;
+        self.report("", false);
+
+        let focused = target.focus_and_capture(None).is_ok();
+        if focused {
+            self.command(Command::StartResume);
+        } else {
+            self.command(Command::ArmStartResume);
+        }
+        Ok(true)
+    }
+
+    fn discard_checkpoint(&mut self, lang: Lang) {
+        PaintCheckpoint::clear();
+        self.saved_checkpoint = None;
+        self.report(tr(lang, "Чекпоинт удалён.", "Checkpoint discarded."), false);
+    }
+
+    fn start_rotation(&mut self, ctx: &egui::Context, action: RotateAction, lang: Lang) {
+        if self.rotate_rx.is_some() || self.busy() {
+            return;
+        }
+        let hwnd = self
+            .attached
+            .as_ref()
+            .map(|a| a.target.hwnd())
+            .or(self.selected_hwnd)
+            .unwrap_or(0);
+        if hwnd == 0 {
+            self.report(
+                tr(
+                    lang,
+                    "Сначала выберите и захватите окно Rust.",
+                    "Select and capture the Rust window first.",
+                ),
+                true,
+            );
+            return;
+        }
+        if matches!(action, RotateAction::Reset) && self.rotate_controls.is_none() {
+            self.report(
+                tr(
+                    lang,
+                    "Кнопка сброса вида (⌖) не найдена: перезахватите окно.",
+                    "Reset viewport button not detected: re-capture window.",
+                ),
+                true,
+            );
+            return;
+        }
+        let step_px = self.profile.rotate_step_px.clamp(80.0, 500.0);
+        let right_button = self.profile.rotate_right_button;
+        let speed = SpeedProfile::preset(self.profile.speed.to_preset());
+        let reset_pt = self.rotate_controls.map(|c| c.reset);
+        let sidebar_x = self.detect_sidebar_x();
+        let stop = Arc::clone(&self.stop);
+        let restore_hwnd = external_win::current_app_hwnd();
+        let ctx = ctx.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.rotate_rx = Some(rx);
+
+        thread::Builder::new()
+            .name("viewport-rotate".into())
+            .spawn(move || {
+                let res = (|| -> Result<RotateOutcome, String> {
+                    let target = DesktopTarget::from_hwnd(hwnd)?;
+                    let _ = target.focus_and_capture(None)?;
+                    let geom = target.geometry()?;
+                    let vp_w = sidebar_x
+                        .map(|s| (s as f32).clamp(120.0, geom.size[0] as f32))
+                        .unwrap_or(geom.size[0] as f32 * 0.65);
+                    let cy = geom.size[1] as f32 * 0.52;
+
+                    let msg = match action {
+                        RotateAction::Reset => {
+                            let pt = reset_pt.ok_or_else(|| {
+                                tr(
+                                    lang,
+                                    "Кнопка сброса вида не найдена.",
+                                    "Reset viewport button not found.",
+                                )
+                                .to_owned()
+                            })?;
+                            target.reset_viewport_or_click(
+                                geom,
+                                [pt.x as f32, pt.y as f32],
+                                &stop,
+                            )?;
+                            tr(lang, "Ракурс персонажа сброшен.", "Character view reset.")
+                                .to_owned()
+                        }
+                        RotateAction::Left90 => {
+                            let start_x = (vp_w * 0.72).max(step_px + 20.0).min(vp_w - 20.0);
+                            target.rotate_viewport(
+                                geom,
+                                [start_x, cy],
+                                -step_px,
+                                right_button,
+                                speed,
+                                &stop,
+                            )?;
+                            tr(lang, "Поворот -90° выполнен.", "Rotated -90°.").to_owned()
+                        }
+                        RotateAction::Right90 => {
+                            let start_x = (vp_w * 0.28).min((vp_w - step_px - 20.0).max(20.0));
+                            target.rotate_viewport(
+                                geom,
+                                [start_x, cy],
+                                step_px,
+                                right_button,
+                                speed,
+                                &stop,
+                            )?;
+                            tr(lang, "Поворот +90° выполнен.", "Rotated +90°.").to_owned()
+                        }
+                        RotateAction::Flip180 => {
+                            let double = step_px * 2.0;
+                            if double <= vp_w * 0.72 {
+                                let start_x = (vp_w * 0.16).min((vp_w - double - 20.0).max(20.0));
+                                target.rotate_viewport(
+                                    geom,
+                                    [start_x, cy],
+                                    double,
+                                    right_button,
+                                    speed,
+                                    &stop,
+                                )?;
+                            } else {
+                                let start_x = (vp_w * 0.28).min((vp_w - step_px - 20.0).max(20.0));
+                                target.rotate_viewport(
+                                    geom,
+                                    [start_x, cy],
+                                    step_px,
+                                    right_button,
+                                    speed,
+                                    &stop,
+                                )?;
+                                target.rotate_viewport(
+                                    geom,
+                                    [start_x, cy],
+                                    step_px,
+                                    right_button,
+                                    speed,
+                                    &stop,
+                                )?;
+                            }
+                            tr(lang, "Разворот 180° выполнен.", "Rotated 180°.").to_owned()
+                        }
+                    };
+                    let (new_geom, new_capture) = target.focus_and_capture(restore_hwnd)?;
+                    Ok(RotateOutcome {
+                        target,
+                        geometry: new_geom,
+                        capture: new_capture,
+                        message: msg,
+                    })
+                })();
+                let _ = tx.send(res);
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    fn cached_mural_plan(
+        &mut self,
+        preview_art: Option<&RgbaImage>,
+        palette: &art::Palette,
+        quality: Quality,
+        custom_radius: u8,
+        generation: u64,
+    ) -> Option<Arc<Plan>> {
+        let art = preview_art?;
+        let mut hasher = DefaultHasher::new();
+        generation.hash(&mut hasher);
+        self.profile.tile_repeat.hash(&mut hasher);
+        self.profile.mural_cols.hash(&mut hasher);
+        self.profile.mural_rows.hash(&mut hasher);
+        self.profile.mural_tile.hash(&mut hasher);
+        self.profile.dither.hash(&mut hasher);
+        quality.label().hash(&mut hasher);
+        custom_radius.hash(&mut hasher);
+        palette.colors.len().hash(&mut hasher);
+        let key = hasher.finish();
+
+        if let Some((cached_key, plan)) = &self.mural_plan_cache
+            && *cached_key == key
+        {
+            return Some(Arc::clone(plan));
+        }
+
+        let sliced = apply_mural_and_tile(
+            art,
+            self.profile.tile_repeat,
+            self.profile.mural_cols,
+            self.profile.mural_rows,
+            self.profile.mural_tile,
+        );
+        let quantized = art::quantize(&sliced, palette, self.profile.dither);
+        let plan = plan::plan(&quantized, quality, custom_radius)
+            .ok()
+            .map(Arc::new)?;
+        self.mural_plan_cache = Some((key, Arc::clone(&plan)));
+        Some(plan)
     }
 
     pub(super) fn verify_coverage(
@@ -1835,6 +2335,30 @@ impl Studio {
                             egui::StrokeKind::Outside,
                         );
 
+                        if session.profile.mural_cols > 1 || session.profile.mural_rows > 1 {
+                            let cols = session.profile.mural_cols.clamp(1, 3);
+                            let rows = session.profile.mural_rows.clamp(1, 3);
+                            let total = usize::from(cols) * usize::from(rows);
+                            let tile_idx = session.profile.mural_tile.min(total - 1);
+                            let col = (tile_idx % usize::from(cols)) + 1;
+                            let row = (tile_idx / usize::from(cols)) + 1;
+                            let tag = format!(
+                                "{} {}x{} · #{}/{} ({col},{row})",
+                                tr(lang, "Мурал", "Mural"),
+                                cols,
+                                rows,
+                                tile_idx + 1,
+                                total
+                            );
+                            painter.text(
+                                canvas_ui.left_top() + Vec2::new(6.0, 6.0),
+                                egui::Align2::LEFT_TOP,
+                                tag,
+                                egui::FontId::proportional(12.0),
+                                ACCENT,
+                            );
+                        }
+
                         let handles = [
                             (ResizeHandle::TopLeft, canvas_ui.left_top(), 11.0),
                             (ResizeHandle::Top, canvas_ui.center_top(), 9.0),
@@ -1985,20 +2509,46 @@ impl Studio {
                 && !is_camo_name(&asset.name)
                 && has_opaque_background(&asset.image)
         });
-        let stroke_hint = self
+        let active_plan = if self.external_paint.profile.mural_cols > 1
+            || self.external_paint.profile.mural_rows > 1
+            || self.external_paint.profile.tile_repeat > 1
+        {
+            let preview_art = self
+                .rendered
+                .as_ref()
+                .and_then(|r| r.selected.as_ref().map(|s| &s.2));
+            self.external_paint.cached_mural_plan(
+                preview_art,
+                &self.project.palette,
+                self.project.quality,
+                self.project.custom_radius,
+                self.generation,
+            )
+        } else {
+            self.rendered
+                .as_ref()
+                .and_then(|r| r.plan.as_ref().ok())
+                .cloned()
+        };
+        let bucket_active =
+            self.external_paint.profile.bucket_prefill && self.external_paint.bucket_tool.is_some();
+        let speed_preset = self.external_paint.profile.speed.to_preset();
+        let stroke_hint = active_plan.as_ref().map(|p| {
+            let mut cols: Vec<[u8; 3]> = Vec::new();
+            for s in &p.strokes {
+                let rgb = [s.color[0], s.color[1], s.color[2]];
+                if !cols.contains(&rgb) {
+                    cols.push(rgb);
+                }
+            }
+            let eta_secs = estimate_eta_seconds(p, speed_preset, bucket_active);
+            (p.strokes.len(), cols.len(), eta_secs)
+        });
+        let art_sig = self
             .rendered
             .as_ref()
-            .and_then(|r| r.plan.as_ref().ok())
-            .map(|p| {
-                let mut cols: Vec<[u8; 3]> = Vec::new();
-                for s in &p.strokes {
-                    let rgb = [s.color[0], s.color[1], s.color[2]];
-                    if !cols.contains(&rgb) {
-                        cols.push(rgb);
-                    }
-                }
-                (p.strokes.len(), cols.len())
-            });
+            .and_then(|r| r.high_res.as_ref())
+            .map_or(0, artwork_signature);
 
         // BLOCK 1: Window & Vision
         widgets::card(ui, |ui| {
@@ -2071,6 +2621,21 @@ impl Studio {
 
             // Vision status badges
             ui.horizontal_wrapped(|ui| {
+                if let Some(editor) = session.detected_editor {
+                    let editor_label = match editor {
+                        EditorKind::SignEditor => tr(
+                            lang,
+                            "🎨 Редактор картин / табличек (64 цв.)",
+                            "🎨 Sign / Art Editor (64 colors)",
+                        ),
+                        EditorKind::TattooChair => tr(
+                            lang,
+                            "🪑 Тату-кресло (32 цв.)",
+                            "🪑 Tattoo Chair (32 colors)",
+                        ),
+                    };
+                    widgets::badge(ui, editor_label, true);
+                }
                 let sw_count = session.profile.swatches.len();
                 widgets::badge(
                     ui,
@@ -2115,12 +2680,16 @@ impl Studio {
             if !session.profile.swatches.is_empty() {
                 ui.add_space(4.0);
                 let mut clicked_swatch = None;
+                let tile_sz = if session.profile.swatches.len() > 32 {
+                    Vec2::new(11.0, 10.0)
+                } else {
+                    Vec2::new(14.0, 12.0)
+                };
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::splat(2.0);
-                    for (idx, sw) in session.profile.swatches.iter().take(32).enumerate() {
+                    for (idx, sw) in session.profile.swatches.iter().take(64).enumerate() {
                         let [r, g, b] = sw.color;
-                        let (tile, resp) =
-                            ui.allocate_exact_size(Vec2::new(14.0, 12.0), egui::Sense::click());
+                        let (tile, resp) = ui.allocate_exact_size(tile_sz, egui::Sense::click());
                         ui.painter()
                             .rect_filled(tile, 2.0, Color32::from_rgb(r, g, b));
                         if idx == session.color {
@@ -2132,7 +2701,11 @@ impl Studio {
                             );
                         }
                         if resp
-                            .on_hover_text(format!("#{} ({r}, {g}, {b}) — клик для теста", idx + 1))
+                            .on_hover_text(format!(
+                                "#{} ({r}, {g}, {b}): {}",
+                                idx + 1,
+                                tr(lang, "клик для теста", "click to test")
+                            ))
                             .clicked()
                         {
                             clicked_swatch = Some((idx, sw.point, sw.color));
@@ -2153,6 +2726,83 @@ impl Studio {
                     }
                 }
             }
+
+            // Character rotation bar (Tattoo Chair)
+            if session.detected_editor != Some(EditorKind::SignEditor) {
+                ui.separator();
+                let mut rotate_action = None;
+                let can_rotate =
+                    session.attached.is_some() && !session.busy() && session.rotate_rx.is_none();
+                ui.horizontal_wrapped(|ui| {
+                    ui.small(
+                        RichText::new(tr(lang, "🔄 Поворот перса:", "🔄 Rotate char:")).strong(),
+                    );
+                    ui.add_enabled_ui(can_rotate, |ui| {
+                        if ui.small_button("⟲ -90°").clicked() {
+                            rotate_action = Some(RotateAction::Left90);
+                        }
+                        if ui.small_button("🔄 180°").clicked() {
+                            rotate_action = Some(RotateAction::Flip180);
+                        }
+                        if ui.small_button("⟳ +90°").clicked() {
+                            rotate_action = Some(RotateAction::Right90);
+                        }
+                        if ui
+                            .small_button(tr(lang, "⌖ Сброс", "⌖ Reset"))
+                            .on_hover_text(tr(
+                                lang,
+                                "Сбросить ракурс кнопкой камеры",
+                                "Reset camera via top-left reset button",
+                            ))
+                            .clicked()
+                        {
+                            rotate_action = Some(RotateAction::Reset);
+                        }
+                    });
+                    if session.rotate_rx.is_some() {
+                        ui.spinner();
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.small(tr(lang, "Шаг 90°:", "90° step:"));
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut session.profile.rotate_step_px)
+                                .range(80.0..=500.0)
+                                .speed(2.0)
+                                .suffix(" px"),
+                        )
+                        .changed()
+                    {
+                        *save_profile = true;
+                    }
+                    if ui
+                        .selectable_label(
+                            session.profile.rotate_right_button,
+                            tr(lang, "ПКМ", "RMB"),
+                        )
+                        .clicked()
+                        && !session.profile.rotate_right_button
+                    {
+                        session.profile.rotate_right_button = true;
+                        *save_profile = true;
+                    }
+                    if ui
+                        .selectable_label(
+                            !session.profile.rotate_right_button,
+                            tr(lang, "ЛКМ", "LMB"),
+                        )
+                        .clicked()
+                        && session.profile.rotate_right_button
+                    {
+                        session.profile.rotate_right_button = false;
+                        *save_profile = true;
+                    }
+                });
+                if let Some(action) = rotate_action {
+                    session.start_rotation(ctx, action, lang);
+                }
+            }
         });
 
         if show_bg_fix {
@@ -2161,8 +2811,8 @@ impl Studio {
                     ui.label(
                         RichText::new(tr(
                             lang,
-                            "⚠ У эскиза есть сплошной фон — лучше убрать перед набивкой.",
-                            "⚠ Artwork has a solid background — remove it before painting.",
+                            "⚠ У эскиза есть сплошной фон: лучше убрать перед набивкой.",
+                            "⚠ Artwork has a solid background: remove it before painting.",
                         ))
                         .color(widgets::WARN)
                         .size(12.5),
@@ -2190,6 +2840,12 @@ impl Studio {
             let mut body_mask = self.external_paint.profile.body_mask;
             let mut multi_brush = self.external_paint.profile.use_multi_brush;
             let mut tile_repeat = self.external_paint.profile.tile_repeat.clamp(1, 3);
+            let mut mural_cols = self.external_paint.profile.mural_cols.clamp(1, 3);
+            let mut mural_rows = self.external_paint.profile.mural_rows.clamp(1, 3);
+            let mut mural_tile = self.external_paint.profile.mural_tile;
+            let mut bucket_prefill = self.external_paint.profile.bucket_prefill;
+            let mut record_timelapse = self.external_paint.profile.record_timelapse;
+            let has_bucket = self.external_paint.bucket_tool.is_some();
 
             ui.horizontal(|ui| {
                 ui.label(tr(lang, "Скорость:", "Speed:"));
@@ -2225,12 +2881,105 @@ impl Studio {
                 }
             });
 
+            // Mural Grid selector
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tr(lang, "🖼 Мурал:", "🖼 Mural Grid:"));
+                for (c, r, lbl) in [
+                    (1u8, 1u8, "1×1"),
+                    (2, 1, "2×1"),
+                    (2, 2, "2×2"),
+                    (3, 2, "3×2"),
+                    (3, 3, "3×3"),
+                ] {
+                    if ui
+                        .selectable_label(mural_cols == c && mural_rows == r, lbl)
+                        .clicked()
+                    {
+                        mural_cols = c;
+                        mural_rows = r;
+                        let total = usize::from(c) * usize::from(r);
+                        mural_tile = mural_tile.min(total.saturating_sub(1));
+                    }
+                }
+            });
+            let mural_total = usize::from(mural_cols) * usize::from(mural_rows);
+            if mural_total > 1 {
+                mural_tile = mural_tile.min(mural_total - 1);
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        for row in 0..mural_rows {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::splat(3.0);
+                                for col in 0..mural_cols {
+                                    let idx = usize::from(row) * usize::from(mural_cols)
+                                        + usize::from(col);
+                                    let selected = idx == mural_tile;
+                                    let btn = egui::Button::new(
+                                        RichText::new(format!("{}", idx + 1)).strong().color(
+                                            if selected {
+                                                widgets::BASE
+                                            } else {
+                                                widgets::INK
+                                            },
+                                        ),
+                                    )
+                                    .fill(if selected {
+                                        ACCENT
+                                    } else {
+                                        Color32::from_rgb(42, 42, 49)
+                                    })
+                                    .min_size(Vec2::new(26.0, 22.0));
+                                    if ui.add(btn).clicked() {
+                                        mural_tile = idx;
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    ui.vertical(|ui| {
+                        let col = (mural_tile % usize::from(mural_cols)) + 1;
+                        let row = (mural_tile / usize::from(mural_cols)) + 1;
+                        ui.small(
+                            RichText::new(format!(
+                                "{} {}/{} ({col},{row})",
+                                tr(lang, "Тайл", "Tile"),
+                                mural_tile + 1,
+                                mural_total
+                            ))
+                            .color(MUTED),
+                        );
+                        if ui
+                            .small_button(tr(lang, "➡ Следующий тайл", "➡ Next tile"))
+                            .clicked()
+                        {
+                            mural_tile = (mural_tile + 1) % mural_total;
+                        }
+                    });
+                });
+            }
+
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut dither, tr(lang, "Дизеринг", "Dithering"));
                 ui.checkbox(&mut body_mask, tr(lang, "Маска тела", "Body mask"));
                 ui.checkbox(
                     &mut multi_brush,
                     tr(lang, "Умная кисть", "Smart multi-brush"),
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                if has_bucket {
+                    ui.checkbox(
+                        &mut bucket_prefill,
+                        tr(
+                            lang,
+                            "🪣 Заливка фона (Bucket)",
+                            "🪣 Bucket pre-fill background",
+                        ),
+                    );
+                }
+                ui.checkbox(
+                    &mut record_timelapse,
+                    tr(lang, "🎬 Таймлапс GIF", "🎬 Record Timelapse GIF"),
                 );
             });
 
@@ -2241,6 +2990,26 @@ impl Studio {
             if tile_repeat != self.external_paint.profile.tile_repeat {
                 self.external_paint.profile.tile_repeat = tile_repeat;
                 self.external_paint.tattoo_overlay_cache = None;
+                self.external_paint.mural_plan_cache = None;
+                *save_profile = true;
+            }
+            if mural_cols != self.external_paint.profile.mural_cols
+                || mural_rows != self.external_paint.profile.mural_rows
+                || mural_tile != self.external_paint.profile.mural_tile
+            {
+                self.external_paint.profile.mural_cols = mural_cols;
+                self.external_paint.profile.mural_rows = mural_rows;
+                self.external_paint.profile.mural_tile = mural_tile;
+                self.external_paint.tattoo_overlay_cache = None;
+                self.external_paint.mural_plan_cache = None;
+                *save_profile = true;
+            }
+            if bucket_prefill != self.external_paint.profile.bucket_prefill {
+                self.external_paint.profile.bucket_prefill = bucket_prefill;
+                *save_profile = true;
+            }
+            if record_timelapse != self.external_paint.profile.record_timelapse {
+                self.external_paint.profile.record_timelapse = record_timelapse;
                 *save_profile = true;
             }
             if dither != self.external_paint.profile.dither {
@@ -2408,15 +3177,67 @@ impl Studio {
                     }
                 });
             } else {
-                if let Some((strokes, colors)) = stroke_hint {
+                if let Some((strokes, colors, eta_secs)) = stroke_hint {
+                    let eta_text = format_eta(eta_secs, lang);
                     ui.small(
                         RichText::new(format!(
-                            "📊 {}: ~{strokes} · {}: {colors}",
+                            "📊 {}: ~{strokes} · {}: {colors} · ⏱ {eta_text}",
                             tr(lang, "Штрихов", "Strokes"),
                             tr(lang, "Цветов", "Colors"),
                         ))
                         .color(MUTED),
                     );
+                }
+                if let Some(cp) = session.saved_checkpoint.clone() {
+                    let pct = cp.progress_percent();
+                    let matches_art = art_sig != 0 && cp.artwork_sig == art_sig;
+                    let mut do_resume = false;
+                    let mut do_discard = false;
+                    ui.horizontal_wrapped(|ui| {
+                        let resume_lbl = format!(
+                            "▶ {} ({pct}% · {}/{})",
+                            tr(lang, "Продолжить", "Resume"),
+                            cp.cursor,
+                            cp.total_strokes
+                        );
+                        let tip = if matches_art {
+                            format!(
+                                "{}: {}",
+                                tr(lang, "Чекпоинт текущего эскиза", "Matches current sketch"),
+                                cp.label
+                            )
+                        } else {
+                            format!(
+                                "{}: {}",
+                                tr(lang, "Сохранённый план", "Saved plan"),
+                                cp.label
+                            )
+                        };
+                        if ui
+                            .add_enabled(
+                                session.attached.is_some(),
+                                egui::Button::new(RichText::new(resume_lbl).strong()),
+                            )
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            do_resume = true;
+                        }
+                        if ui.button(tr(lang, "✖ Сбросить", "✖ Discard")).clicked() {
+                            do_discard = true;
+                        }
+                    });
+                    if do_resume {
+                        match session.start_resume_checkpoint(ctx, &cp, self.generation, lang) {
+                            Ok(true) => {
+                                self.monitor.open = true;
+                            }
+                            Ok(false) => {}
+                            Err(err) => session.report(err, true),
+                        }
+                    } else if do_discard {
+                        session.discard_checkpoint(lang);
+                    }
                 }
                 let ready = (session.solid || image_ready) && session.is_prepared();
                 ui.add_enabled_ui(ready, |ui| {
@@ -2439,6 +3260,27 @@ impl Studio {
             }
 
             let session = &mut self.external_paint;
+            if let Some(gif_path) = session.last_timelapse_path.clone() {
+                let file_name = gif_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("timelapse.gif");
+                ui.horizontal_wrapped(|ui| {
+                    ui.small(
+                        RichText::new(format!(
+                            "🎬 {}: {file_name}",
+                            tr(lang, "Таймлапс сохранён", "Timelapse saved")
+                        ))
+                        .color(SUCCESS),
+                    );
+                    if ui
+                        .small_button(tr(lang, "📂 Открыть папку", "📂 Open folder"))
+                        .clicked()
+                    {
+                        open_in_explorer(&gif_path);
+                    }
+                });
+            }
             if session.last_expected_target.is_some() && session.attached.is_some() {
                 ui.horizontal_wrapped(|ui| {
                     if ui
@@ -2483,10 +3325,13 @@ impl Studio {
             None
         } else {
             let repeat = self.external_paint.profile.tile_repeat;
+            let mural_cols = self.external_paint.profile.mural_cols;
+            let mural_rows = self.external_paint.profile.mural_rows;
+            let mural_tile = self.external_paint.profile.mural_tile;
             self.rendered
                 .as_ref()
                 .and_then(|render| render.high_res.as_ref())
-                .map(|img| tile_artwork(img, repeat))
+                .map(|img| apply_mural_and_tile(img, repeat, mural_cols, mural_rows, mural_tile))
         };
         let result = self.external_paint.prepare(
             ctx,
@@ -2750,6 +3595,167 @@ pub(super) fn extract_canvas_body_mask(
     }
 }
 
+pub(super) fn apply_mural_and_tile(
+    image: &RgbaImage,
+    tile_repeat: u8,
+    mural_cols: u8,
+    mural_rows: u8,
+    mural_tile: usize,
+) -> RgbaImage {
+    let tiled = tile_artwork(image, tile_repeat);
+    let cols = mural_cols.clamp(1, 3);
+    let rows = mural_rows.clamp(1, 3);
+    if cols <= 1 && rows <= 1 {
+        return tiled;
+    }
+    let total = usize::from(cols) * usize::from(rows);
+    let idx = mural_tile.min(total.saturating_sub(1));
+    let tile_col = (idx % usize::from(cols)) as u8;
+    let tile_row = (idx / usize::from(cols)) as u8;
+    creative::split_mural_tile(&tiled, cols, rows, tile_col, tile_row)
+}
+
+pub(super) fn estimate_eta_seconds(plan: &Plan, preset: SpeedPreset, bucket_enabled: bool) -> f64 {
+    let timing = preset.timing_ms();
+    let bucket_ms = if bucket_enabled {
+        timing.ui_click_ms * 4.0
+    } else {
+        0.0
+    };
+    execution::estimate_paint_seconds(
+        plan,
+        timing.stroke_step_ms,
+        timing.stroke_overhead_ms,
+        timing.ui_click_ms,
+        timing.slider_set_ms,
+        bucket_ms,
+    )
+}
+
+pub(super) fn format_eta(seconds: f64, lang: Lang) -> String {
+    let total_secs = if seconds.is_finite() && seconds > 0.0 {
+        seconds.round() as u64
+    } else {
+        0
+    };
+    if total_secs < 60 {
+        return format!("~{total_secs} {}", tr(lang, "с", "s"));
+    }
+    if total_secs < 3600 {
+        let mins = total_secs / 60;
+        let secs = total_secs % 60;
+        if secs == 0 {
+            return format!("~{mins} {}", tr(lang, "м", "m"));
+        }
+        return format!(
+            "~{mins} {} {secs} {}",
+            tr(lang, "м", "m"),
+            tr(lang, "с", "s")
+        );
+    }
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    format!(
+        "~{hours} {} {mins} {}",
+        tr(lang, "ч", "h"),
+        tr(lang, "м", "m")
+    )
+}
+
+fn artwork_signature(image: &RgbaImage) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    image.dimensions().hash(&mut hasher);
+    let raw = image.as_raw();
+    let step = (raw.len() / 2048).max(1);
+    for b in raw.iter().step_by(step) {
+        b.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn detect_brush_slot1(
+    image: &RgbaImage,
+    bucket: PixelPoint,
+    sidebar_x: u32,
+    slider_top: Option<u32>,
+) -> Option<PixelPoint> {
+    let (w, h) = image.dimensions();
+    let region_left = sidebar_x.min(w);
+    let region_bottom = slider_top.unwrap_or(h * 35 / 100).min(h);
+    let y0 = bucket.y.saturating_sub(48);
+    let y1 = (bucket.y + 48).min(region_bottom);
+    if bucket.x <= region_left + 40 || y1 <= y0 + 8 {
+        return None;
+    }
+    // Sample the same horizontal toolbar row for the leftmost tool icon before Bucket (#5).
+    let mut bg_bins = [0_u32; 256];
+    for y in (y0..y1).step_by(4) {
+        for x in (region_left..bucket.x).step_by(8) {
+            let p = image.get_pixel(x, y).0;
+            if p[3] >= 224 {
+                let luma = ((u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2])) / 3) as usize;
+                bg_bins[luma] += 1;
+            }
+        }
+    }
+    let bg_luma = bg_bins
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, c)| *c)
+        .map_or(40_i32, |(idx, _)| idx as i32);
+
+    let mut active_cols = vec![false; (bucket.x - region_left) as usize];
+    for (idx, flag) in active_cols.iter_mut().enumerate() {
+        let x = region_left + idx as u32;
+        let mut hits = 0_u32;
+        for y in bucket.y.saturating_sub(14)..=(bucket.y + 14).min(y1 - 1) {
+            let p = image.get_pixel(x, y).0;
+            if p[3] >= 224 {
+                let luma = (i32::from(p[0]) + i32::from(p[1]) + i32::from(p[2])) / 3;
+                if (luma - bg_luma).abs() > 18 {
+                    hits += 1;
+                }
+            }
+        }
+        *flag = hits >= 6;
+    }
+
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < active_cols.len() {
+        if !active_cols[i] {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < active_cols.len() && active_cols[i] {
+            i += 1;
+        }
+        if i - start >= 8 {
+            let cx = region_left + ((start + i) / 2) as u32;
+            spans.push(cx);
+        }
+    }
+    spans.first().map(|&cx| PixelPoint::new(cx, bucket.y))
+}
+
+fn open_in_explorer(path: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        if path.exists() {
+            let _ = std::process::Command::new("explorer")
+                .arg(format!("/select,{}", path.display()))
+                .spawn();
+        } else if let Some(parent) = path.parent() {
+            let _ = std::process::Command::new("explorer").arg(parent).spawn();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
+}
+
 fn tile_artwork(image: &RgbaImage, repeat: u8) -> RgbaImage {
     let n = repeat.clamp(1, 3);
     if n <= 1 || image.width() == 0 || image.height() == 0 {
@@ -2794,19 +3800,7 @@ fn fraction(progress: &Progress) -> f32 {
 }
 
 fn calibration_path() -> Option<PathBuf> {
-    let dir = if let Some(path) = std::env::var_os("WIPEINK_DATA_DIR").filter(|p| !p.is_empty()) {
-        PathBuf::from(path)
-    } else if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("WipeInk"))?
-    } else {
-        std::env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
-            })?
-            .join("wipeink")
-    };
-    Some(dir.join(CALIBRATION_FILE))
+    app_data_dir().map(|dir| dir.join(CALIBRATION_FILE))
 }
 
 #[cfg(test)]
@@ -2899,6 +3893,7 @@ mod tests {
             dither: true,
             verify_swatches: false,
             tile_repeat: 1,
+            ..CalibrationProfile::default()
         };
         let geom = Geometry {
             origin: [100, 50],
@@ -3061,5 +4056,55 @@ mod tests {
 
         let tiled = tile_artwork(&transparent_bg, 2);
         assert_eq!(tiled.dimensions(), (64, 64));
+    }
+
+    #[test]
+    fn mural_slicing_integration_produces_exact_edge_to_edge_tiles() {
+        let img = RgbaImage::from_fn(100, 80, |x, y| {
+            Rgba([
+                ((x * 5 + y) % 255) as u8,
+                ((x + y * 7) % 255) as u8,
+                ((x * 3 + y * 3) % 255) as u8,
+                255,
+            ])
+        });
+        let rects = creative::mural_tile_preview_rects(100, 80, 2, 2);
+        assert_eq!(rects.len(), 4);
+
+        let mut stitched = RgbaImage::new(100, 80);
+        for (idx, &rect) in rects.iter().enumerate() {
+            let tile = apply_mural_and_tile(&img, 1, 2, 2, idx);
+            assert_eq!(tile.dimensions(), (rect.width(), rect.height()));
+            image::imageops::replace(
+                &mut stitched,
+                &tile,
+                i64::from(rect.left),
+                i64::from(rect.top),
+            );
+        }
+        assert_eq!(stitched, img);
+    }
+
+    #[test]
+    fn eta_calculation_and_formatting_match_speed_presets() {
+        let mut target = RgbaImage::new(24, 24);
+        for y in 0..24 {
+            for x in 0..24 {
+                target.put_pixel(x, y, Rgba([200, 50, 40, 255]));
+            }
+        }
+        let p = plan::plan(&target, Quality::Balanced, 0).unwrap();
+        let turbo_secs = estimate_eta_seconds(&p, SpeedPreset::Turbo, false);
+        let safe_secs = estimate_eta_seconds(&p, SpeedPreset::Safe, false);
+        let with_bucket = estimate_eta_seconds(&p, SpeedPreset::Fast, true);
+        let without_bucket = estimate_eta_seconds(&p, SpeedPreset::Fast, false);
+
+        assert!(turbo_secs > 0.0);
+        assert!(safe_secs > turbo_secs);
+        assert!(with_bucket > without_bucket);
+        assert_eq!(format_eta(18.2, Lang::Ru), "~18 с");
+        assert_eq!(format_eta(18.2, Lang::En), "~18 s");
+        assert_eq!(format_eta(130.0, Lang::Ru), "~2 м 10 с");
+        assert_eq!(format_eta(130.0, Lang::En), "~2 m 10 s");
     }
 }

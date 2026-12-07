@@ -10,7 +10,7 @@ publish = false
 image.workspace = true
 rayon = "1.11"
 png = "0.18"
-resvg = { version = "0.50", default-features = false }
+resvg = { version = "0.50", default-features = false, features = ["text", "system-fonts"] }
 roxmltree = "0.21"
 serde.workspace = true
 serde_json.workspace = true

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0 (Sign/Art/Neon Auto-Detection, Murals, Text Studio, Rotation, Checkpoint & Timelapse)
+
+- **Auto-Detected Sign / Art / Neon Studio (`4x16`, 64 colors)**: Automatically distinguishes Rust's Tattoo Chair (`4x8`, 32 colors) from Sign / Painting / Neon Editors (`4x16`, 64 tightly packed swatches), isolates the rectangular sign canvas, disables body silhouette masking for signs, and adds optional Bucket pre-fill when detected.
+- **Mural Studio (`2x1`, `2x2`, `3x2`, `3x3`)**: Splits large artwork into seamless edge-to-edge tiles across adjacent signs with a visual tile grid selector and `Next tile` workflow.
+- **Text & Clan Tag Generator (`Aa Text`)**: Built-in RU/EN text and clan tag layer generator in `Sketch` with system font rendering (`Segoe UI`, `Arial`, `Impact`, `Consolas`, `Tahoma`), bold toggle, alignment, outline stroke, and drop shadow.
+- **Character Rotation & Alignment (`-90° / 180° / +90°`)**: Smooth calibrated Win32 viewport turntable drag plus top-left control reset button triggers right from `Paint` so back and side tattoos align cleanly.
+- **Checkpoint / Resume Interrupted Runs**: Saves progress automatically to `%LOCALAPPDATA%\WipeInk\wipeink_checkpoint.json` every 25 strokes or on stop so interrupted jobs can resume from the exact stroke cursor.
+- **Accurate Pre-Start ETA & Timelapse GIF**: Estimates draw duration from exact `SpeedPreset` timings and stroke counts, and optionally records painting progress into an animated `.gif` in `Pictures\WipeInk\`.
+
 ## 0.2.0 (Live Rust Skin Deep Computer-Vision Tattoo Auto-Painter)
 
 - **Live Window Capture & Auto-CV (`BitBlt` / `PrintWindow`)**: One-click target capture (`RustClient`, `MS Paint`, or any window) with automatic detection of the 4x8 (32-swatch) Rust color palette, the continuous horizontal `РАЗМЕР` (Size) brush slider, and the character silhouette on the studio backdrop.

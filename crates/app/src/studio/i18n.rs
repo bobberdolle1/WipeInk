@@ -97,17 +97,5 @@ impl StudioPrefs {
 }
 
 fn prefs_path() -> Option<PathBuf> {
-    let dir = if let Some(path) = std::env::var_os("WIPEINK_DATA_DIR").filter(|p| !p.is_empty()) {
-        PathBuf::from(path)
-    } else if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("WipeInk"))?
-    } else {
-        std::env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
-            })?
-            .join("wipeink")
-    };
-    Some(dir.join(STUDIO_PREFS_FILE))
+    super::session::app_data_dir().map(|dir| dir.join(STUDIO_PREFS_FILE))
 }

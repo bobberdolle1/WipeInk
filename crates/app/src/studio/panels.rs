@@ -1,7 +1,10 @@
 mod utility;
 
 use eframe::egui::{self, RichText, Ui};
-use wipeink_core::{art, body};
+use wipeink_core::{
+    art, body,
+    creative::{TextAlign, render_text_art},
+};
 
 use super::{
     EXAMPLES, Page, Replace, Studio, has_opaque_background,
@@ -130,6 +133,8 @@ impl Studio {
                     }
                 });
             });
+            ui.add_space(6.0);
+            self.text_studio_section(ui);
             ui.add_space(10.0);
             widgets::eyebrow(
                 ui,
@@ -172,8 +177,8 @@ impl Studio {
                     ui.label(
                         RichText::new(tr(
                             lang,
-                            "⚠ У картинки замечен сплошной фон по краям — лучше убрать, чтобы не закрасить лишнее.",
-                            "⚠ Solid background detected around artwork edges — remove it for clean tattoo edges.",
+                            "⚠ У картинки замечен сплошной фон по краям: лучше убрать, чтобы не закрасить лишнее.",
+                            "⚠ Solid background detected around artwork edges: remove it for clean tattoo edges.",
                         ))
                         .color(WARN)
                         .size(13.5),
@@ -500,6 +505,8 @@ impl Studio {
             self.push_undo(snapshot);
         }
 
+        self.text_studio_section(ui);
+
         // Optional stroke count badge
         if let Some(Ok(plan)) = self.rendered.as_ref().map(|r| &r.plan) {
             ui.small(
@@ -725,6 +732,110 @@ impl Studio {
         }
         if drag_ended && let Some(snapshot) = self.drag_checkpoint.take() {
             self.push_undo(snapshot);
+        }
+    }
+
+    fn text_studio_section(&mut self, ui: &mut Ui) {
+        let lang = self.prefs.lang;
+        let mut generate = false;
+        widgets::card(ui, |ui| {
+            ui.collapsing(
+                tr(lang, "Aa Текст / Тег клана", "Aa Text & Clan Tag"),
+                |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.text_spec.text)
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("[CLAN] RUST"),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(tr(lang, "Шрифт:", "Font:"));
+                        egui::ComboBox::from_id_salt("text-studio-font")
+                            .selected_text(&self.text_spec.font_family)
+                            .show_ui(ui, |ui| {
+                                for font in ["Segoe UI", "Arial", "Impact", "Consolas", "Tahoma"] {
+                                    if ui
+                                        .selectable_label(self.text_spec.font_family == font, font)
+                                        .clicked()
+                                    {
+                                        self.text_spec.font_family = font.to_owned();
+                                    }
+                                }
+                            });
+                        ui.add(
+                            egui::Slider::new(&mut self.text_spec.font_size_px, 24.0..=220.0)
+                                .integer()
+                                .suffix(" px")
+                                .text(tr(lang, "Размер", "Size")),
+                        );
+                        ui.checkbox(&mut self.text_spec.bold, tr(lang, "Жирный", "Bold"));
+                        ui.label(tr(lang, "Выравнивание:", "Align:"));
+                        ui.selectable_value(&mut self.text_spec.align, TextAlign::Left, "L");
+                        ui.selectable_value(&mut self.text_spec.align, TextAlign::Center, "C");
+                        ui.selectable_value(&mut self.text_spec.align, TextAlign::Right, "R");
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(tr(lang, "Цвет текста:", "Text:"));
+                        let mut fill_rgb = [
+                            self.text_spec.fill_rgba[0],
+                            self.text_spec.fill_rgba[1],
+                            self.text_spec.fill_rgba[2],
+                        ];
+                        if ui.color_edit_button_srgb(&mut fill_rgb).changed() {
+                            self.text_spec.fill_rgba = [fill_rgb[0], fill_rgb[1], fill_rgb[2], 255];
+                        }
+                        ui.label(tr(lang, "Обводка:", "Outline:"));
+                        let mut outline_rgb = [
+                            self.text_spec.outline_rgba[0],
+                            self.text_spec.outline_rgba[1],
+                            self.text_spec.outline_rgba[2],
+                        ];
+                        if ui.color_edit_button_srgb(&mut outline_rgb).changed() {
+                            self.text_spec.outline_rgba =
+                                [outline_rgb[0], outline_rgb[1], outline_rgb[2], 255];
+                        }
+                        ui.add(
+                            egui::Slider::new(&mut self.text_spec.outline_width, 0.0..=12.0)
+                                .fixed_decimals(1)
+                                .suffix(" px"),
+                        );
+                        ui.checkbox(&mut self.text_spec.shadow, tr(lang, "Тень", "Shadow"));
+                        if widgets::action(ui, tr(lang, "✨ Сделать эскизом", "✨ Use Text as Art"))
+                            .clicked()
+                        {
+                            generate = true;
+                        }
+                    });
+                },
+            );
+        });
+        if generate {
+            match render_text_art(&self.text_spec) {
+                Ok(img) if img.width() > 0 && img.height() > 0 => {
+                    let first_line = self
+                        .text_spec
+                        .text
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .unwrap_or("Text");
+                    let name: String = first_line.chars().take(24).collect();
+                    self.add_art(name, img, art::Style::FullColor);
+                }
+                Ok(_) => {
+                    self.fail(tr(
+                        lang,
+                        "Введите текст для создания эскиза.",
+                        "Enter text to generate artwork.",
+                    ));
+                }
+                Err(err) => {
+                    self.fail(format!(
+                        "{}: {err}",
+                        tr(lang, "Ошибка рендера текста", "Text render error")
+                    ));
+                }
+            }
         }
     }
 }

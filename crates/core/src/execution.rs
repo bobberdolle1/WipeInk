@@ -71,6 +71,38 @@ impl Execution {
         }
     }
 
+    /// Reconstructs an execution paused at a previously acknowledged stroke `cursor`
+    /// with accumulated `elapsed_ms`. The next resumed stroke reselects both color
+    /// and brush radius before replaying from `cursor`.
+    pub fn from_checkpoint(plan: Arc<Plan>, cursor: usize, elapsed_ms: u64) -> Self {
+        let clamped_cursor = cursor.min(plan.strokes.len());
+        let state = if clamped_cursor >= plan.strokes.len() {
+            ExecutionState::Completed
+        } else {
+            ExecutionState::Paused
+        };
+        let elapsed = Duration::from_millis(elapsed_ms);
+        Self {
+            plan,
+            cursor: clamped_cursor,
+            state,
+            active_since: None,
+            elapsed,
+            dispatch_time: elapsed,
+            min_delay: Duration::ZERO,
+            last_ack_at: None,
+            interruption_reason: None,
+        }
+    }
+
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    pub fn total_strokes(&self) -> usize {
+        self.plan.strokes.len()
+    }
+
     /// Adds a nonblocking wait after each acknowledgment before sending the next stroke.
     pub fn set_min_delay(&mut self, delay: Duration) {
         self.min_delay = delay;
@@ -206,6 +238,11 @@ impl Execution {
         } else {
             let dispatch = if self.cursor == 0 {
                 self.plan.metrics.estimated_time
+            } else if self.dispatch_time.is_zero() {
+                self.plan
+                    .metrics
+                    .estimated_time
+                    .mul_f64(remaining as f64 / total.max(1) as f64)
             } else {
                 (self.dispatch_time / self.cursor as u32).saturating_mul(remaining as u32)
             };
@@ -268,6 +305,57 @@ impl Execution {
         self.last_ack_at = None;
         self.state = state;
     }
+}
+
+/// Estimates total external painting duration in seconds from stroke points,
+/// per-stroke travel/press overhead, swatch switches, brush slider updates, and
+/// an optional initial bucket fill.
+pub fn estimate_paint_seconds(
+    plan: &Plan,
+    stroke_point_ms: f64,
+    move_ms: f64,
+    swatch_click_ms: f64,
+    slider_set_ms: f64,
+    bucket_ms: f64,
+) -> f64 {
+    if plan.strokes.is_empty() {
+        return 0.0;
+    }
+    let clean = |v: f64| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    let stroke_point_ms = clean(stroke_point_ms);
+    let move_ms = clean(move_ms);
+    let swatch_click_ms = clean(swatch_click_ms);
+    let slider_set_ms = clean(slider_set_ms);
+    let bucket_ms = clean(bucket_ms);
+
+    let mut point_count: usize = 0;
+    let mut swatch_switches: usize = 0;
+    let mut radius_changes: usize = 0;
+    let mut prev_color: Option<[u8; 4]> = None;
+    let mut prev_radius: Option<u8> = None;
+
+    for stroke in &plan.strokes {
+        if prev_color != Some(stroke.color) {
+            swatch_switches += 1;
+            prev_color = Some(stroke.color);
+        }
+        if prev_radius != Some(stroke.radius) {
+            radius_changes += 1;
+            prev_radius = Some(stroke.radius);
+        }
+        let dx = f64::from(stroke.end[0]) - f64::from(stroke.start[0]);
+        let dy = f64::from(stroke.end[1]) - f64::from(stroke.start[1]);
+        let dist = dx.hypot(dy);
+        let pts = (dist / 4.0).ceil().max(1.0) as usize;
+        point_count += pts;
+    }
+
+    let total_ms = point_count as f64 * stroke_point_ms
+        + plan.strokes.len() as f64 * move_ms
+        + swatch_switches as f64 * swatch_click_ms
+        + radius_changes as f64 * slider_set_ms
+        + bucket_ms;
+    total_ms / 1000.0
 }
 
 #[cfg(test)]
@@ -554,5 +642,77 @@ mod tests {
         assert_eq!(status.progress, 0.5);
         assert_eq!(status.active_color, None);
         assert_eq!(status.estimated_remaining, Duration::ZERO);
+    }
+
+    #[test]
+    fn checkpoint_resumes_from_clamped_cursor_and_reselects_tools() {
+        let strokes = vec![stroke(0, 1, RED), stroke(1, 1, RED), stroke(2, 2, BLUE)];
+        let mut plan = plan(&RgbaImage::new(1, 1), Quality::Balanced, 0).unwrap();
+        plan.strokes = strokes;
+        let plan = Arc::new(plan);
+
+        let mut resumed = Execution::from_checkpoint(Arc::clone(&plan), 1, 1500);
+        assert_eq!(resumed.cursor(), 1);
+        assert_eq!(resumed.total_strokes(), 3);
+        let st = resumed.status();
+        assert_eq!(st.state, ExecutionState::Paused);
+        assert_eq!(st.completed_strokes, 1);
+        assert_eq!(st.elapsed, Duration::from_millis(1500));
+        assert!(resumed.resume());
+
+        let mut replayed = Vec::new();
+        assert_eq!(
+            resumed.tick(Instant::now(), |s, sel_r, sel_c| {
+                replayed.push((s.start[0], sel_r, sel_c));
+                Ok(())
+            }),
+            None
+        );
+        assert_eq!(replayed, vec![(1, true, true), (2, true, true)]);
+        assert_eq!(resumed.cursor(), 3);
+        assert_eq!(resumed.status().state, ExecutionState::Completed);
+
+        let clamped = Execution::from_checkpoint(plan, 999, 250);
+        assert_eq!(clamped.cursor(), 3);
+        assert!(clamped.is_finished());
+        assert_eq!(clamped.status().state, ExecutionState::Completed);
+        assert_eq!(clamped.status().progress, 1.0);
+    }
+
+    #[test]
+    fn estimate_paint_seconds_accounts_for_points_switches_and_bucket() {
+        let mut empty = plan(&RgbaImage::new(1, 1), Quality::Balanced, 0).unwrap();
+        empty.strokes.clear();
+        assert_eq!(
+            estimate_paint_seconds(&empty, 5.0, 10.0, 100.0, 80.0, 200.0),
+            0.0
+        );
+
+        let mut p = empty;
+        p.strokes = vec![
+            Stroke {
+                start: [0, 0],
+                end: [0, 0],
+                radius: 1,
+                color: RED,
+            },
+            Stroke {
+                start: [0, 1],
+                end: [16, 1],
+                radius: 1,
+                color: RED,
+            },
+            Stroke {
+                start: [0, 2],
+                end: [0, 2],
+                radius: 2,
+                color: BLUE,
+            },
+        ];
+        // Points: 1 + 4 + 1 = 6; strokes = 3; swatch_switches = 2; radius_changes = 2.
+        let base = estimate_paint_seconds(&p, 5.0, 10.0, 100.0, 80.0, 0.0);
+        assert!((base - 0.420).abs() < 1e-6, "got {base}");
+        let with_bucket = estimate_paint_seconds(&p, 5.0, 10.0, 100.0, 80.0, 250.0);
+        assert!((with_bucket - 0.670).abs() < 1e-6, "got {with_bucket}");
     }
 }

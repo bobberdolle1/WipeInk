@@ -16,6 +16,7 @@ use eframe::egui::{self, RichText, Ui};
 use image::RgbaImage;
 use wipeink_core::{
     art, body,
+    creative::{TextAlign, TextRenderSpec},
     project::{self, Asset, Layer, Project},
 };
 
@@ -161,6 +162,7 @@ pub(crate) struct Studio {
     textures: Textures,
     pub(super) rendering: bool,
     pub(super) body_target: bool,
+    pub(super) text_spec: TextRenderSpec,
     dirty: bool,
     next_autosave: Option<Instant>,
     status: String,
@@ -207,6 +209,18 @@ impl Studio {
             rendered: None,
             textures: Textures::default(),
             rendering: false,
+            text_spec: TextRenderSpec {
+                text: "[CLAN] RUST".to_owned(),
+                font_family: "Impact".to_owned(),
+                font_size_px: 96.0,
+                fill_rgba: [255, 255, 255, 255],
+                outline_rgba: [15, 15, 15, 255],
+                outline_width: 5.0,
+                shadow: true,
+                bold: true,
+                align: TextAlign::Center,
+                padding_px: 12,
+            },
             dirty: false,
             next_autosave: None,
             status: tr(initial_lang, "Готов к работе", "Ready").into(),
@@ -742,7 +756,10 @@ impl Studio {
         {
             if self.external_paint.swatches_dirty_for_palette {
                 self.external_paint.swatches_dirty_for_palette = false;
-                if matches!(self.project.palette.name.as_str(), "Studio Ink" | "Rust 32") {
+                if matches!(
+                    self.project.palette.name.as_str(),
+                    "Studio Ink" | "Rust 32" | "Rust 64"
+                ) {
                     let mut cols = Vec::with_capacity(self.external_paint.profile.swatches.len());
                     for sw in &self.external_paint.profile.swatches {
                         if !cols.contains(&sw.color) && cols.len() < project::MAX_PALETTE_COLORS {
@@ -750,7 +767,11 @@ impl Studio {
                         }
                     }
                     if !cols.is_empty() {
-                        self.project.palette.name = "Rust 32".into();
+                        self.project.palette.name = if cols.len() > 32 {
+                            "Rust 64".into()
+                        } else {
+                            "Rust 32".into()
+                        };
                         self.project.palette.colors = cols;
                         self.request_render();
                     }

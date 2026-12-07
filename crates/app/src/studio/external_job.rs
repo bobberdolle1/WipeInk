@@ -1,4 +1,6 @@
 use std::{
+    collections::HashMap,
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -13,12 +15,17 @@ use image::RgbaImage;
 use wipeink_core::{
     execution::{Execution, ExecutionState},
     external::{
-        self, BodyMask, BrushRange, Canvas, MaskSpace, Mode, PrepareOptions, Prepared, Swatch,
+        self, BodyMask, BrushRange, Canvas, Mapping, MaskSpace, Mode, PrepareOptions, Prepared,
+        Swatch,
     },
-    plan::Quality,
+    plan::{Plan, Quality},
     vision::Mask,
 };
 
+use super::session::{
+    CheckpointSwatch, PaintCheckpoint, SavedStroke, TIMELAPSE_MAX_FRAMES, encode_timelapse_gif,
+    timelapse_output_path,
+};
 use crate::external_win::{DesktopTarget, Geometry, Point, SpeedPreset, SpeedProfile};
 
 #[derive(Clone, Copy)]
@@ -26,6 +33,15 @@ pub(super) enum Command {
     StartResume,
     ArmStartResume,
     Pause,
+}
+
+pub(super) struct CheckpointResume {
+    pub plan: Arc<Plan>,
+    pub mapping: Mapping,
+    pub swatches: Vec<Swatch>,
+    pub brush_range: Option<BrushRange>,
+    pub cursor: usize,
+    pub elapsed_ms: u64,
 }
 
 pub(super) struct Config {
@@ -47,6 +63,13 @@ pub(super) struct Config {
     pub delay: Duration,
     pub speed_preset: SpeedPreset,
     pub verify_swatches: bool,
+    pub bucket_prefill: bool,
+    pub bucket_tool: Option<Point>,
+    pub brush_slot1: Option<Point>,
+    pub record_timelapse: bool,
+    pub artwork_sig: u64,
+    pub checkpoint_label: String,
+    pub checkpoint_resume: Option<CheckpointResume>,
 }
 
 #[derive(Clone)]
@@ -61,6 +84,7 @@ pub(super) struct Progress {
     pub preparing: bool,
     pub armed: bool,
     pub expected_target: Option<Arc<RgbaImage>>,
+    pub timelapse_path: Option<PathBuf>,
 }
 
 impl Default for Progress {
@@ -76,6 +100,7 @@ impl Default for Progress {
             preparing: true,
             armed: false,
             expected_target: None,
+            timelapse_path: None,
         }
     }
 }
@@ -156,35 +181,52 @@ fn run(
     commands: &mpsc::Receiver<Command>,
     output: &Mutex<Progress>,
 ) -> Result<(), String> {
-    let body_mask = config.body_mask.as_ref().map(|mask| BodyMask {
-        mask,
-        space: MaskSpace::Canvas,
-    });
-    let mut options = PrepareOptions::new(
-        config.canvas,
-        config.brush,
-        &config.swatches,
-        config.mode,
-        config.coarse_radius,
-    );
-    options.quality = config.quality;
-    options.dither = config.dither;
-    options.alpha_threshold = config.alpha_threshold.max(1);
-    options.brush_range = config.brush_range;
-    options.body_mask = body_mask;
+    let (prepared, mut execution, mut bucket_done) = if let Some(resume) =
+        config.checkpoint_resume.take()
+    {
+        let prepared = Prepared {
+            mapping: resume.mapping,
+            plan: Arc::clone(&resume.plan),
+            swatches: resume.swatches,
+            brush_range: resume.brush_range,
+        };
+        let mut exec = Execution::from_checkpoint(resume.plan, resume.cursor, resume.elapsed_ms);
+        exec.set_min_delay(config.delay);
+        (prepared, exec, true)
+    } else {
+        let body_mask = config.body_mask.as_ref().map(|mask| BodyMask {
+            mask,
+            space: MaskSpace::Canvas,
+        });
+        let mut options = PrepareOptions::new(
+            config.canvas,
+            config.brush,
+            &config.swatches,
+            config.mode,
+            config.coarse_radius,
+        );
+        options.quality = config.quality;
+        options.dither = config.dither;
+        options.alpha_threshold = config.alpha_threshold.max(1);
+        options.brush_range = config.brush_range;
+        options.body_mask = body_mask;
 
-    let prepared = external::prepare_with_options(config.artwork.as_ref(), &options)
-        .map_err(|error| error.to_string())?;
-    config.artwork = None;
-    config.body_mask = None;
+        let prepared = external::prepare_with_options(config.artwork.as_ref(), &options)
+            .map_err(|error| error.to_string())?;
+        config.artwork = None;
+        config.body_mask = None;
+
+        let mut exec = Execution::new(Arc::clone(&prepared.plan));
+        exec.set_min_delay(config.delay);
+        let bucket_done = !config.bucket_prefill || config.bucket_tool.is_none();
+        (prepared, exec, bucket_done)
+    };
 
     let expected_target = Some(Arc::new(prepared.plan.preview().clone()));
     let profile = SpeedProfile::preset(config.speed_preset);
-    let mut execution = Execution::new(Arc::clone(&prepared.plan));
-    execution.set_min_delay(config.delay);
+    let total_strokes = prepared.plan.strokes.len();
     let mut details = format!(
-        "Ready ({} strokes). Focus {}, then press Ctrl+Shift+F9.",
-        prepared.plan.strokes.len(),
+        "Ready ({total_strokes} strokes). Focus {}, then press Ctrl+Shift+F9.",
         config.target.label()
     );
     let mut arm_until = None;
@@ -192,6 +234,12 @@ fn run(
     let mut last_publish = None;
     let mut next_dispatch = Instant::now();
     let mut not_before = next_dispatch;
+    let mut last_checkpoint_cursor = execution.cursor();
+
+    let mut timelapse_frames: Vec<RgbaImage> = Vec::new();
+    let timelapse_stride = (total_strokes / (TIMELAPSE_MAX_FRAMES - 5).max(1)).max(15);
+    let mut next_timelapse_cursor = execution.cursor() + timelapse_stride;
+
     loop {
         let before = execution.status().state;
         if stop.load(Ordering::Acquire) {
@@ -199,7 +247,7 @@ fn run(
             if before == ExecutionState::Ready {
                 *output.lock().unwrap() = Progress {
                     state: ExecutionState::Stopped,
-                    total: prepared.plan.strokes.len(),
+                    total: total_strokes,
                     preparing: false,
                     detail: "Stopped before dispatch.".into(),
                     expected_target: expected_target.clone(),
@@ -271,29 +319,83 @@ fn run(
             if let Err(error) = config.target.ready(config.geometry) {
                 execution.interrupt(error);
             } else if now >= next_dispatch && now >= not_before {
-                let wait = execution.tick(now, |stroke, brush, color| {
-                    if stop.load(Ordering::Acquire) {
-                        return Err("Emergency stop requested.".into());
-                    }
-                    dispatch(&config, &prepared, profile, stroke, brush, color, stop)
-                });
-                if let Some(wait) = wait {
-                    next_dispatch = Instant::now() + wait;
+                if config.record_timelapse && timelapse_frames.is_empty() {
+                    capture_timelapse_frame(&config, &mut timelapse_frames);
                 }
-                if stop.load(Ordering::Acquire) {
-                    execution.stop();
+                if !bucket_done {
+                    match run_bucket_prefill(&config, &prepared, stop) {
+                        Ok(()) => {
+                            bucket_done = true;
+                        }
+                        Err(reason) => {
+                            execution.interrupt(reason);
+                        }
+                    }
+                }
+                if execution.status().state == ExecutionState::Running {
+                    let wait = execution.tick(now, |stroke, brush, color| {
+                        if stop.load(Ordering::Acquire) {
+                            return Err("Emergency stop requested.".into());
+                        }
+                        dispatch(&config, &prepared, profile, stroke, brush, color, stop)
+                    });
+                    if let Some(wait) = wait {
+                        next_dispatch = Instant::now() + wait;
+                    }
+                    if stop.load(Ordering::Acquire) {
+                        execution.stop();
+                    }
+                }
+
+                let cur = execution.cursor();
+                if config.record_timelapse
+                    && cur >= next_timelapse_cursor
+                    && cur > 0
+                    && timelapse_frames.len() < TIMELAPSE_MAX_FRAMES
+                {
+                    capture_timelapse_frame(&config, &mut timelapse_frames);
+                    next_timelapse_cursor = cur + timelapse_stride;
+                }
+                if cur >= last_checkpoint_cursor + 25 && cur < total_strokes {
+                    save_checkpoint(&config, &prepared, &execution);
+                    last_checkpoint_cursor = cur;
                 }
             }
         }
+
         let status = execution.status();
         let state = status.state;
         let final_state = execution.is_finished();
+        if before != state && state == ExecutionState::Paused {
+            save_checkpoint(&config, &prepared, &execution);
+            last_checkpoint_cursor = status.completed_strokes;
+        }
+
         if final_state
             || before != state
             || last_publish
                 .is_none_or(|instant: Instant| instant.elapsed() >= Duration::from_millis(75))
         {
             let delivered = status.completed_strokes;
+            let mut timelapse_path = None;
+            if final_state {
+                if state == ExecutionState::Completed {
+                    PaintCheckpoint::clear();
+                    if config.record_timelapse && timelapse_frames.len() < TIMELAPSE_MAX_FRAMES {
+                        capture_timelapse_frame(&config, &mut timelapse_frames);
+                    }
+                } else {
+                    save_checkpoint(&config, &prepared, &execution);
+                }
+                if config.record_timelapse
+                    && !timelapse_frames.is_empty()
+                    && let Some(out_path) = timelapse_output_path()
+                    && encode_timelapse_gif(&timelapse_frames, 120, &out_path).is_ok()
+                {
+                    timelapse_path = Some(out_path);
+                }
+            }
+
             let detail = match state {
                 ExecutionState::Completed => format!(
                     "Finished {delivered} strokes in {:.1} s. Run Post-Paint Verify to inspect coverage.",
@@ -324,6 +426,7 @@ fn run(
                 preparing: false,
                 armed: arm_until.is_some(),
                 expected_target: expected_target.clone(),
+                timelapse_path,
             };
             last_publish = Some(Instant::now());
             ctx.request_repaint();
@@ -359,6 +462,112 @@ fn begin(execution: &mut Execution, details: &mut String, next_dispatch: &mut In
         *details = "Painting in the target window. Ctrl+Shift+F10 or Esc stops.".into();
         *next_dispatch = Instant::now();
     }
+}
+
+fn most_common_opaque_color(image: &RgbaImage) -> Option<[u8; 3]> {
+    let mut counts: HashMap<[u8; 3], usize> = HashMap::new();
+    for px in image.pixels() {
+        if px[3] >= 128 {
+            *counts.entry([px[0], px[1], px[2]]).or_insert(0) += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .max_by_key(|(_, count)| *count)
+        .map(|(rgb, _)| rgb)
+}
+
+fn run_bucket_prefill(
+    config: &Config,
+    prepared: &Prepared,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    let Some(bucket_pt) = config.bucket_tool else {
+        return Ok(());
+    };
+    let Some(dominant_rgb) = most_common_opaque_color(prepared.plan.preview()) else {
+        return Ok(());
+    };
+    let Some(swatch) = prepared
+        .swatches
+        .iter()
+        .find(|s| s.color == dominant_rgb)
+        .or_else(|| prepared.swatches.first())
+    else {
+        return Ok(());
+    };
+    let canvas_center = [
+        (i64::from(config.canvas.first[0]) + i64::from(config.canvas.last[0])) as i32 / 2,
+        (i64::from(config.canvas.first[1]) + i64::from(config.canvas.last[1])) as i32 / 2,
+    ];
+    config.target.click_ui(config.geometry, bucket_pt, stop)?;
+    config
+        .target
+        .click_ui(config.geometry, swatch.point, stop)?;
+    config
+        .target
+        .click_ui(config.geometry, canvas_center, stop)?;
+    if let Some(brush1) = config.brush_slot1.or(config.brush_points[0]) {
+        config.target.click_ui(config.geometry, brush1, stop)?;
+    }
+    Ok(())
+}
+
+fn capture_timelapse_frame(config: &Config, frames: &mut Vec<RgbaImage>) {
+    if frames.len() >= TIMELAPSE_MAX_FRAMES {
+        return;
+    }
+    let cw = (i64::from(config.canvas.last[0]) - i64::from(config.canvas.first[0]) + 1).max(0);
+    let ch = (i64::from(config.canvas.last[1]) - i64::from(config.canvas.first[1]) + 1).max(0);
+    if cw < 2 || ch < 2 {
+        return;
+    }
+    if let Ok(frame) = config
+        .target
+        .capture_region(config.canvas.first, [cw as u32, ch as u32])
+    {
+        frames.push(frame);
+    }
+}
+
+fn save_checkpoint(config: &Config, prepared: &Prepared, execution: &Execution) {
+    let cursor = execution.cursor();
+    let total = execution.total_strokes();
+    if cursor == 0 || cursor >= total || prepared.plan.strokes.is_empty() {
+        return;
+    }
+    let cp = PaintCheckpoint {
+        version: 1,
+        artwork_sig: config.artwork_sig,
+        label: config.checkpoint_label.clone(),
+        cursor,
+        total_strokes: total,
+        elapsed_ms: execution.status().elapsed.as_millis() as u64,
+        canvas_first: config.canvas.first,
+        canvas_last: config.canvas.last,
+        brush_diameter: config.brush,
+        brush_range: config
+            .brush_range
+            .map(|r| [r.min_diameter_px, r.max_diameter_px]),
+        swatches: prepared
+            .swatches
+            .iter()
+            .map(|s| CheckpointSwatch {
+                point: s.point,
+                color: s.color,
+            })
+            .collect(),
+        mapping_size: prepared.mapping.size(),
+        estimated_time_ms: prepared.plan.metrics.estimated_time.as_millis() as u64,
+        strokes: prepared
+            .plan
+            .strokes
+            .iter()
+            .copied()
+            .map(SavedStroke::from)
+            .collect(),
+    };
+    let _ = cp.save();
 }
 
 fn dispatch(

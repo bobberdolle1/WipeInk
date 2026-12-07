@@ -38,9 +38,9 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetActiveWindow, GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, IsWindowEnabled,
     MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_MOVE_NOCOALESCE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput,
-    VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RWIN, VK_SHIFT,
-    VK_XBUTTON1, VK_XBUTTON2,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_MOVE_NOCOALESCE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MBUTTON,
+    VK_MENU, VK_RBUTTON, VK_RWIN, VK_SHIFT, VK_XBUTTON1, VK_XBUTTON2,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GA_ROOT, GUI_INMENUMODE,
@@ -93,6 +93,15 @@ impl Geometry {
                 offset >= 0 && offset + i64::from(len) <= i64::from(bound)
             })
     }
+
+    /// Converts a physical client-space coordinate `[x, y]` into physical desktop screen space.
+    #[allow(dead_code)]
+    pub fn client_to_screen(self, client: [f32; 2]) -> Point {
+        [
+            self.origin[0].saturating_add(client[0].round() as i32),
+            self.origin[1].saturating_add(client[1].round() as i32),
+        ]
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -120,6 +129,38 @@ pub enum SpeedPreset {
     Safe,
 }
 
+impl SpeedPreset {
+    /// Returns the `SpeedProfile` for this preset.
+    #[allow(dead_code)]
+    pub const fn profile(self) -> SpeedProfile {
+        SpeedProfile::preset(self)
+    }
+
+    /// Returns exact millisecond timing estimates for this preset without duplicating constants.
+    #[allow(dead_code)]
+    pub const fn timing_ms(self) -> SpeedTimingMs {
+        self.profile().timing_ms()
+    }
+}
+
+/// Exact millisecond timing values derived from a `SpeedProfile` and Win32 UI settle constants,
+/// exposed for pre-run ETA estimation.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpeedTimingMs {
+    pub step_px: u32,
+    pub move_delay_ms: f64,
+    pub press_dwell_ms: f64,
+    pub step_dwell_ms: f64,
+    pub release_dwell_ms: f64,
+    pub click_dwell_ms: f64,
+    pub stroke_overhead_ms: f64,
+    pub stroke_step_ms: f64,
+    pub ui_settle_ms: f64,
+    pub ui_click_ms: f64,
+    pub slider_set_ms: f64,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SpeedProfile {
     pub step_px: u32,
@@ -128,6 +169,24 @@ pub struct SpeedProfile {
     pub step_dwell: Duration,
     pub release_dwell: Duration,
     pub click_dwell: Duration,
+}
+
+const fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+const fn clamp_u32(v: u32, lo: u32, hi: u32) -> u32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+const fn max_duration(a: Duration, b: Duration) -> Duration {
+    if a.as_nanos() > b.as_nanos() { a } else { b }
 }
 
 impl SpeedProfile {
@@ -186,6 +245,85 @@ impl SpeedProfile {
                 release_dwell: clamped,
                 click_dwell: clamped,
             }
+        }
+    }
+
+    /// Returns the hardened slider-drag timing profile shared by `drag_slider` and ETA estimation.
+    pub const fn slider_profile(self) -> Self {
+        Self {
+            step_px: clamp_u32(self.step_px, SLIDER_MIN_STEP_PX, SLIDER_MAX_STEP_PX),
+            move_delay: max_duration(self.move_delay, SLIDER_MIN_MOVE_DELAY),
+            press_dwell: max_duration(self.press_dwell, SLIDER_MIN_PRESS_DWELL),
+            step_dwell: max_duration(self.step_dwell, SLIDER_MIN_STEP_DWELL),
+            release_dwell: max_duration(self.release_dwell, SLIDER_MIN_RELEASE_DWELL),
+            click_dwell: max_duration(self.click_dwell, SLIDER_MIN_CLICK_DWELL),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub const fn move_delay_ms(self) -> u64 {
+        self.move_delay.as_millis() as u64
+    }
+
+    #[allow(dead_code)]
+    pub const fn press_dwell_ms(self) -> u64 {
+        self.press_dwell.as_millis() as u64
+    }
+
+    #[allow(dead_code)]
+    pub const fn step_dwell_ms(self) -> u64 {
+        self.step_dwell.as_millis() as u64
+    }
+
+    #[allow(dead_code)]
+    pub const fn release_dwell_ms(self) -> u64 {
+        self.release_dwell.as_millis() as u64
+    }
+
+    #[allow(dead_code)]
+    pub const fn click_dwell_ms(self) -> u64 {
+        self.click_dwell.as_millis() as u64
+    }
+
+    /// Total dwell duration in milliseconds for one `click_ui` call.
+    pub const fn ui_click_ms(self) -> u64 {
+        (UI_HOVER_SETTLE.as_millis() + UI_CLICK_HOLD.as_millis() + UI_POST_CLICK_SETTLE.as_millis())
+            as u64
+    }
+
+    /// Estimated duration in milliseconds for one `drag_slider` adjustment.
+    pub const fn slider_set_ms(self) -> u64 {
+        let sp = self.slider_profile();
+        let step_px = max_u64(sp.step_px as u64, 1);
+        let steps = ESTIMATED_SLIDER_SPAN_PX.div_ceil(step_px);
+        let step_wait = max_u64(sp.step_dwell_ms(), sp.move_delay_ms());
+        sp.move_delay_ms()
+            + sp.press_dwell_ms()
+            + steps.saturating_sub(1) * step_wait
+            + sp.release_dwell_ms()
+            + UI_POST_CLICK_SETTLE.as_millis() as u64
+    }
+
+    /// Returns a millisecond breakdown derived directly from this profile's durations and UI constants.
+    pub const fn timing_ms(self) -> SpeedTimingMs {
+        let move_delay_ms = self.move_delay_ms() as f64;
+        let press_dwell_ms = self.press_dwell_ms() as f64;
+        let step_dwell_ms = self.step_dwell_ms() as f64;
+        let release_dwell_ms = self.release_dwell_ms() as f64;
+        let click_dwell_ms = self.click_dwell_ms() as f64;
+        let stroke_step_ms = max_u64(self.step_dwell_ms(), self.move_delay_ms()) as f64;
+        SpeedTimingMs {
+            step_px: self.step_px,
+            move_delay_ms,
+            press_dwell_ms,
+            step_dwell_ms,
+            release_dwell_ms,
+            click_dwell_ms,
+            stroke_overhead_ms: move_delay_ms + press_dwell_ms + release_dwell_ms,
+            stroke_step_ms,
+            ui_settle_ms: UI_POST_CLICK_SETTLE.as_millis() as f64,
+            ui_click_ms: self.ui_click_ms() as f64,
+            slider_set_ms: self.slider_set_ms() as f64,
         }
     }
 }
@@ -252,6 +390,19 @@ const INITIAL_SETTLE_WAIT: Duration = Duration::from_millis(20);
 const UI_HOVER_SETTLE: Duration = Duration::from_millis(25);
 const UI_CLICK_HOLD: Duration = Duration::from_millis(55);
 const UI_POST_CLICK_SETTLE: Duration = Duration::from_millis(40);
+const SLIDER_MIN_STEP_PX: u32 = 4;
+const SLIDER_MAX_STEP_PX: u32 = 16;
+const SLIDER_MIN_MOVE_DELAY: Duration = Duration::from_millis(2);
+const SLIDER_MIN_PRESS_DWELL: Duration = Duration::from_millis(25);
+const SLIDER_MIN_STEP_DWELL: Duration = Duration::from_millis(4);
+const SLIDER_MIN_RELEASE_DWELL: Duration = Duration::from_millis(25);
+const SLIDER_MIN_CLICK_DWELL: Duration = Duration::from_millis(30);
+const ESTIMATED_SLIDER_SPAN_PX: u64 = 150;
+const ROTATION_MIN_STEPS: usize = 18;
+const ROTATION_MAX_STEPS: usize = 24;
+const ROTATION_MIN_PRESS_DWELL: Duration = Duration::from_millis(16);
+const ROTATION_MIN_STEP_DWELL: Duration = Duration::from_millis(4);
+const ROTATION_MIN_RELEASE_DWELL: Duration = Duration::from_millis(16);
 const CATCHUP_WAIT: Duration = Duration::from_millis(6);
 #[allow(dead_code)]
 const MAX_FRAME: Duration = Duration::from_millis(100);
@@ -617,11 +768,11 @@ impl DesktopTarget {
         wait_precise(profile.move_delay, || {
             pacing.check_near(point, point, false)
         })?;
-        let button = LeftButton::press()?;
+        let button = MouseHold::left()?;
         let result = wait_precise(profile.click_dwell, || {
             pacing.check_near(point, point, true)
         });
-        release_button(result, button)
+        release_mouse_hold(result, button)
     }
 
     /// Clicks a target UI element (palette swatch or tool button) with Unity/game-safe timing:
@@ -646,9 +797,9 @@ impl DesktopTarget {
         pacing.check(false)?;
         pacing.move_and_settle(desktop, point, false, INITIAL_SETTLE_WAIT)?;
         wait_precise(UI_HOVER_SETTLE, || pacing.check_near(point, point, false))?;
-        let button = LeftButton::press()?;
+        let button = MouseHold::left()?;
         let hold = wait_precise(UI_CLICK_HOLD, || pacing.check_near(point, point, true));
-        release_button(hold, button)?;
+        release_mouse_hold(hold, button)?;
         wait_precise(UI_POST_CLICK_SETTLE, || {
             pacing.check_near(point, point, false)
         })
@@ -679,7 +830,7 @@ impl DesktopTarget {
         pacing.move_and_settle(desktop, from, false, INITIAL_SETTLE_WAIT)?;
         wait_precise(profile.move_delay, || pacing.check_near(from, from, false))?;
 
-        let button = LeftButton::press()?;
+        let button = MouseHold::left()?;
         let draw = (|| {
             wait_precise(profile.press_dwell, || pacing.check_near(from, from, true))?;
             let step_px = u64::from(profile.step_px.max(1));
@@ -716,7 +867,7 @@ impl DesktopTarget {
             }
             Ok(())
         })();
-        release_button(draw, button)
+        release_mouse_hold(draw, button)
     }
 
     /// Drags a UI slider smoothly from `from` to `to` with reliable press/release dwells.
@@ -728,20 +879,122 @@ impl DesktopTarget {
         profile: SpeedProfile,
         stop: &AtomicBool,
     ) -> Result<(), String> {
-        let slider_profile = SpeedProfile {
-            step_px: profile.step_px.clamp(4, 16),
-            move_delay: profile.move_delay.max(Duration::from_millis(2)),
-            press_dwell: profile.press_dwell.max(Duration::from_millis(25)),
-            step_dwell: profile.step_dwell.max(Duration::from_millis(4)),
-            release_dwell: profile.release_dwell.max(Duration::from_millis(25)),
-            click_dwell: profile.click_dwell.max(Duration::from_millis(30)),
-        };
-        self.drag_with_profile(geometry, from, to, slider_profile, stop)?;
+        self.drag_with_profile(geometry, from, to, profile.slider_profile(), stop)?;
         let pacing = Pacing {
             root: self.0.root.hwnd(),
             stop,
         };
         wait_precise(UI_POST_CLICK_SETTLE, || pacing.check_near(to, to, false))
+    }
+
+    /// Smoothly rotates a 3D viewport (e.g. Rust Tattoo Chair turntable) by dragging horizontally
+    /// from `start_client` by `dx_px` client pixels over ~18-24 steps using right or left button.
+    /// Returns `Ok(true)` if completed, `Ok(false)` if stopped via `stop` or zero delta.
+    #[allow(dead_code)]
+    pub fn rotate_viewport(
+        &self,
+        geometry: Geometry,
+        start_client: [f32; 2],
+        dx_px: f32,
+        right_button: bool,
+        speed: SpeedProfile,
+        stop: &AtomicBool,
+    ) -> Result<bool, String> {
+        if stop.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let Some(plan) = plan_viewport_rotation(geometry, start_client, dx_px)? else {
+            return Ok(false);
+        };
+        let _dpi = DpiScope::physical()?;
+        let pacing = Pacing {
+            root: self.0.root.hwnd(),
+            stop,
+        };
+        self.check_ready(geometry, false)?;
+        let desktop = VirtualScreen::read()?;
+        if let Err(err) = pacing.move_and_settle(desktop, plan.start, false, INITIAL_SETTLE_WAIT) {
+            return cancel_or_err(stop, err);
+        }
+        if let Err(err) = wait_precise(speed.move_delay.max(UI_HOVER_SETTLE), || {
+            pacing.check_near(plan.start, plan.start, false)
+        }) {
+            return cancel_or_err(stop, err);
+        }
+
+        let held_kind = if right_button {
+            HeldButton::Right
+        } else {
+            HeldButton::Left
+        };
+        let button = MouseHold::press(right_button)?;
+        let press_dwell = speed.press_dwell.max(ROTATION_MIN_PRESS_DWELL);
+        let step_dwell = speed
+            .step_dwell
+            .max(speed.move_delay)
+            .max(ROTATION_MIN_STEP_DWELL);
+        let release_dwell = speed.release_dwell.max(ROTATION_MIN_RELEASE_DWELL);
+
+        let drag_result = (|| {
+            wait_precise(press_dwell, || {
+                pacing.check_near_with(plan.start, plan.start, held_kind)
+            })?;
+            let mut prev_prev = plan.start;
+            let mut prev = plan.start;
+            for step in 1..=plan.steps {
+                let point = rotation_step_point(plan.start, plan.end, step, plan.steps);
+                pacing.ensure_on_track_with(prev_prev, prev, held_kind)?;
+                if point != prev {
+                    pacing.send_move(desktop, point)?;
+                }
+                if step == plan.steps {
+                    pacing.ensure_on_track_with(prev, point, held_kind)?;
+                    wait_precise(release_dwell, || {
+                        pacing.check_near_with(prev, point, held_kind)
+                    })?;
+                } else {
+                    wait_precise(step_dwell, || {
+                        pacing.check_near_with(prev, point, held_kind)
+                    })?;
+                    prev_prev = prev;
+                    prev = point;
+                }
+            }
+            Ok(())
+        })();
+
+        match release_mouse_hold(drag_result, button) {
+            Ok(()) => {}
+            Err(err) => return cancel_or_err(stop, err),
+        }
+        if let Err(err) = wait_precise(UI_POST_CLICK_SETTLE, || {
+            pacing.check_near(plan.end, plan.end, false)
+        }) {
+            return cancel_or_err(stop, err);
+        }
+        Ok(!stop.load(Ordering::Acquire))
+    }
+
+    /// Clicks a client-space UI button (e.g. top-left `↺ ✛ ↻` viewport controls or Bucket tool)
+    /// using `click_ui`. Returns `Ok(true)` if clicked, `Ok(false)` if stopped via `stop`.
+    #[allow(dead_code)]
+    pub fn reset_viewport_or_click(
+        &self,
+        geometry: Geometry,
+        point_client: [f32; 2],
+        stop: &AtomicBool,
+    ) -> Result<bool, String> {
+        if stop.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        if !point_client[0].is_finite() || !point_client[1].is_finite() {
+            return Err("UI control point must be finite.".into());
+        }
+        let point = geometry.client_to_screen(point_client);
+        match self.click_ui(geometry, point, stop) {
+            Ok(()) => Ok(!stop.load(Ordering::Acquire)),
+            Err(err) => cancel_or_err(stop, err),
+        }
     }
 
     /// Sets a continuous horizontal/linear slider (`track_start` .. `track_end`) to `ratio` in `0.0..=1.0`.
@@ -867,7 +1120,7 @@ impl DesktopTarget {
     }
 }
 
-fn release_button(result: Result<(), String>, button: LeftButton) -> Result<(), String> {
+fn release_mouse_hold(result: Result<(), String>, button: MouseHold) -> Result<(), String> {
     match (result, button.release()) {
         (res, Ok(())) => res,
         (Ok(()), Err(release)) => Err(format!(
@@ -876,6 +1129,14 @@ fn release_button(result: Result<(), String>, button: LeftButton) -> Result<(), 
         (Err(error), Err(release)) => Err(format!(
             "{error} Could not release the Windows mouse button: {release}"
         )),
+    }
+}
+
+fn cancel_or_err(stop: &AtomicBool, err: String) -> Result<bool, String> {
+    if stop.load(Ordering::Acquire) {
+        Ok(false)
+    } else {
+        Err(err)
     }
 }
 
@@ -928,6 +1189,19 @@ impl VirtualScreen {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum HeldButton {
+    None,
+    Left,
+    Right,
+}
+
+impl HeldButton {
+    const fn from_left_pressed(pressed: bool) -> Self {
+        if pressed { Self::Left } else { Self::None }
+    }
+}
+
 struct Pacing<'a> {
     root: HWND,
     stop: &'a AtomicBool,
@@ -935,13 +1209,17 @@ struct Pacing<'a> {
 
 impl Pacing<'_> {
     fn check(&self, pressed: bool) -> Result<(), String> {
+        self.check_with(HeldButton::from_left_pressed(pressed))
+    }
+
+    fn check_with(&self, held: HeldButton) -> Result<(), String> {
         if self.stop.load(Ordering::Acquire) {
             return Err("External drawing was stopped.".into());
         }
         if root_ancestor(foreground()) != self.root {
             return Err(FOREGROUND.into());
         }
-        if mouse_buttons_down(pressed)
+        if mouse_buttons_down_with(held)
             || [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
                 .into_iter()
                 .any(key_down)
@@ -952,7 +1230,11 @@ impl Pacing<'_> {
     }
 
     fn check_near(&self, seg_a: Point, seg_b: Point, pressed: bool) -> Result<(), String> {
-        self.check(pressed)?;
+        self.check_near_with(seg_a, seg_b, HeldButton::from_left_pressed(pressed))
+    }
+
+    fn check_near_with(&self, seg_a: Point, seg_b: Point, held: HeldButton) -> Result<(), String> {
+        self.check_with(held)?;
         let cursor = physical_cursor()?;
         if !cursor_on_segment(cursor, seg_a, seg_b, USER_OVERRIDE_TOLERANCE_PX) {
             return Err(POINTER_MOVED.into());
@@ -997,7 +1279,16 @@ impl Pacing<'_> {
     }
 
     fn ensure_on_track(&self, prev_prev: Point, prev: Point, pressed: bool) -> Result<(), String> {
-        self.check(pressed)?;
+        self.ensure_on_track_with(prev_prev, prev, HeldButton::from_left_pressed(pressed))
+    }
+
+    fn ensure_on_track_with(
+        &self,
+        prev_prev: Point,
+        prev: Point,
+        held: HeldButton,
+    ) -> Result<(), String> {
+        self.check_with(held)?;
         let cursor = physical_cursor()?;
         if cursor_within(cursor, prev, USER_OVERRIDE_TOLERANCE_PX) {
             return Ok(());
@@ -1007,7 +1298,7 @@ impl Pacing<'_> {
         }
         let deadline = Instant::now() + CATCHUP_WAIT;
         loop {
-            self.check(pressed)?;
+            self.check_with(held)?;
             let cursor = physical_cursor()?;
             if cursor_within(cursor, prev, USER_OVERRIDE_TOLERANCE_PX) {
                 return Ok(());
@@ -1086,24 +1377,100 @@ fn slider_point(start: Point, end: Point, ratio: f32) -> Point {
     })
 }
 
-struct LeftButton(bool);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RotationPlan {
+    start: Point,
+    end: Point,
+    steps: usize,
+}
 
-impl LeftButton {
-    fn press() -> Result<Self, String> {
-        send_mouse(MOUSEEVENTF_LEFTDOWN, [0; 2])?;
-        Ok(Self(true))
+fn viewport_rotation_steps(delta_px: usize) -> usize {
+    if delta_px == 0 {
+        return 0;
+    }
+    delta_px.min((delta_px / 10).clamp(ROTATION_MIN_STEPS, ROTATION_MAX_STEPS))
+}
+
+fn plan_viewport_rotation(
+    geometry: Geometry,
+    start_client: [f32; 2],
+    dx_px: f32,
+) -> Result<Option<RotationPlan>, String> {
+    if geometry.size[0] == 0 || geometry.size[1] == 0 {
+        return Err("Target client area is empty.".into());
+    }
+    if !start_client[0].is_finite() || !start_client[1].is_finite() || !dx_px.is_finite() {
+        return Err("Viewport rotation coordinates must be finite.".into());
+    }
+    let start = geometry.client_to_screen(start_client);
+    if !geometry.contains(start) {
+        return Err("Viewport rotation start point is outside the calibrated client area.".into());
+    }
+    let max_x = (geometry.size[0] - 1) as f32;
+    let max_y = (geometry.size[1] - 1) as f32;
+    let end_client = [
+        (start_client[0] + dx_px).clamp(0.0, max_x),
+        start_client[1].clamp(0.0, max_y),
+    ];
+    let end = geometry.client_to_screen(end_client);
+    let delta = (end[0] - start[0]).unsigned_abs() as usize;
+    if delta == 0 {
+        return Ok(None);
+    }
+    Ok(Some(RotationPlan {
+        start,
+        end,
+        steps: viewport_rotation_steps(delta),
+    }))
+}
+
+fn rotation_step_point(start: Point, end: Point, step: usize, steps: usize) -> Point {
+    if steps == 0 {
+        return start;
+    }
+    let step = step.min(steps) as i64;
+    let total = steps as i64;
+    let dx = i64::from(end[0]) - i64::from(start[0]);
+    let dy = i64::from(end[1]) - i64::from(start[1]);
+    [
+        (i64::from(start[0]) + (dx * step + (total / 2) * dx.signum()) / total) as i32,
+        (i64::from(start[1]) + (dy * step + (total / 2) * dy.signum()) / total) as i32,
+    ]
+}
+
+struct MouseHold {
+    active: bool,
+    up_flag: MOUSE_EVENT_FLAGS,
+}
+
+impl MouseHold {
+    fn left() -> Result<Self, String> {
+        Self::press(false)
+    }
+
+    fn press(right_button: bool) -> Result<Self, String> {
+        let (down_flag, up_flag) = if right_button {
+            (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
+        } else {
+            (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
+        };
+        send_mouse(down_flag, [0; 2])?;
+        Ok(Self {
+            active: true,
+            up_flag,
+        })
     }
 
     fn release(mut self) -> Result<(), String> {
-        self.0 = false;
-        send_mouse(MOUSEEVENTF_LEFTUP, [0; 2])
+        self.active = false;
+        send_mouse(self.up_flag, [0; 2])
     }
 }
 
-impl Drop for LeftButton {
+impl Drop for MouseHold {
     fn drop(&mut self) {
-        if self.0 {
-            let _ = send_mouse(MOUSEEVENTF_LEFTUP, [0; 2]);
+        if self.active {
+            let _ = send_mouse(self.up_flag, [0; 2]);
         }
     }
 }
@@ -1544,8 +1911,13 @@ fn physical_cursor() -> Result<Point, String> {
 }
 
 fn mouse_buttons_down(own_left_down: bool) -> bool {
-    (!own_left_down && key_down(VK_LBUTTON))
-        || [VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+    mouse_buttons_down_with(HeldButton::from_left_pressed(own_left_down))
+}
+
+fn mouse_buttons_down_with(held: HeldButton) -> bool {
+    (held != HeldButton::Left && key_down(VK_LBUTTON))
+        || (held != HeldButton::Right && key_down(VK_RBUTTON))
+        || [VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
             .into_iter()
             .any(key_down)
 }
@@ -1835,5 +2207,145 @@ mod tests {
             assert!(candidate.size[0] >= MIN_PICKER_WIDTH as u32);
             assert!(candidate.size[1] >= MIN_PICKER_HEIGHT as u32);
         }
+    }
+
+    #[test]
+    fn geometry_client_to_screen_handles_multi_monitor_origins() {
+        let geo = Geometry {
+            origin: [-1920, 120],
+            size: [1920, 1080],
+            dpi: 96,
+        };
+        assert_eq!(geo.client_to_screen([0.0, 0.0]), [-1920, 120]);
+        assert_eq!(geo.client_to_screen([100.4, 50.6]), [-1820, 171]);
+    }
+
+    #[test]
+    fn viewport_rotation_plan_clamps_steps_and_bounds() {
+        let geo = Geometry {
+            origin: [100, 50],
+            size: [1280, 720],
+            dpi: 96,
+        };
+
+        let normal = plan_viewport_rotation(geo, [600.0, 360.0], 210.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(normal.start, [700, 410]);
+        assert_eq!(normal.end, [910, 410]);
+        assert_eq!(normal.steps, 21);
+        assert!((ROTATION_MIN_STEPS..=ROTATION_MAX_STEPS).contains(&normal.steps));
+
+        let clamped_right = plan_viewport_rotation(geo, [1100.0, 360.0], 800.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(clamped_right.end, [100 + 1279, 410]);
+        assert_eq!(viewport_rotation_steps(1200), ROTATION_MAX_STEPS);
+
+        let clamped_left = plan_viewport_rotation(geo, [50.0, 360.0], -300.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(clamped_left.end, [100, 410]);
+        assert_eq!(clamped_left.steps, ROTATION_MIN_STEPS);
+
+        let tiny = plan_viewport_rotation(geo, [200.0, 360.0], 5.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tiny.steps, 5);
+
+        assert!(
+            plan_viewport_rotation(geo, [200.0, 360.0], 0.0)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            plan_viewport_rotation(geo, [0.0, 360.0], -40.0)
+                .unwrap()
+                .is_none()
+        );
+        assert!(plan_viewport_rotation(geo, [-10.0, 360.0], 50.0).is_err());
+        assert!(plan_viewport_rotation(geo, [f32::NAN, 360.0], 50.0).is_err());
+        assert!(plan_viewport_rotation(geo, [200.0, 360.0], f32::INFINITY).is_err());
+    }
+
+    #[test]
+    fn viewport_rotation_interpolation_hits_endpoints_monotonically() {
+        let start = [700, 410];
+        let end_pos = [910, 410];
+        let steps = 21;
+        let pts_pos: Vec<Point> = (0..=steps)
+            .map(|s| rotation_step_point(start, end_pos, s, steps))
+            .collect();
+        assert_eq!(pts_pos.first().copied(), Some(start));
+        assert_eq!(pts_pos.last().copied(), Some(end_pos));
+        assert!(
+            pts_pos
+                .windows(2)
+                .all(|w| w[1][0] >= w[0][0] && w[1][1] == 410)
+        );
+
+        let end_neg = [520, 410];
+        let steps_neg = 18;
+        let pts_neg: Vec<Point> = (0..=steps_neg)
+            .map(|s| rotation_step_point(start, end_neg, s, steps_neg))
+            .collect();
+        assert_eq!(pts_neg.first().copied(), Some(start));
+        assert_eq!(pts_neg.last().copied(), Some(end_neg));
+        assert!(
+            pts_neg
+                .windows(2)
+                .all(|w| w[1][0] <= w[0][0] && w[1][1] == 410)
+        );
+    }
+
+    #[test]
+    fn viewport_stop_cancellation_returns_ok_false_when_stopped() {
+        let stop = AtomicBool::new(true);
+        assert_eq!(cancel_or_err(&stop, "stopped".into()), Ok(false));
+        stop.store(false, Ordering::Release);
+        assert_eq!(
+            cancel_or_err(&stop, "focus lost".into()),
+            Err("focus lost".into())
+        );
+    }
+
+    #[test]
+    fn speed_preset_profile_and_timing_ms_match_constants() {
+        for preset in [
+            SpeedPreset::Turbo,
+            SpeedPreset::Fast,
+            SpeedPreset::Balanced,
+            SpeedPreset::Safe,
+        ] {
+            assert_eq!(preset.profile(), SpeedProfile::preset(preset));
+            let timing = preset.timing_ms();
+            let profile = preset.profile();
+            assert_eq!(timing.step_px, profile.step_px);
+            assert_eq!(timing.move_delay_ms, profile.move_delay.as_millis() as f64);
+            assert_eq!(
+                timing.press_dwell_ms,
+                profile.press_dwell.as_millis() as f64
+            );
+            assert_eq!(timing.step_dwell_ms, profile.step_dwell.as_millis() as f64);
+            assert_eq!(
+                timing.release_dwell_ms,
+                profile.release_dwell.as_millis() as f64
+            );
+            assert_eq!(
+                timing.click_dwell_ms,
+                profile.click_dwell.as_millis() as f64
+            );
+            assert_eq!(
+                timing.ui_click_ms,
+                (UI_HOVER_SETTLE + UI_CLICK_HOLD + UI_POST_CLICK_SETTLE).as_millis() as f64
+            );
+            assert!(timing.slider_set_ms > timing.ui_settle_ms);
+        }
+
+        let turbo = SpeedPreset::Turbo.timing_ms();
+        let safe = SpeedPreset::Safe.timing_ms();
+        assert!(turbo.stroke_overhead_ms < safe.stroke_overhead_ms);
+        assert!(turbo.stroke_step_ms < safe.stroke_step_ms);
+        assert!(turbo.slider_set_ms <= safe.slider_set_ms);
     }
 }
