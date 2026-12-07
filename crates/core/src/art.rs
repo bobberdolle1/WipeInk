@@ -1142,57 +1142,43 @@ fn oklab(rgb: [u8; 3]) -> Lab {
     ]
 }
 
+const NEUTRAL_CHROMA_LIMIT: f32 = 0.045;
+const CHROMA_AXIS_WEIGHT: f32 = 2.6;
+const NEUTRAL_PENALTY_WEIGHT: f32 = 6.0;
+
+fn oklab_match_distance(target: Lab, candidate: Lab) -> f32 {
+    let dl = target[0] - candidate[0];
+    let da = target[1] - candidate[1];
+    let db = target[2] - candidate[2];
+    let base = dl * dl + CHROMA_AXIS_WEIGHT * CHROMA_AXIS_WEIGHT * (da * da + db * db);
+    let c_target = target[1].hypot(target[2]);
+    if c_target < NEUTRAL_CHROMA_LIMIT {
+        let c_cand = candidate[1].hypot(candidate[2]);
+        let excess = (c_cand - c_target).max(0.0);
+        base + NEUTRAL_PENALTY_WEIGHT * excess * excess
+    } else {
+        base
+    }
+}
+
 struct PaletteNode {
     lab: Lab,
     index: usize,
 }
 
-const SEARCH_LEAF: usize = 12;
-
-fn prepare_index(nodes: &mut [PaletteNode], axis: usize) {
-    if nodes.len() <= SEARCH_LEAF {
-        return;
-    }
-    let median = nodes.len() / 2;
-    nodes.sort_unstable_by(|a, b| a.lab[axis].total_cmp(&b.lab[axis]));
-    let (low, high) = nodes.split_at_mut(median);
-    let next = (axis + 1) % 3;
-    prepare_index(low, next);
-    prepare_index(&mut high[1..], next);
-}
-
 fn nearest(nodes: &[PaletteNode], target: Lab) -> usize {
-    fn visit(nodes: &[PaletteNode], axis: usize, target: Lab, best: &mut (f32, usize)) {
-        let score = |node: &PaletteNode, best: &mut (f32, usize)| {
-            let [dl, da, db] = std::array::from_fn(|i| target[i] - node.lab[i]);
-            let distance = dl * dl + da * da + db * db;
+    fn visit_all(nodes: &[PaletteNode], target: Lab, best: &mut (f32, usize)) {
+        for node in nodes {
+            let distance = oklab_match_distance(target, node.lab);
             if (distance, node.index) < *best {
                 *best = (distance, node.index);
             }
-        };
-        if nodes.len() <= SEARCH_LEAF {
-            for node in nodes {
-                score(node, best);
-            }
-            return;
-        }
-        let (low, pivot_and_high) = nodes.split_at(nodes.len() / 2);
-        let (pivot, high) = pivot_and_high.split_first().expect("median exists");
-        score(pivot, best);
-        let delta = target[axis] - pivot.lab[axis];
-        let (close, far) = if delta < 0.0 {
-            (low, high)
-        } else {
-            (high, low)
-        };
-        let next = (axis + 1) % 3;
-        visit(close, next, target, best);
-        if delta * delta <= best.0 {
-            visit(far, next, target, best);
         }
     }
     let mut best = (f32::INFINITY, usize::MAX);
-    visit(nodes, 0, target, &mut best);
+    // Palette sizes are bounded by MAX_PALETTE_COLORS (<= 256), so a linear scan guarantees
+    // exact chroma-aware perceptual matches without KD-tree pruning artifacts.
+    visit_all(nodes, target, &mut best);
     best.1
 }
 
@@ -1210,13 +1196,12 @@ pub fn quantize(img: &RgbaImage, palette: &Palette, dither: bool) -> RgbaImage {
         return result;
     }
     let labs: Vec<_> = colors.iter().copied().map(oklab).collect();
-    let mut nodes: Vec<_> = labs
+    let nodes: Vec<_> = labs
         .iter()
         .copied()
         .enumerate()
         .map(|(index, lab)| PaletteNode { lab, index })
         .collect();
-    prepare_index(&mut nodes, 0);
     if dither {
         diffuse(&mut result, colors, &labs, &nodes);
     } else {

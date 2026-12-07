@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.4 (Chroma-Accurate Dark Quantization, Hard Brush Auto-Select & True 1.00 Slider Floor)
+
+- **Chroma-Faithful Dark & Neutral Matching (`art::quantize`)**: Fixed raw OKLab perceptual matching mapping near-black shadows (e.g. `[7, 10, 17]`) to saturated navy blue (`[20, 20, 52]`) and neutral greys to teal by adding chroma-axis weighting and a neutral-chroma guard so blacks stay true black and greys stay neutral grey.
+- **Auto-Select Solid Hard Brush (`⚪` Slot #3)**: Added `detect_hard_brush_tool` + **`⚪ Твёрдая кисть (#3)` / `⚪ Solid hard brush (#3)`** (enabled by default) so WipeInk switches away from Rust's blurry default Soft Airbrush (#2), making portraits and small text sharp with full 1-pass opacity.
+- **True `1.00` Slider Minimum Floor**: Reduced left-edge slider padding to `1.5 px` (`detect_brush_slider_above`) so `ratio = 0.0` reaches Rust's minimum brush size cleanly instead of stopping around `3.98`.
+
 ## 0.3.3 (Reliable Rust Brush Size Slider Detection & Drag Timing)
 
 - **Full-Width `РАЗМЕР` Slider Detection**: Fixed `detect_brush_slider` stopping early at the white `"8.00"` numeric readout overlay (`1852` instead of `1897` on 1080p), recovering the full track span and cleaner endpoint padding (`3..6 px` inset).

@@ -110,6 +110,7 @@ pub struct EditorLayoutDetection {
     pub slider: Option<BrushSliderDetection>,
     pub sign_canvas: Option<PixelRect>,
     pub bucket_tool: Option<PixelPoint>,
+    pub hard_brush_tool: Option<PixelPoint>,
     pub rotate_controls: Option<ViewportControls>,
 }
 
@@ -585,6 +586,7 @@ pub fn detect_editor_layout(image: &RgbaImage) -> Option<EditorLayoutDetection> 
     } else {
         None
     };
+    let hard_brush_tool = detect_hard_brush_tool(image, tool_search_x, slider_top);
     let rotate_controls = detect_rotate_controls(image, sidebar_x);
     Some(EditorLayoutDetection {
         editor_kind,
@@ -592,6 +594,7 @@ pub fn detect_editor_layout(image: &RgbaImage) -> Option<EditorLayoutDetection> 
         slider,
         sign_canvas,
         bucket_tool,
+        hard_brush_tool,
         rotate_controls,
     })
 }
@@ -2133,9 +2136,10 @@ fn detect_brush_slider_above(
         let bounds = PixelRect::new(left, top, track_right, bottom);
         let fill_bounds = PixelRect::new(left, top, right, bottom);
         let y_mid = top as f32 + bar_h as f32 * 0.5;
-        let pad = (bar_h as f32 * 0.30).clamp(3.0, 6.0);
-        let track_start = Point::new(left as f32 + pad, y_mid);
-        let track_end = Point::new((track_right as f32 - pad).max(track_start.x), y_mid);
+        let left_pad = 1.5_f32.min(track_w as f32 * 0.25);
+        let right_pad = (bar_h as f32 * 0.25).clamp(2.0, 4.0);
+        let track_start = Point::new(left as f32 + left_pad, y_mid);
+        let track_end = Point::new((track_right as f32 - right_pad).max(track_start.x), y_mid);
         let current_ratio = ((right - left) as f32 / track_w as f32).clamp(0.0, 1.0);
         let aspect = (track_w as f32 / bar_h as f32).min(20.0) / 20.0;
         let confidence = (0.65 * fill.min(1.0) + 0.35 * aspect).clamp(0.0, 1.0);
@@ -2700,6 +2704,79 @@ pub fn detect_bucket_tool(
         }
         if i > 12 {
             break;
+        }
+    }
+    None
+}
+
+/// Detects the Solid Hard Round Brush preset (`⚪`, slot #3 of 7 under `КИСТЬ`) immediately
+/// above the `РАЗМЕР` slider. Prevents Rust's default Soft Airbrush (#2) from blurring fine art.
+pub fn detect_hard_brush_tool(
+    image: &RgbaImage,
+    sidebar_x: u32,
+    slider_top: Option<u32>,
+) -> Option<PixelPoint> {
+    let (w, h) = image.dimensions();
+    let region_left = sidebar_x.min(w);
+    let band_bottom = slider_top.unwrap_or(h * 32 / 100).saturating_sub(4).min(h);
+    let band_top = band_bottom.saturating_sub((h / 10).max(28));
+    if w.saturating_sub(region_left) < 40 || band_bottom.saturating_sub(band_top) < 12 {
+        return None;
+    }
+    let region = PixelRect::new(region_left, band_top, w, band_bottom);
+    let mut mask = Mask {
+        bounds: region,
+        size: [region.width(), region.height()],
+        marked: vec![false; (region.width() * region.height()) as usize],
+    };
+    for y in 0..region.height() {
+        for x in 0..region.width() {
+            let p = image.get_pixel(region.left + x, region.top + y).0;
+            if p[3] >= MIN_ALPHA && p[0].max(p[1]).max(p[2]) >= 145 {
+                mask.marked[(y * region.width() + x) as usize] = true;
+            }
+        }
+    }
+    let min_side = (h / 110).max(6);
+    let max_side = (h / 12).max(64);
+    let mut icons: Vec<PixelRect> = collect_mask_components(&mask)
+        .into_iter()
+        .filter_map(|comp| {
+            let rect = mask_cells_to_screen_rect(
+                region,
+                mask.size,
+                [comp.x_min, comp.y_min, comp.x_max, comp.y_max],
+            );
+            let rw = rect.width();
+            let rh = rect.height();
+            if !(min_side..=max_side).contains(&rw) || !(min_side..=max_side).contains(&rh) {
+                return None;
+            }
+            let aspect = rw as f32 / rh as f32;
+            let bbox_cells = (comp.x_max - comp.x_min + 1) * (comp.y_max - comp.y_min + 1);
+            let fill = comp.cells.len() as f32 / bbox_cells.max(1) as f32;
+            ((0.50..=2.0).contains(&aspect) && fill >= 0.30).then_some(rect)
+        })
+        .collect();
+    icons.sort_by_key(|r| (r.top, r.left));
+
+    for anchor in &icons {
+        let ay = anchor.center().y;
+        let ah = anchor.height() as f32;
+        let aw = anchor.width() as f32;
+        let mut row: Vec<PixelRect> = icons
+            .iter()
+            .copied()
+            .filter(|c| (c.center().y - ay).abs() <= ah.max(12.0) * 0.75)
+            .collect();
+        row.sort_by_key(|r| r.left);
+        row.dedup_by(|a, b| (a.center().x - b.center().x).abs() < aw.max(12.0) * 0.65);
+        if (5..=7).contains(&row.len()) {
+            let slot3 = row[row.len() - 5].center();
+            return Some(PixelPoint::new(
+                slot3.x.round() as u32,
+                slot3.y.round() as u32,
+            ));
         }
     }
     None

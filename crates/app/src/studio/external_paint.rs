@@ -173,6 +173,12 @@ pub(super) struct CalibrationProfile {
     pub(super) rotate_right_button: bool,
     pub(super) record_timelapse: bool,
     pub(super) stretch_fill: bool,
+    #[serde(default = "default_true")]
+    pub(super) solid_hard_brush: bool,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 impl Default for CalibrationProfile {
@@ -202,6 +208,7 @@ impl Default for CalibrationProfile {
             rotate_right_button: true,
             record_timelapse: false,
             stretch_fill: false,
+            solid_hard_brush: true,
         }
     }
 }
@@ -384,6 +391,7 @@ pub(super) struct ExternalPaint {
     pub(super) detected_editor: Option<EditorKind>,
     pub(super) detected_sign_canvas: Option<PixelRect>,
     pub(super) bucket_tool: Option<PixelPoint>,
+    pub(super) hard_brush_tool: Option<PixelPoint>,
     pub(super) brush_slot1: Option<PixelPoint>,
     pub(super) rotate_controls: Option<ViewportControls>,
     pub(super) body_mask: Option<Mask>,
@@ -437,6 +445,7 @@ impl ExternalPaint {
             detected_editor: None,
             detected_sign_canvas: None,
             bucket_tool: None,
+            hard_brush_tool: None,
             brush_slot1: None,
             rotate_controls: None,
             body_mask: None,
@@ -796,6 +805,7 @@ impl ExternalPaint {
             self.detected_editor = Some(layout.editor_kind);
             self.detected_sign_canvas = layout.sign_canvas;
             self.bucket_tool = layout.bucket_tool;
+            self.hard_brush_tool = layout.hard_brush_tool;
             self.rotate_controls = layout.rotate_controls;
             let swatches = layout.palette.to_external_swatches(origin);
             self.profile.swatches = swatches.into_iter().map(SavedSwatch::from).collect();
@@ -855,6 +865,7 @@ impl ExternalPaint {
             self.detected_editor = None;
             self.detected_sign_canvas = None;
             self.bucket_tool = None;
+            self.hard_brush_tool = None;
             self.brush_slot1 = None;
             self.rotate_controls = None;
             if let Some(grid_det) = vision::detect_swatch_grid(&attached.capture, None) {
@@ -1543,6 +1554,9 @@ impl ExternalPaint {
         let bucket_tool = self
             .bucket_tool
             .map(|p| [origin[0] + p.x as i32, origin[1] + p.y as i32]);
+        let hard_brush_tool = self
+            .hard_brush_tool
+            .map(|p| [origin[0] + p.x as i32, origin[1] + p.y as i32]);
         let brush_slot1 = self
             .brush_slot1
             .map(|p| [origin[0] + p.x as i32, origin[1] + p.y as i32]);
@@ -1589,6 +1603,8 @@ impl ExternalPaint {
             verify_swatches: self.profile.verify_swatches,
             bucket_prefill: !is_touchup && self.profile.bucket_prefill && bucket_tool.is_some(),
             bucket_tool,
+            select_hard_brush: self.profile.solid_hard_brush && hard_brush_tool.is_some(),
+            hard_brush_tool,
             brush_slot1,
             record_timelapse: !is_touchup && self.profile.record_timelapse,
             artwork_sig,
@@ -1667,6 +1683,13 @@ impl ExternalPaint {
             verify_swatches: self.profile.verify_swatches,
             bucket_prefill: false,
             bucket_tool: None,
+            select_hard_brush: self.profile.solid_hard_brush && self.hard_brush_tool.is_some(),
+            hard_brush_tool: self.hard_brush_tool.map(|p| {
+                [
+                    geometry.origin[0] + p.x as i32,
+                    geometry.origin[1] + p.y as i32,
+                ]
+            }),
             brush_slot1: None,
             record_timelapse: self.profile.record_timelapse,
             artwork_sig: cp.artwork_sig,
@@ -2952,8 +2975,10 @@ impl Studio {
             let mut mural_rows = self.external_paint.profile.mural_rows.clamp(1, 3);
             let mut mural_tile = self.external_paint.profile.mural_tile;
             let mut bucket_prefill = self.external_paint.profile.bucket_prefill;
+            let mut solid_hard_brush = self.external_paint.profile.solid_hard_brush;
             let mut record_timelapse = self.external_paint.profile.record_timelapse;
             let has_bucket = self.external_paint.bucket_tool.is_some();
+            let has_hard_brush = self.external_paint.hard_brush_tool.is_some();
 
             ui.horizontal(|ui| {
                 ui.label(tr(lang, "Скорость:", "Speed:"));
@@ -3075,6 +3100,17 @@ impl Studio {
                 );
             });
             ui.horizontal_wrapped(|ui| {
+                if has_hard_brush {
+                    ui.checkbox(
+                        &mut solid_hard_brush,
+                        tr(lang, "⚪ Твёрдая кисть (#3)", "⚪ Solid hard brush (#3)"),
+                    )
+                    .on_hover_text(tr(
+                        lang,
+                        "Автоматически выбирает плотную круглую кисть вместо размытого аэрографа по умолчанию",
+                        "Auto-selects Rust's crisp solid round brush (#3) instead of the default soft airbrush",
+                    ));
+                }
                 if has_bucket {
                     ui.checkbox(
                         &mut bucket_prefill,
@@ -3110,6 +3146,10 @@ impl Studio {
                 self.external_paint.profile.mural_tile = mural_tile;
                 self.external_paint.tattoo_overlay_cache = None;
                 self.external_paint.mural_plan_cache = None;
+                *save_profile = true;
+            }
+            if solid_hard_brush != self.external_paint.profile.solid_hard_brush {
+                self.external_paint.profile.solid_hard_brush = solid_hard_brush;
                 *save_profile = true;
             }
             if bucket_prefill != self.external_paint.profile.bucket_prefill {

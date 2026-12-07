@@ -65,6 +65,8 @@ pub(super) struct Config {
     pub verify_swatches: bool,
     pub bucket_prefill: bool,
     pub bucket_tool: Option<Point>,
+    pub select_hard_brush: bool,
+    pub hard_brush_tool: Option<Point>,
     pub brush_slot1: Option<Point>,
     pub record_timelapse: bool,
     pub artwork_sig: u64,
@@ -181,7 +183,7 @@ fn run(
     commands: &mpsc::Receiver<Command>,
     output: &Mutex<Progress>,
 ) -> Result<(), String> {
-    let (prepared, mut execution, mut bucket_done) = if let Some(resume) =
+    let (prepared, mut execution, mut bucket_done, mut hard_brush_done) = if let Some(resume) =
         config.checkpoint_resume.take()
     {
         let prepared = Prepared {
@@ -192,7 +194,12 @@ fn run(
         };
         let mut exec = Execution::from_checkpoint(resume.plan, resume.cursor, resume.elapsed_ms);
         exec.set_min_delay(config.delay);
-        (prepared, exec, true)
+        (
+            prepared,
+            exec,
+            true,
+            !config.select_hard_brush || config.hard_brush_tool.is_none(),
+        )
     } else {
         let body_mask = config.body_mask.as_ref().map(|mask| BodyMask {
             mask,
@@ -219,7 +226,8 @@ fn run(
         let mut exec = Execution::new(Arc::clone(&prepared.plan));
         exec.set_min_delay(config.delay);
         let bucket_done = !config.bucket_prefill || config.bucket_tool.is_none();
-        (prepared, exec, bucket_done)
+        let hard_brush_done = !config.select_hard_brush || config.hard_brush_tool.is_none();
+        (prepared, exec, bucket_done, hard_brush_done)
     };
 
     let expected_target = Some(Arc::new(prepared.plan.preview().clone()));
@@ -322,7 +330,21 @@ fn run(
                 if config.record_timelapse && timelapse_frames.is_empty() {
                     capture_timelapse_frame(&config, &mut timelapse_frames);
                 }
-                if !bucket_done {
+                if !hard_brush_done {
+                    if let Some(pt) = config.hard_brush_tool {
+                        match config.target.click_ui(config.geometry, pt, stop) {
+                            Ok(()) => {
+                                hard_brush_done = true;
+                            }
+                            Err(reason) => {
+                                execution.interrupt(reason);
+                            }
+                        }
+                    } else {
+                        hard_brush_done = true;
+                    }
+                }
+                if execution.status().state == ExecutionState::Running && !bucket_done {
                     match run_bucket_prefill(&config, &prepared, stop) {
                         Ok(()) => {
                             bucket_done = true;
