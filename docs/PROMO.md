@@ -6,19 +6,23 @@ Ready-to-paste posts written in plain language for Steam, Reddit (`r/playrust`),
 
 ## 1. Steam / Reddit (English)
 
-**Title:** `Made a fast auto-painter for the Skin Deep tattoo chair (not a 1px dot clicker)`
+**Title:** `Made a fast CV auto-painter for Rust Skin Deep tattoos AND signs/murals (not a 1px dot clicker)`
 
 ```text
-Got tired of waiting forever for old sign clickers to poke tattoos dot-by-dot in the new Skin Deep update (or straight up missing color clicks at 35 fps), so I made a small standalone Windows tool in Rust.
+Got tired of waiting forever for old sign clickers to poke pixel-by-pixel in the Skin Deep update (or dropping color clicks at 35 fps), so I built a standalone Windows tool in Rust.
 
-Instead of clicking pixel-by-pixel, it captures the Rust tattoo screen in one click, auto-detects the 4x8 palette + Size slider, and drags the Size slider to fill big areas with a thick brush first before doing fine details. Also has a body mask toggle so ink stays on your character instead of spilling into the background, plus a quick touch-up scan for missed spots.
-
-You can drop any PNG/JPG/SVG or clipboard screenshot, drag/resize it directly over the character preview (Torso, Full Body, Head, Shoulder, or 2x2/3x3 patterns + seamless Forest/Winter/Desert/Urban full-body camo), and hit Start (Ctrl+Shift+F9, Esc or moving the mouse stops it immediately).
+Just pushed v0.3.0. What it does now:
+- Auto-detects the Tattoo Chair (4x8, 32 colors) AND Wooden/Metal/Neon Signs (4x16, 64 colors) in one click, snapping the canvas box onto the sign or character silhouette automatically
+- Multi-brush strokes + TSP routing (thick brush for big fills, thin brush for details, optional Bucket pre-fill) with body mask toggle so ink doesn't spill off the body
+- Built-in Mural Grid (2x1 up to 3x3) to split large art across adjacent signs edge-to-edge
+- Built-in Text & Clan Tag generator (outlined lettering right inside the app)
+- Character rotation buttons (-90 / 180 / +90) for back/side tattoos + seamless Forest/Winter/Desert/Urban full-body camo presets
+- Checkpoint/Resume if interrupted, accurate pre-start ETA, optional Timelapse GIF export, and post-paint touch-up scan
 
 No Python or setup needed, single portable .exe:
 https://github.com/bobberdolle1/WipeInk/releases/latest
 
-Open source (MIT), if it works well for you a star on GitHub helps a lot:
+Open source (MIT), if it helps a star on GitHub is appreciated:
 https://github.com/bobberdolle1/WipeInk
 ```
 
@@ -27,16 +31,18 @@ https://github.com/bobberdolle1/WipeInk
 ## 2. Discord / Telegram / VK (Русский)
 
 ```text
-Сделал нормальную рисовалку под новый тату-редактор в Rust (Skin Deep), а не очередной кликер «по точечке».
+Сделал авто-рисовалку под тату Skin Deep и картины/таблички в Rust, а не очередной кликер "по точечке".
 
-Что умеет:
-- В 1 клик снимает окно Rust, сам находит 32 цвета, ползунок размера кисти и силуэт персонажа
-- Заливает крупные куски толстой кистью (сам двигает ползунок РАЗМЕР), потом тонкой добивает детали по короткому маршруту
-- Маска тела (краска не летит в пустоту вокруг рук), зоны Торс / Фулл-бади / Лицо / Плечо и паттерны 2x2 / 3x3
-- Встроенный бесшовный камуфляж (лес, зима, пустыня, ночь) для фулл-бади набивки + готовые эскизы (воровские звёзды, купола, паутина, кинжал и роза)
-- Двигаешь эскиз прямо поверх скриншота перса и сразу видишь превью в реальных 32 цветах игры
-- Один .exe без питона и установок, интерфейс RU/EN
+Вышла версия v0.3.0:
+- В 1 клик снимает окно Rust и сам понимает, что открыто: Тату-кресло (32 цвета) или Картина / Табличка / Неон (64 цвета)
+- Находит ползунок РАЗМЕР и сам подгоняет рамку под табличку или силуэт персонажа (для табличек маска тела выключается сама)
+- Красит толстой кистью крупные куски, а потом тонкой добивает детали по короткому TSP-маршруту
+- Нарезка муралов (2x1, 2x2, 3x2, 3x3) стык в стык для нескольких табличек подряд
+- Встроенный генератор надписей и клан-тегов (латиница + кириллица с обводкой) прямо в эскизе
+- Поворот персонажа (-90 / 180 / +90 / Сброс) прямо из программы для спины и боков + бесшовный камуфляж (лес, зима, пустыня, ночь)
+- Чекпоинт с продолжением если сбилось, точный ETA до старта и опциональная запись таймлапса в GIF
 
+Один .exe без питона и установок, интерфейс RU/EN:
 Скачать exe: https://github.com/bobberdolle1/WipeInk/releases/latest
 Исходники (MIT, если зашло, закиньте звезду на гитхаб): https://github.com/bobberdolle1/WipeInk
 ```
