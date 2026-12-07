@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1 (Sign Editor 1080p 64-Color Detection, Aspect Resize & Standalone Text Fix)
+
+- **Fixed 1080p Sign Editor Palette Detection (`4x16`, 64 swatches)**: Added a dedicated right-sidebar ROI + horizontal-contrast band detector (`x >= 74%`, `y = 32%..93%`) so dark brown/olive upper rows (rows 0..6) of Rust's `4x16` palette are no longer dropped, avoiding the `★` quick-favorites strip and detecting all 64 swatches, the rectangular sign canvas, and top-left `↺ ✛ ↻` viewport controls reliably at `1920x1080`.
+- **Fixed Box Resize & Auto Sign Fit**: Updated corner and edge resize handles (`apply_rect_drag`) so vertical and horizontal drags resize smoothly without stalling or breaking aspect ratio, auto-unlocked aspect ratio on `SignEditor` detection, disabled stale mannequin `600x800` shrinkage on signs, and added a 1-click **`🖼 По табличке` / `Fit Sign`** snap button.
+- **Fixed Text Studio Sketch Creation**: **`✨ Сделать эскизом` / `Make Text Sketch`** now cleanly replaces the workspace as a standalone full-resolution text sketch (preserving `Ctrl+Z` undo) instead of stacking onto an existing mannequin layer, with a secondary **`➕ Добавить слоем`** button for multi-layer compositions.
+
 ## 0.3.0 (Sign/Art/Neon Auto-Detection, Murals, Text Studio, Rotation, Checkpoint & Timelapse)
 
 - **Auto-Detected Sign / Art / Neon Studio (`4x16`, 64 colors)**: Automatically distinguishes Rust's Tattoo Chair (`4x8`, 32 colors) from Sign / Painting / Neon Editors (`4x16`, 64 tightly packed swatches), isolates the rectangular sign canvas, disables body silhouette masking for signs, and adds optional Bucket pre-fill when detected.

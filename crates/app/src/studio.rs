@@ -430,6 +430,45 @@ impl Studio {
         }
     }
 
+    pub(super) fn set_standalone_sketch(
+        &mut self,
+        name: String,
+        image: RgbaImage,
+        style: art::Style,
+    ) {
+        self.checkpoint();
+        let mut next = Project::default();
+        next.title.clone_from(&name);
+        next.palette = self.project.palette.clone();
+        next.view = self.project.view;
+        next.quality = self.project.quality;
+        next.custom_radius = self.project.custom_radius;
+        next.dither = self.project.dither;
+        next.assets.push(Asset {
+            name,
+            image: Arc::new(image),
+        });
+        next.layers.push(Layer {
+            asset: 0,
+            settings: art::Adjustments {
+                style,
+                ..Default::default()
+            },
+            placement: body::Placement::default(),
+        });
+        self.project = next;
+        self.selected = 0;
+        self.body_target = false;
+        self.textures = Textures::default();
+        self.page = Page::Designer;
+        self.changed();
+        self.tell(tr(
+            self.prefs.lang,
+            "Текстовый эскиз готов: можно перейти в «Нанесение».",
+            "Text sketch ready: continue to Paint.",
+        ));
+    }
+
     fn add_art(&mut self, name: String, image: RgbaImage, style: art::Style) {
         let total: u64 = self
             .project
@@ -754,6 +793,13 @@ impl Studio {
         }
         #[cfg(windows)]
         {
+            if self.external_paint.detected_editor
+                == Some(wipeink_core::vision::EditorKind::SignEditor)
+                && self.body_target
+            {
+                self.body_target = false;
+                self.request_render();
+            }
             if self.external_paint.swatches_dirty_for_palette {
                 self.external_paint.swatches_dirty_for_palette = false;
                 if matches!(

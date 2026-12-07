@@ -380,6 +380,7 @@ pub(super) struct ExternalPaint {
     pub(super) profile: CalibrationProfile,
     pub(super) attached: Option<AttachedTarget>,
     pub(super) detected_editor: Option<EditorKind>,
+    pub(super) detected_sign_canvas: Option<PixelRect>,
     pub(super) bucket_tool: Option<PixelPoint>,
     pub(super) brush_slot1: Option<PixelPoint>,
     pub(super) rotate_controls: Option<ViewportControls>,
@@ -432,6 +433,7 @@ impl ExternalPaint {
             profile: CalibrationProfile::load(),
             attached: None,
             detected_editor: None,
+            detected_sign_canvas: None,
             bucket_tool: None,
             brush_slot1: None,
             rotate_controls: None,
@@ -790,6 +792,7 @@ impl ExternalPaint {
         let detected_slider = if let Some(layout) = vision::detect_editor_layout(&attached.capture)
         {
             self.detected_editor = Some(layout.editor_kind);
+            self.detected_sign_canvas = layout.sign_canvas;
             self.bucket_tool = layout.bucket_tool;
             self.rotate_controls = layout.rotate_controls;
             let swatches = layout.palette.to_external_swatches(origin);
@@ -822,6 +825,7 @@ impl ExternalPaint {
                 }
                 if prev_editor != Some(EditorKind::SignEditor) {
                     self.profile.body_mask = false;
+                    self.aspect_lock = false;
                     self.body_mask = None;
                     self.body_mask_tex = None;
                 }
@@ -847,6 +851,7 @@ impl ExternalPaint {
                 .or_else(|| vision::detect_brush_slider(&attached.capture))
         } else {
             self.detected_editor = None;
+            self.detected_sign_canvas = None;
             self.bucket_tool = None;
             self.brush_slot1 = None;
             self.rotate_controls = None;
@@ -2142,6 +2147,33 @@ impl Studio {
             // Top preview toolbar: zone presets + overlay controls
             ui.horizontal_wrapped(|ui| {
                 let has_attach = session.attached.is_some();
+                if let (Some(rect), Some(attached)) =
+                    (session.detected_sign_canvas, session.attached.as_ref())
+                    && ui
+                        .button(tr(lang, "🖼 По табличке", "🖼 Fit Sign"))
+                        .on_hover_text(tr(
+                            lang,
+                            "Подогнать рамку точно под найденную табличку / холст",
+                            "Snap painting box to detected sign canvas",
+                        ))
+                        .clicked()
+                {
+                    let origin = attached.geometry.origin;
+                    session.profile.corners = [
+                        Some([origin[0] + rect.left as i32, origin[1] + rect.top as i32]),
+                        Some([
+                            origin[0] + (rect.right as i32 - 1).max(rect.left as i32 + 16),
+                            origin[1] + (rect.bottom as i32 - 1).max(rect.top as i32 + 16),
+                        ]),
+                    ];
+                    if session.aspect_lock
+                        && let Some(aspect) = art_aspect
+                    {
+                        session.fit_canvas_to_aspect(aspect);
+                    }
+                    *save_profile = true;
+                    *refresh_mask = true;
+                }
                 for (zone, label_ru, label_en, tip_ru, tip_en) in [
                     (
                         BodyZone::Torso,
@@ -3441,105 +3473,147 @@ fn apply_rect_drag(
             let pt = to_screen(pos);
             let mut f = orig_first;
             let mut l = orig_last;
+            let orig_w = (orig_last[0] - orig_first[0]).max(16) as f32;
+            let orig_h = (orig_last[1] - orig_first[1]).max(16) as f32;
+
+            let fit_corner = |anchor: Point, target: Point, aspect: f32| -> (Point, Point) {
+                let right = target[0] >= anchor[0];
+                let down = target[1] >= anchor[1];
+                let avail_w = if right {
+                    max_x - anchor[0]
+                } else {
+                    anchor[0] - min_x
+                }
+                .max(16);
+                let avail_h = if down {
+                    max_y - anchor[1]
+                } else {
+                    anchor[1] - min_y
+                }
+                .max(16);
+                let dw = (target[0] - anchor[0]).abs().max(16) as f32;
+                let dh = (target[1] - anchor[1]).abs().max(16) as f32;
+                let rel_w = (dw / orig_w - 1.0).abs();
+                let rel_h = (dh / orig_h - 1.0).abs();
+                let desired_w = if rel_w >= rel_h { dw } else { dh * aspect };
+                let max_w = (avail_w as f32).min(avail_h as f32 * aspect).max(16.0);
+                let rw = desired_w.clamp(16.0, max_w);
+                let rh = (rw / aspect).clamp(16.0, avail_h as f32);
+                let rw_i = rw.round() as i32;
+                let rh_i = rh.round() as i32;
+                let fx = if right { anchor[0] } else { anchor[0] - rw_i };
+                let fy = if down { anchor[1] } else { anchor[1] - rh_i };
+                let lx = if right { anchor[0] + rw_i } else { anchor[0] };
+                let ly = if down { anchor[1] + rh_i } else { anchor[1] };
+                ([fx, fy], [lx, ly])
+            };
+
             match handle {
                 ResizeHandle::TopLeft => {
-                    f[0] = pt[0].min(l[0] - 16);
-                    f[1] = pt[1].min(l[1] - 16);
                     if let Some(aspect) = aspect_lock {
-                        let new_w = (l[0] - f[0]).max(16) as f32;
-                        let new_h = (new_w / aspect).round().max(16.0) as i32;
-                        f[1] = (l[1] - new_h).clamp(min_y, l[1] - 16);
+                        let clamped = [pt[0].min(orig_last[0] - 16), pt[1].min(orig_last[1] - 16)];
+                        (f, l) = fit_corner(orig_last, clamped, aspect);
+                    } else {
+                        f[0] = pt[0].min(l[0] - 16);
+                        f[1] = pt[1].min(l[1] - 16);
                     }
                 }
                 ResizeHandle::TopRight => {
-                    l[0] = pt[0].max(f[0] + 16);
-                    f[1] = pt[1].min(l[1] - 16);
                     if let Some(aspect) = aspect_lock {
-                        let new_w = (l[0] - f[0]).max(16) as f32;
-                        let new_h = (new_w / aspect).round().max(16.0) as i32;
-                        f[1] = (l[1] - new_h).clamp(min_y, l[1] - 16);
+                        let anchor = [orig_first[0], orig_last[1]];
+                        let clamped = [pt[0].max(anchor[0] + 16), pt[1].min(anchor[1] - 16)];
+                        (f, l) = fit_corner(anchor, clamped, aspect);
+                    } else {
+                        l[0] = pt[0].max(f[0] + 16);
+                        f[1] = pt[1].min(l[1] - 16);
                     }
                 }
                 ResizeHandle::BottomRight => {
-                    l[0] = pt[0].max(f[0] + 16);
-                    l[1] = pt[1].max(f[1] + 16);
                     if let Some(aspect) = aspect_lock {
-                        let new_w = (l[0] - f[0]).max(16) as f32;
-                        let new_h = (new_w / aspect).round().max(16.0) as i32;
-                        l[1] = (f[1] + new_h).clamp(f[1] + 16, max_y);
+                        let clamped =
+                            [pt[0].max(orig_first[0] + 16), pt[1].max(orig_first[1] + 16)];
+                        (f, l) = fit_corner(orig_first, clamped, aspect);
+                    } else {
+                        l[0] = pt[0].max(f[0] + 16);
+                        l[1] = pt[1].max(f[1] + 16);
                     }
                 }
                 ResizeHandle::BottomLeft => {
-                    f[0] = pt[0].min(l[0] - 16);
-                    l[1] = pt[1].max(f[1] + 16);
                     if let Some(aspect) = aspect_lock {
-                        let new_w = (l[0] - f[0]).max(16) as f32;
-                        let new_h = (new_w / aspect).round().max(16.0) as i32;
-                        l[1] = (f[1] + new_h).clamp(f[1] + 16, max_y);
+                        let anchor = [orig_last[0], orig_first[1]];
+                        let clamped = [pt[0].min(anchor[0] - 16), pt[1].max(anchor[1] + 16)];
+                        (f, l) = fit_corner(anchor, clamped, aspect);
+                    } else {
+                        f[0] = pt[0].min(l[0] - 16);
+                        l[1] = pt[1].max(f[1] + 16);
                     }
                 }
                 ResizeHandle::Top => {
                     f[1] = pt[1].min(l[1] - 16);
                     if let Some(aspect) = aspect_lock {
                         let cx = (f[0] + l[0]) as f32 * 0.5;
-                        let nh = (l[1] - f[1]).max(16) as f32;
-                        let nw = (nh * aspect).max(16.0);
+                        let max_span_w = (max_x - min_x).max(16) as f32;
+                        let avail_h = (l[1] - min_y).max(16) as f32;
+                        let nh =
+                            ((l[1] - f[1]) as f32).clamp(16.0, avail_h.min(max_span_w / aspect));
+                        let nw = (nh * aspect).clamp(16.0, max_span_w);
+                        f[1] = l[1] - nh.round() as i32;
                         f[0] = (cx - nw * 0.5)
                             .round()
-                            .clamp(min_x as f32, (max_x - 16) as f32)
+                            .clamp(min_x as f32, (max_x as f32 - nw).max(min_x as f32))
                             as i32;
-                        l[0] = (f[0] as f32 + nw)
-                            .round()
-                            .clamp((f[0] + 16) as f32, max_x as f32)
-                            as i32;
+                        l[0] = (f[0] + nw.round() as i32).clamp(f[0] + 16, max_x);
                     }
                 }
                 ResizeHandle::Bottom => {
                     l[1] = pt[1].max(f[1] + 16);
                     if let Some(aspect) = aspect_lock {
                         let cx = (f[0] + l[0]) as f32 * 0.5;
-                        let nh = (l[1] - f[1]).max(16) as f32;
-                        let nw = (nh * aspect).max(16.0);
+                        let max_span_w = (max_x - min_x).max(16) as f32;
+                        let avail_h = (max_y - f[1]).max(16) as f32;
+                        let nh =
+                            ((l[1] - f[1]) as f32).clamp(16.0, avail_h.min(max_span_w / aspect));
+                        let nw = (nh * aspect).clamp(16.0, max_span_w);
+                        l[1] = f[1] + nh.round() as i32;
                         f[0] = (cx - nw * 0.5)
                             .round()
-                            .clamp(min_x as f32, (max_x - 16) as f32)
+                            .clamp(min_x as f32, (max_x as f32 - nw).max(min_x as f32))
                             as i32;
-                        l[0] = (f[0] as f32 + nw)
-                            .round()
-                            .clamp((f[0] + 16) as f32, max_x as f32)
-                            as i32;
+                        l[0] = (f[0] + nw.round() as i32).clamp(f[0] + 16, max_x);
                     }
                 }
                 ResizeHandle::Left => {
                     f[0] = pt[0].min(l[0] - 16);
                     if let Some(aspect) = aspect_lock {
                         let cy = (f[1] + l[1]) as f32 * 0.5;
-                        let nw = (l[0] - f[0]).max(16) as f32;
-                        let nh = (nw / aspect).max(16.0);
+                        let max_span_h = (max_y - min_y).max(16) as f32;
+                        let avail_w = (l[0] - min_x).max(16) as f32;
+                        let nw =
+                            ((l[0] - f[0]) as f32).clamp(16.0, avail_w.min(max_span_h * aspect));
+                        let nh = (nw / aspect).clamp(16.0, max_span_h);
+                        f[0] = l[0] - nw.round() as i32;
                         f[1] = (cy - nh * 0.5)
                             .round()
-                            .clamp(min_y as f32, (max_y - 16) as f32)
+                            .clamp(min_y as f32, (max_y as f32 - nh).max(min_y as f32))
                             as i32;
-                        l[1] = (f[1] as f32 + nh)
-                            .round()
-                            .clamp((f[1] + 16) as f32, max_y as f32)
-                            as i32;
+                        l[1] = (f[1] + nh.round() as i32).clamp(f[1] + 16, max_y);
                     }
                 }
                 ResizeHandle::Right => {
                     l[0] = pt[0].max(f[0] + 16);
                     if let Some(aspect) = aspect_lock {
                         let cy = (f[1] + l[1]) as f32 * 0.5;
-                        let nw = (l[0] - f[0]).max(16) as f32;
-                        let nh = (nw / aspect).max(16.0);
+                        let max_span_h = (max_y - min_y).max(16) as f32;
+                        let avail_w = (max_x - f[0]).max(16) as f32;
+                        let nw =
+                            ((l[0] - f[0]) as f32).clamp(16.0, avail_w.min(max_span_h * aspect));
+                        let nh = (nw / aspect).clamp(16.0, max_span_h);
+                        l[0] = f[0] + nw.round() as i32;
                         f[1] = (cy - nh * 0.5)
                             .round()
-                            .clamp(min_y as f32, (max_y - 16) as f32)
+                            .clamp(min_y as f32, (max_y as f32 - nh).max(min_y as f32))
                             as i32;
-                        l[1] = (f[1] as f32 + nh)
-                            .round()
-                            .clamp((f[1] + 16) as f32, max_y as f32)
-                            as i32;
+                        l[1] = (f[1] + nh.round() as i32).clamp(f[1] + 16, max_y);
                     }
                 }
             }
@@ -3551,9 +3625,12 @@ fn apply_rect_drag(
             let f = [a[0].min(b[0]), a[1].min(b[1])];
             let mut l = [a[0].max(b[0]).max(f[0] + 16), a[1].max(b[1]).max(f[1] + 16)];
             if let Some(aspect) = aspect_lock {
-                let nw = (l[0] - f[0]).max(16) as f32;
-                let nh = (nw / aspect).round().max(16.0) as i32;
-                l[1] = (f[1] + nh).clamp(f[1] + 16, max_y);
+                let avail_w = (max_x - f[0]).max(16) as f32;
+                let avail_h = (max_y - f[1]).max(16) as f32;
+                let nw = ((l[0] - f[0]) as f32).clamp(16.0, avail_w.min(avail_h * aspect));
+                let nh = (nw / aspect).clamp(16.0, avail_h);
+                l[0] = f[0] + nw.round() as i32;
+                l[1] = f[1] + nh.round() as i32;
             }
             *corners = [Some(f), Some(l)];
         }

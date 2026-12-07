@@ -737,11 +737,17 @@ impl Studio {
 
     fn text_studio_section(&mut self, ui: &mut Ui) {
         let lang = self.prefs.lang;
-        let mut generate = false;
+        #[derive(Clone, Copy)]
+        enum TextAction {
+            ReplaceSketch,
+            AddLayer,
+        }
+        let mut pending: Option<TextAction> = None;
+        let has_layers = !self.project.layers.is_empty();
         widgets::card(ui, |ui| {
-            ui.collapsing(
-                tr(lang, "Aa Текст / Тег клана", "Aa Text & Clan Tag"),
-                |ui| {
+            egui::CollapsingHeader::new(tr(lang, "Aa Текст / Тег клана", "Aa Text & Clan Tag"))
+                .id_salt("text-studio-panel")
+                .show(ui, |ui| {
                     ui.add(
                         egui::TextEdit::multiline(&mut self.text_spec.text)
                             .desired_rows(2)
@@ -800,16 +806,25 @@ impl Studio {
                                 .suffix(" px"),
                         );
                         ui.checkbox(&mut self.text_spec.shadow, tr(lang, "Тень", "Shadow"));
-                        if widgets::action(ui, tr(lang, "✨ Сделать эскизом", "✨ Use Text as Art"))
-                            .clicked()
+                        if widgets::action(
+                            ui,
+                            tr(lang, "✨ Сделать эскизом", "✨ Make Text Sketch"),
+                        )
+                        .clicked()
                         {
-                            generate = true;
+                            pending = Some(TextAction::ReplaceSketch);
+                        }
+                        if has_layers
+                            && ui
+                                .button(tr(lang, "➕ Добавить слоем", "➕ Add Layer"))
+                                .clicked()
+                        {
+                            pending = Some(TextAction::AddLayer);
                         }
                     });
-                },
-            );
+                });
         });
-        if generate {
+        if let Some(action) = pending {
             match render_text_art(&self.text_spec) {
                 Ok(img) if img.width() > 0 && img.height() > 0 => {
                     let first_line = self
@@ -820,7 +835,14 @@ impl Studio {
                         .find(|l| !l.is_empty())
                         .unwrap_or("Text");
                     let name: String = first_line.chars().take(24).collect();
-                    self.add_art(name, img, art::Style::FullColor);
+                    match action {
+                        TextAction::ReplaceSketch => {
+                            self.set_standalone_sketch(name, img, art::Style::FullColor);
+                        }
+                        TextAction::AddLayer => {
+                            self.add_art(name, img, art::Style::FullColor);
+                        }
+                    }
                 }
                 Ok(_) => {
                     self.fail(tr(

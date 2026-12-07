@@ -503,16 +503,62 @@ pub fn detect_sign_palette(image: &RgbaImage) -> Option<RustPaletteDetection> {
     if w < 24 || h < 64 {
         return None;
     }
-    let tight = detect_regular_palette_grid(image, 16, 4);
-    if tight.is_some() {
-        return tight;
+    if w >= 600 && h >= 400 {
+        // Rust's Sign Editor right sidebar holds `ЦВЕТ` strictly below the sliders
+        // (`y >= 32%`) and above `Save/Cancel` (`y <= 92%`) inside the right 25% panel,
+        // separating it cleanly from the `★` quick-favorites strip at ~73% and `РАЗМЕР`.
+        let roi = PixelRect::new(w * 74 / 100, h * 32 / 100, w, h * 93 / 100);
+        if roi.width() >= 48 && roi.height() >= 96 {
+            let cropped =
+                image::imageops::crop_imm(image, roi.left, roi.top, roi.width(), roi.height())
+                    .to_image();
+            if let Some(mut pal) = detect_regular_palette_grid(&cropped, 16, 4) {
+                offset_detection(&mut pal.detection, roi.left as f32, roi.top as f32);
+                for sw in &mut pal.swatches {
+                    sw.center.x += roi.left as f32;
+                    sw.center.y += roi.top as f32;
+                    sw.bounds.left += roi.left;
+                    sw.bounds.right += roi.left;
+                    sw.bounds.top += roi.top;
+                    sw.bounds.bottom += roi.top;
+                }
+                return Some(pal);
+            }
+        }
     }
-    let blob_det = detect_sidebar_grid(image, 8, 0.62, true)?;
-    if blob_det.grid.calibration.rows == 16
-        && blob_det.grid.calibration.columns == 4
-        && blob_det.grid.available_colors().len() == 64
-    {
-        return rust_palette_from_detection(blob_det);
+    if let Some(tight) = detect_regular_palette_grid(image, 16, 4) {
+        return Some(tight);
+    }
+    if let Some(blob_det) = detect_sidebar_grid(image, 8, 0.62, true) {
+        if blob_det.grid.calibration.rows == 16
+            && blob_det.grid.calibration.columns == 4
+            && blob_det.grid.available_colors().len() == 64
+        {
+            return rust_palette_from_detection(blob_det);
+        }
+        // Dark upper rows (rows 0..6) of the Sign 4x16 palette often fall below
+        // background-delta blob thresholds, leaving only a clean bottom 4xK subgrid.
+        // Project that aligned 4-column block upward to recover the full 4x16 grid.
+        let k_rows = blob_det.grid.calibration.rows;
+        if blob_det.grid.calibration.columns == 4 && (3..16).contains(&k_rows) {
+            let b = blob_det.bounds;
+            let row_h = b.height() as f32 / f32::from(k_rows);
+            let full_h = (row_h * 16.0).round() as u32;
+            let top_16 = b.bottom.saturating_sub(full_h);
+            let mut best: Option<(f32, RustPaletteDetection)> = None;
+            for dtop in [-3_i32, 0, 3, -6, 6] {
+                let t = (top_16 as i32 + dtop).max(0) as u32;
+                let cand = PixelRect::new(b.left, t, b.right, b.bottom);
+                if let Some((score, pal)) = evaluate_regular_grid(image, cand, 16, 4)
+                    && best.as_ref().is_none_or(|(s, _)| score > *s)
+                {
+                    best = Some((score, pal));
+                }
+            }
+            if let Some((_, pal)) = best {
+                return Some(pal);
+            }
+        }
     }
     None
 }
@@ -539,11 +585,7 @@ pub fn detect_editor_layout(image: &RgbaImage) -> Option<EditorLayoutDetection> 
     } else {
         None
     };
-    let rotate_controls = if editor_kind == EditorKind::TattooChair {
-        detect_rotate_controls(image, sidebar_x)
-    } else {
-        None
-    };
+    let rotate_controls = detect_rotate_controls(image, sidebar_x);
     Some(EditorLayoutDetection {
         editor_kind,
         palette,
@@ -731,21 +773,34 @@ fn detect_regular_palette_grid(
     let sx = if search.width() > 900 { 2 } else { 1 };
     let sample_cols = search.width().div_ceil(sx);
     let min_row_active = (sample_cols / 8).max(4);
+    let luma = |px: [u8; 4]| -> u16 {
+        (u16::from(px[0]) * 30 + u16::from(px[1]) * 59 + u16::from(px[2]) * 11) / 100
+    };
     let mut row_dense = vec![false; search.height() as usize];
     for ry in 0..search.height() {
         let y = search.top + ry;
         let mut count = 0_u32;
+        let mut min_l = 255_u16;
+        let mut max_l = 0_u16;
         let mut x = search.left;
         while x < search.right {
-            if is_active(image.get_pixel(x, y).0) {
-                count += 1;
+            let p = image.get_pixel(x, y).0;
+            if p[3] >= MIN_ALPHA {
+                let lv = luma(p);
+                min_l = min_l.min(lv);
+                max_l = max_l.max(lv);
+                if is_active(p) {
+                    count += 1;
+                }
             }
             x += sx;
         }
-        row_dense[ry as usize] = count >= min_row_active;
+        // Dark brown/olive/green top rows (0..6) of Rust's 4x16 palette span dark col0 -> white/pastel col3.
+        let high_span = rows == 16 && max_l.saturating_sub(min_l) >= 75;
+        row_dense[ry as usize] = count >= min_row_active || high_span;
     }
 
-    let v_gap = (h as usize / 260).clamp(2, 5);
+    let v_gap = (h as usize / 220).clamp(2, 6);
     let h_gap = (w as usize / 360).clamp(2, 5);
     let v_bands = collect_true_spans(&row_dense, v_gap, usize::from(rows) * 4);
 
@@ -760,14 +815,34 @@ fn detect_regular_palette_grid(
         for cx in 0..search.width() {
             let x = search.left + cx;
             let mut active = 0_u32;
+            let mut min_l = 255_u16;
+            let mut max_l = 0_u16;
+            let mut min_ch = [255_u8; 3];
+            let mut max_ch = [0_u8; 3];
             let mut y = y0;
             while y < y1 {
-                if is_active(image.get_pixel(x, y).0) {
-                    active += 1;
+                let p = image.get_pixel(x, y).0;
+                if p[3] >= MIN_ALPHA {
+                    let lv = luma(p);
+                    min_l = min_l.min(lv);
+                    max_l = max_l.max(lv);
+                    for c in 0..3 {
+                        min_ch[c] = min_ch[c].min(p[c]);
+                        max_ch[c] = max_ch[c].max(p[c]);
+                    }
+                    if is_active(p) {
+                        active += 1;
+                    }
                 }
                 y += row_step;
             }
-            col_dense[cx as usize] = active * 100 >= sampled_rows * 45;
+            let ch_span = (0..3)
+                .map(|c| max_ch[c].saturating_sub(min_ch[c]))
+                .max()
+                .unwrap_or(0);
+            let vertical_variety =
+                rows == 16 && (max_l.saturating_sub(min_l) >= 35 || ch_span >= 28);
+            col_dense[cx as usize] = active * 100 >= sampled_rows * 45 || vertical_variety;
         }
 
         let h_spans = collect_true_spans(&col_dense, h_gap, usize::from(columns) * 5);
@@ -781,14 +856,25 @@ fn detect_regular_palette_grid(
             for ry in 0..band_h {
                 let y = y0 + ry;
                 let mut active = 0_u32;
+                let mut min_l = 255_u16;
+                let mut max_l = 0_u16;
                 let mut x = px0;
                 while x < px1 {
-                    if is_active(image.get_pixel(x, y).0) {
-                        active += 1;
+                    let p = image.get_pixel(x, y).0;
+                    if p[3] >= MIN_ALPHA {
+                        let lv = luma(p);
+                        min_l = min_l.min(lv);
+                        max_l = max_l.max(lv);
+                        if is_active(p) {
+                            active += 1;
+                        }
                     }
                     x += col_step;
                 }
-                sub_dense[ry as usize] = active * 100 >= sampled_cols * 55;
+                let span_active = rows == 16 && max_l.saturating_sub(min_l) >= 75;
+                sub_dense[ry as usize] = active * 100
+                    >= sampled_cols * (if rows == 16 { 38 } else { 55 })
+                    || span_active;
             }
             let sub_bands = collect_true_spans(&sub_dense, v_gap, usize::from(rows) * 4);
             for (sy0, sy1) in sub_bands {
@@ -982,23 +1068,33 @@ fn evaluate_regular_grid(
         }
     }
     let total_vert_pairs = (rows_u - 1) * cols_u;
-    if vert_transitions * 100 < total_vert_pairs * 50 {
+    if vert_transitions * 100 < total_vert_pairs * (if rows == 16 { 40 } else { 50 }) {
         return None;
     }
-    if rows == 16 && even_odd_transitions * 100 < (rows_u / 2 * cols_u) * 50 {
+    if rows == 16 && even_odd_transitions * 100 < (rows_u / 2 * cols_u) * 35 {
         return None;
     }
 
     let mut horiz_transitions = 0_usize;
+    let mut rows_with_horiz_variety = 0_usize;
     for r in 0..rows_u {
+        let mut row_diffs = 0_usize;
         for c in 0..cols_u - 1 {
             if rgb_delta(colors[r * cols_u + c], colors[r * cols_u + c + 1]) >= 6 {
                 horiz_transitions += 1;
+                row_diffs += 1;
             }
+        }
+        if row_diffs >= (cols_u / 2).max(1) {
+            rows_with_horiz_variety += 1;
         }
     }
     let total_horiz_pairs = rows_u * (cols_u - 1);
     if total_horiz_pairs > 0 && horiz_transitions * 100 < total_horiz_pairs * 45 {
+        return None;
+    }
+    // Reject spaced 4x8 grids sliced into 16 rows where gap rows are uniform background.
+    if rows == 16 && rows_with_horiz_variety + 2 < rows_u {
         return None;
     }
 
@@ -2467,10 +2563,11 @@ pub fn detect_sign_canvas(image: &RgbaImage, sidebar_x: u32) -> Option<PixelRect
             continue;
         }
         let area = rect.area();
-        // Skip small bottom-right mini-pad / favorite overlays.
+        // Skip small bottom-right mini-pad / favorite overlays and bottom taskbar strips.
         let in_bottom_right =
             rect.left > vp_right * 70 / 100 && rect.top > h * 75 / 100 && area * 12 < vp_area;
-        if in_bottom_right {
+        let is_bottom_taskbar = rect.top > h * 90 / 100 && rect.height() < h / 10;
+        if in_bottom_right || is_bottom_taskbar {
             continue;
         }
         if best.as_ref().is_none_or(|(best_area, _)| area > *best_area) {
@@ -2587,7 +2684,7 @@ pub fn detect_bucket_tool(
 /// Detects the 3 top-left blue viewport rotation/reset controls (`↺ ✛ ↻`) when present.
 pub fn detect_rotate_controls(image: &RgbaImage, sidebar_x: u32) -> Option<ViewportControls> {
     let (w, h) = image.dimensions();
-    let max_x = (w / 3).min(sidebar_x);
+    let max_x = sidebar_x.min(w * 65 / 100);
     let max_y = (h * 18 / 100).max(48).min(h);
     if max_x < 40 || max_y < 16 {
         return None;
