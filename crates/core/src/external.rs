@@ -7,8 +7,7 @@ use thiserror::Error;
 
 use crate::{art, plan, vision};
 
-// Even a design with one stroke per cell fits the underlying planner's limit.
-const MAX_GRID_CELLS: u64 = plan::MAX_STROKES as u64;
+const MAX_GRID_CELLS: u64 = plan::MAX_PLAN_PIXELS;
 
 /// Inclusive top-left and bottom-right corners in physical screen pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,7 +148,7 @@ impl BrushRange {
         if !self.max_diameter_px.is_finite() || self.max_diameter_px < pitch {
             return 0;
         }
-        let max_cells = ((self.max_diameter_px + 0.5) / pitch).floor() as i32;
+        let max_cells = (self.max_diameter_px / pitch).floor() as i32;
         let radius = ((max_cells - 1) / 2).clamp(0, i32::from(plan::MAX_BRUSH_RADIUS));
         radius as u8
     }
@@ -160,8 +159,21 @@ impl BrushRange {
 pub enum MaskSpace {
     /// Sample via `mapping.screen([x, y])` against `mask.bounds`.
     Screen,
+    /// A client-capture mask sampled at physical centers relative to the window origin.
+    Capture { origin: [i32; 2] },
     /// Sample normalized `(x + 0.5) / width` across `mask.bounds`.
     Canvas,
+}
+
+/// How source artwork occupies the calibrated painting box.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum ArtworkFit {
+    #[default]
+    Contain,
+    Cover,
+    Stretch,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -180,6 +192,7 @@ pub struct PrepareOptions<'a> {
     pub coarse_radius: u8,
     pub dither: bool,
     pub alpha_threshold: u8,
+    pub artwork_fit: ArtworkFit,
     pub body_mask: Option<BodyMask<'a>>,
     pub brush_range: Option<BrushRange>,
 }
@@ -201,6 +214,7 @@ impl<'a> PrepareOptions<'a> {
             coarse_radius,
             dither: false,
             alpha_threshold: 128,
+            artwork_fit: ArtworkFit::Contain,
             body_mask: None,
             brush_range: None,
         }
@@ -268,6 +282,7 @@ pub fn prepare_with_options(
                 &palette,
                 options.dither,
                 options.alpha_threshold,
+                options.artwork_fit,
             )
         }
         Mode::Solid([r, g, b]) => {
@@ -279,13 +294,15 @@ pub fn prepare_with_options(
     if let Some(body) = options.body_mask {
         apply_body_mask(&mut target, &mapping, body);
     }
-    let coarse_radius = match (options.quality, options.brush_range) {
-        (plan::Quality::Custom, Some(range)) => options
-            .coarse_radius
-            .min(range.max_coarse_radius(options.diameter)),
-        _ => options.coarse_radius,
-    };
-    let plan = Arc::new(plan::plan(&target, options.quality, coarse_radius)?);
+    let max_radius = options
+        .brush_range
+        .map(|range| range.max_coarse_radius(options.diameter));
+    let plan = Arc::new(plan::plan_with_radius_limit(
+        &target,
+        options.quality,
+        options.coarse_radius,
+        max_radius,
+    )?);
     Ok(Prepared {
         mapping,
         plan,
@@ -303,6 +320,10 @@ fn apply_body_mask(target: &mut RgbaImage, mapping: &Mapping, body: BodyMask<'_>
                 MaskSpace::Screen => mapping
                     .screen([x, y])
                     .is_some_and(|pt| body.mask.at_screen(pt)),
+                MaskSpace::Capture { origin } => {
+                    let [sx, sy] = mapping.screen([x, y]).expect("in-grid center");
+                    body.mask.at_screen([sx - origin[0], sy - origin[1]])
+                }
                 MaskSpace::Canvas => {
                     let u = (x as f32 + 0.5) / width as f32;
                     body.mask.at_normalized(u, v)
@@ -340,30 +361,60 @@ fn unique_swatches(swatches: &[Swatch]) -> Result<Vec<Swatch>, ExternalError> {
     Ok(selected)
 }
 
+/// Rasterizes one placement, including the transparent margins in Contain mode.
+pub fn place_artwork(image: &RgbaImage, [width, height]: [u32; 2], fit: ArtworkFit) -> RgbaImage {
+    let (source_width, source_height) = image.dimensions();
+    if width == 0 || height == 0 || source_width == 0 || source_height == 0 {
+        return RgbaImage::new(width, height);
+    }
+    let [w, h, sw, sh] = [width, height, source_width, source_height].map(u64::from);
+    let round_div = |numerator: u64, denominator: u64| {
+        ((numerator + denominator / 2) / denominator).max(1) as u32
+    };
+    let mut crop = [0, 0, source_width, source_height];
+    let size = match fit {
+        ArtworkFit::Contain if w * sh <= h * sw => [width, round_div(w * sh, sw)],
+        ArtworkFit::Contain => [round_div(h * sw, sh), height],
+        ArtworkFit::Cover => {
+            if w * sh <= h * sw {
+                crop[2] = round_div(w * sh, h);
+                crop[0] = (source_width - crop[2]) / 2;
+            } else {
+                crop[3] = round_div(h * sw, w);
+                crop[1] = (source_height - crop[3]) / 2;
+            }
+            [width, height]
+        }
+        ArtworkFit::Stretch => [width, height],
+    };
+    let fitted =
+        if crop == [0, 0, source_width, source_height] && size == [source_width, source_height] {
+            image.clone()
+        } else {
+            art::area_resize(image, crop, size)
+        };
+    if size == [width, height] {
+        return fitted;
+    }
+    let mut target = RgbaImage::new(width, height);
+    imageops::replace(
+        &mut target,
+        &fitted,
+        i64::from((width - size[0]) / 2),
+        i64::from((height - size[1]) / 2),
+    );
+    target
+}
+
 fn fit_artwork(
     image: &RgbaImage,
-    [width, height]: [u32; 2],
+    size: [u32; 2],
     palette: &art::Palette,
     dither: bool,
     alpha_threshold: u8,
+    fit: ArtworkFit,
 ) -> RgbaImage {
-    let (source_width, source_height) = image.dimensions();
-    let [w, h] = [width, height].map(u64::from);
-    let [sw, sh] = [source_width, source_height].map(u64::from);
-    let (fit_width, fit_height) = if w * sh <= h * sw {
-        (width, ((w * sh + sw / 2) / sw).max(1) as u32)
-    } else {
-        (((h * sw + sh / 2) / sh).max(1) as u32, height)
-    };
-    let mut fitted = if (fit_width, fit_height) == (source_width, source_height) {
-        image.clone()
-    } else {
-        art::area_resize(
-            image,
-            [0, 0, source_width, source_height],
-            [fit_width, fit_height],
-        )
-    };
+    let mut fitted = place_artwork(image, size, fit);
     let threshold = alpha_threshold.max(1);
     for pixel in fitted.pixels_mut() {
         if pixel[3] >= threshold {
@@ -372,18 +423,7 @@ fn fit_artwork(
             *pixel = Rgba([0; 4]);
         }
     }
-    let fitted = art::quantize(&fitted, palette, dither);
-    if (fit_width, fit_height) == (width, height) {
-        return fitted;
-    }
-    let mut target = RgbaImage::new(width, height);
-    imageops::replace(
-        &mut target,
-        &fitted,
-        i64::from((width - fit_width) / 2),
-        i64::from((height - fit_height) / 2),
-    );
-    target
+    art::quantize(&fitted, palette, dither)
 }
 
 #[cfg(test)]
@@ -553,6 +593,57 @@ mod tests {
             assert!(replay.redo());
         }
         assert_eq!(replay.canvas(), &expected);
+    }
+
+    #[test]
+    fn cover_and_stretch_fill_a_tall_box_but_only_cover_crops() {
+        let image = RgbaImage::from_fn(8, 4, |x, _| {
+            if (3..5).contains(&x) {
+                Rgba([255; 4])
+            } else {
+                Rgba([0, 0, 0, 255])
+            }
+        });
+        let cover = place_artwork(&image, [4, 8], ArtworkFit::Cover);
+        assert!(cover.pixels().all(|p| p.0 == [255; 4]));
+        let stretch = place_artwork(&image, [4, 8], ArtworkFit::Stretch);
+        assert_eq!(stretch.get_pixel(0, 7).0, [0, 0, 0, 255]);
+        assert_eq!(stretch.get_pixel(1, 7).0, [128, 128, 128, 255]);
+        assert_eq!(
+            place_artwork(&image, [4, 8], ArtworkFit::Contain)
+                .get_pixel(0, 7)
+                .0,
+            [0; 4]
+        );
+    }
+
+    #[test]
+    fn every_quality_respects_the_physical_limit_even_on_a_large_canvas() {
+        let canvas = Canvas {
+            first: [-620, -280],
+            last: [620, 280],
+        };
+        assert_eq!(Mapping::new(canvas, 1).unwrap().size(), [1239, 559]);
+        let mut options = PrepareOptions::new(
+            Canvas {
+                first: [0; 2],
+                last: [64; 2],
+            },
+            2,
+            &[BLACK],
+            Mode::Solid([0; 3]),
+            8,
+        );
+        options.brush_range = Some(BrushRange {
+            min_diameter_px: 2.0,
+            max_diameter_px: 5.9,
+        });
+        for quality in plan::Quality::ALL {
+            options.quality = quality;
+            let prepared = prepare_with_options(None, &options).unwrap();
+            assert_eq!(prepared.brush_radii(), [0], "{quality:?}");
+            assert_eq!(prepared.plan.metrics.coverage, 1.0);
+        }
     }
 
     #[test]

@@ -19,14 +19,14 @@ use serde::{Deserialize, Serialize};
 use wipeink_core::{
     art, creative,
     execution::{self, ExecutionState},
-    external::{BrushRange, Canvas, Mapping, Mode, Swatch},
+    external::{self, ArtworkFit, BrushRange, Canvas, Mapping, Mode, Swatch},
     plan::{self, Plan, Quality},
     vision::{self, BodyZone, EditorKind, Mask, PixelPoint, PixelRect, ViewportControls},
 };
 
 use super::{
     EXAMPLES, Studio,
-    external_job::{CheckpointResume, Command, Config, Job, Progress},
+    external_job::{CheckpointResume, Command, Config, Job, Orbit, Progress},
     has_opaque_background,
     i18n::{Lang, tr},
     is_camo_name,
@@ -35,8 +35,7 @@ use super::{
 use crate::{
     external_hotkeys::{Hotkeys, Key},
     external_win::{
-        self, DesktopTarget, Geometry, Point, SpeedPreset, SpeedProfile, TargetKind,
-        WindowCandidate,
+        self, DesktopTarget, Geometry, Point, SpeedPreset, TargetKind, WindowCandidate,
     },
     monitor::{Action, RunState, Snapshot},
     state::Entry,
@@ -151,6 +150,7 @@ impl From<SavedSwatch> for Swatch {
 pub(super) struct CalibrationProfile {
     pub(super) origin: Option<[i32; 2]>,
     pub(super) size: Option<[u32; 2]>,
+    editor_kind: Option<EditorKind>,
     pub(super) corners: [Option<Point>; 2],
     pub(super) swatches: Vec<SavedSwatch>,
     pub(super) slider_track: Option<[Point; 2]>,
@@ -169,10 +169,10 @@ pub(super) struct CalibrationProfile {
     pub(super) mural_cols: u8,
     pub(super) mural_rows: u8,
     pub(super) mural_tile: usize,
-    pub(super) rotate_step_px: f32,
-    pub(super) rotate_right_button: bool,
+    orbit_step_counts: i32,
     pub(super) record_timelapse: bool,
     pub(super) stretch_fill: bool,
+    pub(super) artwork_fit: ArtworkFit,
     #[serde(default = "default_true")]
     pub(super) solid_hard_brush: bool,
 }
@@ -186,6 +186,7 @@ impl Default for CalibrationProfile {
         Self {
             origin: None,
             size: None,
+            editor_kind: None,
             corners: [None; 2],
             swatches: Vec::new(),
             slider_track: None,
@@ -204,16 +205,30 @@ impl Default for CalibrationProfile {
             mural_cols: 1,
             mural_rows: 1,
             mural_tile: 0,
-            rotate_step_px: 220.0,
-            rotate_right_button: true,
+            orbit_step_counts: 640,
             record_timelapse: false,
             stretch_fill: false,
+            artwork_fit: ArtworkFit::Contain,
             solid_hard_brush: true,
         }
     }
 }
 
 impl CalibrationProfile {
+    fn artwork_fit(&self) -> ArtworkFit {
+        // Migrate the old stretch toggle without changing existing calibration files.
+        if self.stretch_fill {
+            ArtworkFit::Stretch
+        } else {
+            self.artwork_fit
+        }
+    }
+
+    fn set_artwork_fit(&mut self, fit: ArtworkFit) {
+        self.stretch_fill = false;
+        self.artwork_fit = fit;
+    }
+
     pub(super) fn sanitize(&mut self) {
         self.brush_min_px = self.brush_min_px.clamp(1, 64);
         self.brush_max_px = self.brush_max_px.clamp(self.brush_min_px, 128);
@@ -223,11 +238,7 @@ impl CalibrationProfile {
         self.mural_rows = self.mural_rows.clamp(1, 3);
         let mural_total = usize::from(self.mural_cols) * usize::from(self.mural_rows);
         self.mural_tile = self.mural_tile.min(mural_total.saturating_sub(1));
-        self.rotate_step_px = if self.rotate_step_px.is_finite() {
-            self.rotate_step_px.clamp(80.0, 500.0)
-        } else {
-            220.0
-        };
+        self.orbit_step_counts = self.orbit_step_counts.clamp(200, 1_200);
         self.swatches.truncate(256);
         if let Some([a, b]) = self.slider_track {
             let width = (b[0] - a[0]).abs();
@@ -240,18 +251,6 @@ impl CalibrationProfile {
 
     pub(super) fn slider_width_px(&self) -> Option<i32> {
         self.slider_track.map(|[a, b]| (b[0] - a[0]).abs())
-    }
-
-    pub(super) fn is_canvas_oversized(&self, geom: Geometry) -> bool {
-        let [Some(first), Some(last)] = self.corners else {
-            return false;
-        };
-        if geom.size[0] == 0 || geom.size[1] == 0 {
-            return false;
-        }
-        let cw = (last[0] - first[0] + 1).max(0) as f32;
-        let ch = (last[1] - first[1] + 1).max(0) as f32;
-        cw > 0.65 * geom.size[0] as f32 && ch > 0.75 * geom.size[1] as f32
     }
 
     fn load() -> Self {
@@ -347,6 +346,7 @@ enum RectDrag {
     },
     Handle {
         handle: ResizeHandle,
+        anchor: Pos2,
         orig_first: Point,
         orig_last: Point,
     },
@@ -393,9 +393,13 @@ pub(super) struct ExternalPaint {
     pub(super) bucket_tool: Option<PixelPoint>,
     pub(super) hard_brush_tool: Option<PixelPoint>,
     pub(super) brush_slot1: Option<PixelPoint>,
+    verify_brush_slider: bool,
     pub(super) rotate_controls: Option<ViewportControls>,
-    pub(super) body_mask: Option<Mask>,
+    body_mask: Option<Arc<Mask>>,
     body_mask_tex: Option<egui::TextureHandle>,
+    body_mask_locked: bool,
+    zone_placement: Option<BodyZone>,
+    placed_artwork_cache: Option<(u64, Arc<RgbaImage>)>,
     tattoo_overlay_cache: Option<(u64, egui::TextureHandle)>,
     mural_plan_cache: Option<(u64, Arc<Plan>)>,
     pub(super) aspect_lock: bool,
@@ -409,7 +413,7 @@ pub(super) struct ExternalPaint {
     job_target_label: String,
     job_logged: bool,
     pub(super) last_expected_target: Option<Arc<RgbaImage>>,
-    last_canvas: Option<Canvas>,
+    last_placement: Option<(Canvas, Mapping)>,
     pub(super) verification: Option<Verification>,
     pub(super) verify_tolerance: u8,
     pub(super) message: String,
@@ -447,9 +451,13 @@ impl ExternalPaint {
             bucket_tool: None,
             hard_brush_tool: None,
             brush_slot1: None,
+            verify_brush_slider: false,
             rotate_controls: None,
             body_mask: None,
             body_mask_tex: None,
+            body_mask_locked: false,
+            zone_placement: None,
+            placed_artwork_cache: None,
             tattoo_overlay_cache: None,
             mural_plan_cache: None,
             aspect_lock: true,
@@ -463,7 +471,7 @@ impl ExternalPaint {
             job_target_label: String::new(),
             job_logged: false,
             last_expected_target: None,
-            last_canvas: None,
+            last_placement: None,
             verification: None,
             verify_tolerance: 28,
             message: String::new(),
@@ -559,7 +567,7 @@ impl ExternalPaint {
             self.stop();
         }
 
-        if !self.busy() && self.stop.load(Ordering::Acquire) {
+        if self.rotate_rx.is_none() && !self.busy() && self.stop.load(Ordering::Acquire) {
             self.armed = None;
             self.stop.store(false, Ordering::Release);
         }
@@ -576,10 +584,14 @@ impl ExternalPaint {
                         capture: outcome.capture,
                         capture_tex,
                     });
-                    if self.profile.body_mask {
-                        self.refresh_body_mask(ctx);
+                    self.body_mask_locked = false;
+                    self.last_placement = None;
+                    self.last_expected_target = None;
+                    self.verification = None;
+                    self.update_body_silhouette(ctx);
+                    if let Some(zone) = self.zone_placement {
+                        self.place_canvas_on_zone(zone);
                     }
-                    self.tattoo_overlay_cache = None;
                     self.report(outcome.message, false);
                 }
                 Ok(Err(err)) => {
@@ -733,6 +745,20 @@ impl ExternalPaint {
         lang: Lang,
     ) -> String {
         let label = target.label().to_owned();
+        if self.attached.as_ref().is_some_and(|old| {
+            old.target.hwnd() != target.hwnd() || old.geometry.size != geometry.size
+        }) {
+            self.body_mask_locked = false;
+            self.verify_brush_slider = false;
+            self.profile.slider_track = None;
+            self.profile.brush_points = [None; 2];
+            self.profile.swatches.clear();
+            self.profile.corners = [None; 2];
+            self.last_placement = None;
+            self.last_expected_target = None;
+            self.verification = None;
+        }
+        let previous_editor = self.profile.editor_kind;
         if let (Some(old_origin), Some(old_size)) = (self.profile.origin, self.profile.size)
             && old_size == geometry.size
         {
@@ -740,6 +766,11 @@ impl ExternalPaint {
                 geometry.origin[0] - old_origin[0],
                 geometry.origin[1] - old_origin[1],
             );
+            if geometry.origin != old_origin {
+                self.last_placement = None;
+                self.last_expected_target = None;
+                self.verification = None;
+            }
         }
         self.profile.origin = Some(geometry.origin);
         self.profile.size = Some(geometry.size);
@@ -755,16 +786,40 @@ impl ExternalPaint {
 
         let summary = if run_cv {
             let s = self.run_cv_detection(lang);
-            self.ensure_sensible_canvas();
             self.swatches_dirty_for_palette = !self.profile.swatches.is_empty();
             s
         } else {
             tr(lang, "Скриншот обновлён", "Screenshot updated").into()
         };
-        if self.profile.body_mask {
-            self.refresh_body_mask(ctx);
+        if run_cv && self.detected_editor.is_some() && self.detected_editor != previous_editor {
+            self.profile.corners = [None; 2];
+            self.body_mask_locked = false;
+            self.last_placement = None;
+            self.last_expected_target = None;
+            self.verification = None;
         }
-        self.tattoo_overlay_cache = None;
+        if let Some(editor) = self.detected_editor {
+            self.profile.editor_kind = Some(editor);
+        }
+        self.update_body_silhouette(ctx);
+        let summary = if self.detected_editor == Some(EditorKind::SignEditor) {
+            self.zone_placement = None;
+            if run_cv {
+                self.ensure_sensible_canvas();
+            }
+            summary
+        } else if let Some(zone) = self.zone_placement {
+            if self.place_canvas_on_zone(zone) {
+                summary
+            } else {
+                format!("{summary} · {}", no_body_message(lang))
+            }
+        } else {
+            if run_cv {
+                self.ensure_sensible_canvas();
+            }
+            summary
+        };
         self.profile.save();
         format!(
             "{label} ({}×{}): {summary}",
@@ -825,22 +880,8 @@ impl ExternalPaint {
                 )
             });
 
-            if layout.editor_kind == EditorKind::SignEditor {
-                if let Some(rect) = layout.sign_canvas {
-                    self.profile.corners = [
-                        Some([origin[0] + rect.left as i32, origin[1] + rect.top as i32]),
-                        Some([
-                            origin[0] + (rect.right as i32 - 1).max(rect.left as i32 + 16),
-                            origin[1] + (rect.bottom as i32 - 1).max(rect.top as i32 + 16),
-                        ]),
-                    ];
-                }
-                if prev_editor != Some(EditorKind::SignEditor) {
-                    self.profile.body_mask = false;
-                    self.aspect_lock = false;
-                    self.body_mask = None;
-                    self.body_mask_tex = None;
-                }
+            if prev_editor != self.detected_editor {
+                self.aspect_lock = layout.editor_kind != EditorKind::SignEditor;
             }
 
             let expected = match layout.editor_kind {
@@ -902,6 +943,7 @@ impl ExternalPaint {
         };
 
         if let Some(slider) = detected_slider {
+            self.verify_brush_slider = false;
             let start = [
                 origin[0] + slider.track_start.x.round() as i32,
                 origin[1] + slider.track_start.y.round() as i32,
@@ -913,6 +955,7 @@ impl ExternalPaint {
             let width = (end[0] - start[0]).abs();
             if width >= MIN_VALID_SLIDER_WIDTH_PX {
                 self.profile.slider_track = Some([start, end]);
+                self.verify_brush_slider = self.detected_editor.is_some();
                 parts.push(format!(
                     "{} {width}px",
                     tr(lang, "Слайдер РАЗМЕР", "Size slider")
@@ -922,6 +965,21 @@ impl ExternalPaint {
                 parts.push(tr(lang, "Слайдер не найден", "Slider not found").into());
             }
         } else {
+            if self.verify_brush_slider
+                && self.detected_editor.is_some()
+                && self.detected_editor == prev_editor
+            {
+                parts.push(
+                    tr(
+                        lang,
+                        "Использую прежний слайдер РАЗМЕР",
+                        "Keeping the previously detected Size slider",
+                    )
+                    .into(),
+                );
+                return parts.join(" · ");
+            }
+            self.verify_brush_slider = false;
             self.profile.slider_track = None;
             parts.push(tr(lang, "Слайдер не найден", "Slider not found").into());
         }
@@ -976,136 +1034,71 @@ impl ExternalPaint {
         );
         if self.detected_editor == Some(EditorKind::SignEditor) {
             if !valid || self.canvas_overlaps_sidebar() {
-                let sidebar_x = self
-                    .detect_sidebar_x()
-                    .unwrap_or(attached.capture.width() * 72 / 100);
-                if let Some(rect) = vision::detect_sign_canvas(&attached.capture, sidebar_x) {
-                    self.profile.corners = [
-                        Some([
-                            geom.origin[0] + rect.left as i32,
-                            geom.origin[1] + rect.top as i32,
-                        ]),
-                        Some([
-                            geom.origin[0] + (rect.right as i32 - 1).max(rect.left as i32 + 16),
-                            geom.origin[1] + (rect.bottom as i32 - 1).max(rect.top as i32 + 16),
-                        ]),
-                    ];
-                } else {
-                    let w = geom.size[0] as i32;
-                    let h = geom.size[1] as i32;
-                    let right_limit = (sidebar_x as i32 - 20).max(80).min(w - 1);
-                    self.profile.corners = [
-                        Some([geom.origin[0] + w * 14 / 100, geom.origin[1] + h * 18 / 100]),
-                        Some([
-                            geom.origin[0] + right_limit,
-                            geom.origin[1] + (h * 84 / 100).min(h - 1),
-                        ]),
-                    ];
-                }
+                self.profile.corners = self
+                    .detected_sign_canvas
+                    .map_or([None; 2], |rect| rect_corners(rect, geom.origin));
             }
             return;
         }
-        let needs_reposition =
-            !valid || self.profile.is_canvas_oversized(geom) || self.canvas_overlaps_sidebar();
-        if needs_reposition {
-            self.place_canvas_on_torso();
+        if !valid || self.canvas_overlaps_sidebar() {
+            self.place_canvas_on_zone(BodyZone::Torso);
         }
-    }
-
-    pub(super) fn place_canvas_on_torso(&mut self) -> bool {
-        self.place_canvas_on_zone(BodyZone::Torso)
     }
 
     pub(super) fn place_canvas_on_zone(&mut self, zone: BodyZone) -> bool {
-        let Some(attached) = &self.attached else {
-            return false;
-        };
-        let geom = attached.geometry;
-        let sidebar_x = self.detect_sidebar_x();
-        if let Some(rect) = vision::suggest_zone_placement(&attached.capture, sidebar_x, zone) {
-            self.profile.corners = [
-                Some([
-                    geom.origin[0] + rect.left as i32,
-                    geom.origin[1] + rect.top as i32,
-                ]),
-                Some([
-                    geom.origin[0] + (rect.right as i32 - 1).max(rect.left as i32 + 16),
-                    geom.origin[1] + (rect.bottom as i32 - 1).max(rect.top as i32 + 16),
-                ]),
-            ];
-            return true;
-        }
-        let w = geom.size[0] as i32;
-        let h = geom.size[1] as i32;
-        let right_limit = sidebar_x.map(|x| x as i32).unwrap_or((w * 58) / 100);
-        let (left, top, right, bottom) = match zone {
-            BodyZone::FullBody => (
-                (w * 10 / 100).max(0),
-                (h * 8 / 100).max(0),
-                (w * 54 / 100).min(right_limit).max(80).min(w - 1),
-                (h * 94 / 100).min(h - 1),
-            ),
-            BodyZone::Head => (
-                (w * 24 / 100).max(0),
-                (h * 10 / 100).max(0),
-                (w * 42 / 100).min(right_limit).max(60).min(w - 1),
-                (h * 32 / 100).min(h - 1),
-            ),
-            BodyZone::Shoulder => (
-                (w * 32 / 100).max(0),
-                (h * 28 / 100).max(0),
-                (w * 50 / 100).min(right_limit).max(60).min(w - 1),
-                (h * 66 / 100).min(h - 1),
-            ),
-            BodyZone::Torso => (
-                (w * 20 / 100).min(right_limit.saturating_sub(60)).max(0),
-                (h * 28 / 100).max(0),
-                (w * 46 / 100).min(right_limit).max(60).min(w - 1),
-                (h * 72 / 100).min(h - 1),
-            ),
-        };
-        self.profile.corners = [
-            Some([geom.origin[0] + left, geom.origin[1] + top]),
-            Some([geom.origin[0] + right, geom.origin[1] + bottom]),
-        ];
-        false
+        self.zone_placement = Some(zone);
+        self.profile.corners = self
+            .attached
+            .as_ref()
+            .zip(self.body_mask.as_ref())
+            .and_then(|(attached, mask)| {
+                vision::suggest_mask_zone_placement(mask, zone)
+                    .map(|rect| rect_corners(rect, attached.geometry.origin))
+            })
+            .unwrap_or([None; 2]);
+        self.profile.corners[0].is_some()
     }
 
-    pub(super) fn fit_canvas_to_aspect(&mut self, art_aspect: f32) {
-        let (Some(attached), [Some(first), Some(last)]) = (&self.attached, self.profile.corners)
-        else {
-            return;
-        };
-        if art_aspect <= 0.05 || !art_aspect.is_finite() {
-            return;
-        }
-        let geom = attached.geometry;
-        let cx = (first[0] + last[0]) as f32 * 0.5;
-        let cy = (first[1] + last[1]) as f32 * 0.5;
-        let bw = (last[0] - first[0] + 1).max(16) as f32;
-        let bh = (last[1] - first[1] + 1).max(16) as f32;
-        let (nw, nh) = if bw / bh > art_aspect {
-            (bh * art_aspect, bh)
+    fn full_body(&mut self, fit: ArtworkFit) {
+        self.clear_repeats();
+        self.place_canvas_on_zone(BodyZone::FullBody);
+        self.profile.set_artwork_fit(fit);
+        self.profile.body_mask = true;
+        self.aspect_lock = false;
+    }
+
+    fn clear_repeats(&mut self) {
+        self.profile.tile_repeat = 1;
+        self.profile.mural_cols = 1;
+        self.profile.mural_rows = 1;
+        self.profile.mural_tile = 0;
+    }
+
+    pub(super) fn configure_camo(&mut self, lang: Lang) {
+        if self.detected_editor == Some(EditorKind::SignEditor) {
+            self.clear_repeats();
+            self.zone_placement = None;
+            self.profile.set_artwork_fit(ArtworkFit::Stretch);
         } else {
-            (bw, bw / art_aspect)
-        };
-        let min_x = geom.origin[0];
-        let min_y = geom.origin[1];
-        let max_x = geom.origin[0] + geom.size[0] as i32 - 1;
-        let max_y = geom.origin[1] + geom.size[1] as i32 - 1;
-        let f0 = (cx - nw * 0.5)
-            .round()
-            .clamp(min_x as f32, (max_x - 16) as f32) as i32;
-        let f1 = (cy - nh * 0.5)
-            .round()
-            .clamp(min_y as f32, (max_y - 16) as f32) as i32;
-        let l0 = (f0 as f32 + nw - 1.0)
-            .round()
-            .clamp((f0 + 16) as f32, max_x as f32) as i32;
-        let l1 = (f1 as f32 + nh - 1.0)
-            .round()
-            .clamp((f1 + 16) as f32, max_y as f32) as i32;
-        self.profile.corners = [Some([f0, f1]), Some([l0, l1])];
+            self.full_body(ArtworkFit::Stretch);
+            if self.attached.is_some() && self.body_mask.is_none() {
+                self.report(no_body_message(lang), true);
+            }
+        }
+        self.profile.save();
+    }
+
+    fn orbits_body(&self) -> bool {
+        self.detected_editor == Some(EditorKind::TattooChair)
+            && self.zone_placement == Some(BodyZone::FullBody)
+    }
+
+    fn uses_body_mask(&self) -> bool {
+        (self.profile.body_mask || self.orbits_body())
+            && self.detected_editor != Some(EditorKind::SignEditor)
+            && (self.detected_editor == Some(EditorKind::TattooChair)
+                || self.zone_placement.is_some()
+                || self.body_mask.is_some())
     }
 
     pub(super) fn canvas_pixel_rect(&self) -> Option<PixelRect> {
@@ -1126,23 +1119,23 @@ impl ExternalPaint {
         Some(PixelRect::new(left, top, right, bottom))
     }
 
-    pub(super) fn refresh_body_mask(&mut self, ctx: &egui::Context) {
-        if !self.profile.body_mask {
-            self.body_mask = None;
-            self.body_mask_tex = None;
-            self.tattoo_overlay_cache = None;
+    fn update_body_silhouette(&mut self, ctx: &egui::Context) {
+        if self.body_mask_locked {
             return;
         }
-        let (Some(attached), Some(rect)) = (&self.attached, self.canvas_pixel_rect()) else {
-            self.body_mask = None;
+        self.tattoo_overlay_cache = None;
+        self.body_mask = self
+            .attached
+            .as_ref()
+            .filter(|_| self.detected_editor != Some(EditorKind::SignEditor))
+            .and_then(|attached| {
+                vision::detect_body_silhouette(&attached.capture, self.detect_sidebar_x())
+            })
+            .map(Arc::new);
+        let Some(mask) = &self.body_mask else {
             self.body_mask_tex = None;
-            self.tattoo_overlay_cache = None;
             return;
         };
-        let sidebar_x = self
-            .detect_sidebar_x()
-            .unwrap_or(attached.capture.width() * 72 / 100);
-        let mask = extract_canvas_body_mask(&attached.capture, sidebar_x, rect);
         let pixels: Vec<Color32> = mask
             .marked
             .iter()
@@ -1165,8 +1158,37 @@ impl ExternalPaint {
                 egui::TextureOptions::NEAREST,
             ));
         }
-        self.body_mask = Some(mask);
-        self.tattoo_overlay_cache = None;
+    }
+
+    fn placed_artwork(&mut self, source: &RgbaImage, generation: u64) -> Arc<RgbaImage> {
+        let mut hasher = DefaultHasher::new();
+        generation.hash(&mut hasher);
+        self.profile.tile_repeat.hash(&mut hasher);
+        self.profile.mural_cols.hash(&mut hasher);
+        self.profile.mural_rows.hash(&mut hasher);
+        self.profile.mural_tile.hash(&mut hasher);
+        let key = hasher.finish();
+        if let Some((cached_key, image)) = &self.placed_artwork_cache
+            && *cached_key == key
+        {
+            return Arc::clone(image);
+        }
+        let image = Arc::new(apply_mural_and_tile(
+            source,
+            self.profile.tile_repeat,
+            self.profile.mural_cols,
+            self.profile.mural_rows,
+            self.profile.mural_tile,
+        ));
+        self.placed_artwork_cache = Some((key, Arc::clone(&image)));
+        image
+    }
+
+    fn fill_color(&self) -> Option<[u8; 3]> {
+        self.profile
+            .swatches
+            .get(self.color)
+            .map(|swatch| swatch.color)
     }
 
     fn tattoo_overlay_texture(
@@ -1175,23 +1197,37 @@ impl ExternalPaint {
         artwork: Option<&RgbaImage>,
         generation: u64,
     ) -> Option<egui::TextureHandle> {
-        let art = artwork?;
-        if art.width() == 0 || art.height() == 0 {
+        let solid = if self.solid {
+            Some(self.fill_color()?)
+        } else {
+            None
+        };
+        let artwork = artwork.filter(|image| image.width() != 0 && image.height() != 0);
+        if solid.is_none() && artwork.is_none() {
             return None;
         }
+        let canvas = self.canvas_pixel_rect()?;
+        let mask = if self.uses_body_mask() {
+            Some(self.body_mask.as_deref()?)
+        } else {
+            None
+        };
+        let fit = self.profile.artwork_fit();
+        let dragging = self.rect_drag.is_some();
         let mut hasher = DefaultHasher::new();
         generation.hash(&mut hasher);
-        self.profile.body_mask.hash(&mut hasher);
+        solid.hash(&mut hasher);
+        self.uses_body_mask().hash(&mut hasher);
         self.profile.corners.hash(&mut hasher);
         self.preview_rust_palette.hash(&mut hasher);
         self.profile.dither.hash(&mut hasher);
+        self.profile.alpha_threshold.hash(&mut hasher);
         self.profile.tile_repeat.hash(&mut hasher);
         self.profile.mural_cols.hash(&mut hasher);
         self.profile.mural_rows.hash(&mut hasher);
         self.profile.mural_tile.hash(&mut hasher);
-        self.profile.swatches.len().hash(&mut hasher);
-        let mask_len = self.body_mask.as_ref().map_or(0, |m| m.marked.len());
-        mask_len.hash(&mut hasher);
+        fit.hash(&mut hasher);
+        dragging.hash(&mut hasher);
         let key = hasher.finish();
 
         if let Some((cached_key, tex)) = &self.tattoo_overlay_cache
@@ -1200,24 +1236,22 @@ impl ExternalPaint {
             return Some(tex.clone());
         }
 
-        let tiled = apply_mural_and_tile(
-            art,
-            self.profile.tile_repeat,
-            self.profile.mural_cols,
-            self.profile.mural_rows,
-            self.profile.mural_tile,
-        );
-        let max_side = 420u32;
-        let scale = (max_side as f32 / tiled.width().max(tiled.height()) as f32).min(1.0);
-        let pw = ((tiled.width() as f32 * scale).round() as u32).max(1);
-        let ph = ((tiled.height() as f32 * scale).round() as u32).max(1);
-        let mut preview = if pw == tiled.width() && ph == tiled.height() {
-            tiled
+        let max_side = if dragging { 180.0 } else { 512.0 };
+        let scale = (max_side / canvas.width().max(canvas.height()) as f32).min(1.0);
+        let size =
+            [canvas.width(), canvas.height()].map(|d| ((d as f32 * scale).round() as u32).max(1));
+        let image = if let Some([r, g, b]) = solid {
+            RgbaImage::from_pixel(size[0], size[1], Rgba([r, g, b, 255]))
         } else {
-            image::imageops::resize(&tiled, pw, ph, FilterType::Triangle)
+            external::place_artwork(artwork?, size, fit)
+        };
+        let mut preview = if solid.is_some() && mask.is_none() {
+            image
+        } else {
+            clip_overlay(image, canvas, mask, self.profile.alpha_threshold)
         };
 
-        if self.preview_rust_palette && !self.profile.swatches.is_empty() {
+        if solid.is_none() && self.preview_rust_palette && !self.profile.swatches.is_empty() {
             let mut unique_colors = Vec::with_capacity(self.profile.swatches.len());
             for sw in &self.profile.swatches {
                 if !unique_colors.contains(&sw.color) {
@@ -1230,21 +1264,6 @@ impl ExternalPaint {
                     colors: unique_colors,
                 };
                 preview = art::quantize(&preview, &pal, self.profile.dither);
-            }
-        }
-
-        if self.profile.body_mask
-            && let Some(mask) = &self.body_mask
-            && self.rect_drag.is_none()
-        {
-            for y in 0..ph {
-                let v = (y as f32 + 0.5) / ph as f32;
-                for x in 0..pw {
-                    let u = (x as f32 + 0.5) / pw as f32;
-                    if !mask.at_normalized(u, v) {
-                        preview.put_pixel(x, y, Rgba([0, 0, 0, 0]));
-                    }
-                }
             }
         }
 
@@ -1276,9 +1295,7 @@ impl ExternalPaint {
             Capture::Target => unreachable!(),
             Capture::First => {
                 self.profile.corners[0] = Some(point);
-                if self.profile.body_mask {
-                    self.refresh_body_mask(ctx);
-                }
+                self.zone_placement = None;
                 Ok(format!(
                     "{}: {}, {}",
                     tr(lang, "Левый верхний угол", "Top-left"),
@@ -1288,9 +1305,7 @@ impl ExternalPaint {
             }
             Capture::Last => {
                 self.profile.corners[1] = Some(point);
-                if self.profile.body_mask {
-                    self.refresh_body_mask(ctx);
-                }
+                self.zone_placement = None;
                 Ok(format!(
                     "{}: {}, {}",
                     tr(lang, "Правый нижний угол", "Bottom-right"),
@@ -1301,6 +1316,7 @@ impl ExternalPaint {
             Capture::SliderStart => {
                 let end = self.profile.slider_track.map_or(point, |[_, e]| e);
                 self.profile.slider_track = Some([point, end]);
+                self.verify_brush_slider = false;
                 Ok(format!(
                     "{}: {}, {}",
                     tr(lang, "Начало слайдера", "Slider start"),
@@ -1311,6 +1327,7 @@ impl ExternalPaint {
             Capture::SliderEnd => {
                 let start = self.profile.slider_track.map_or(point, |[s, _]| s);
                 self.profile.slider_track = Some([start, point]);
+                self.verify_brush_slider = false;
                 Ok(format!(
                     "{}: {}, {}",
                     tr(lang, "Конец слайдера", "Slider end"),
@@ -1418,7 +1435,7 @@ impl ExternalPaint {
     fn prepare(
         &mut self,
         ctx: &egui::Context,
-        artwork: Option<RgbaImage>,
+        artwork: Option<Arc<RgbaImage>>,
         quality: Quality,
         custom_radius: u8,
         generation: u64,
@@ -1426,6 +1443,9 @@ impl ExternalPaint {
         lang: Lang,
     ) -> Result<(), String> {
         self.ensure_hotkeys(ctx);
+        if !is_touchup && self.uses_body_mask() && self.body_mask.is_none() {
+            return Err(no_body_message(lang).into());
+        }
         if !self.is_prepared() {
             return Err(tr(
                 lang,
@@ -1438,9 +1458,41 @@ impl ExternalPaint {
             let attached = self.attached.as_ref().unwrap();
             (attached.target.clone(), attached.geometry)
         };
-        let [Some(first), Some(last)] = self.profile.corners else {
-            unreachable!()
+        let orbit = (!is_touchup && self.orbits_body()).then(|| Orbit {
+            sidebar_x: self
+                .detect_sidebar_x()
+                .unwrap_or(geometry.size[0] * 72 / 100),
+            step: self.profile.orbit_step_counts,
+        });
+        let pitch = if orbit.is_some() && self.profile.brush_min_px == 2 {
+            // The zoomed-out minimum-size Rust stroke measured ~6 physical px at 1080p.
+            // Keep overlapping passes; explicit screen-pixel calibration takes precedence.
+            (geometry.size[1] / 270).clamp(2, 8)
+        } else {
+            self.profile.brush_min_px
         };
+        let (canvas, mapping) = if is_touchup {
+            self.last_placement
+                .ok_or("Touch-up needs the original painting box.")?
+        } else {
+            let [Some(first), Some(last)] = self.profile.corners else {
+                unreachable!()
+            };
+            let canvas = Canvas { first, last };
+            (
+                canvas,
+                Mapping::new(canvas, pitch).map_err(|error| error.to_string())?,
+            )
+        };
+        let Canvas { first, last } = canvas;
+        if !geometry.contains(first) || !geometry.contains(last) || self.rotate_rx.is_some() {
+            return Err(tr(
+                lang,
+                "Обновите кадр и проверьте рамку перед запуском.",
+                "Capture the window and check the painting box before starting.",
+            )
+            .into());
+        }
         let in_canvas =
             |point: Point| (0..2).all(|axis| (first[axis]..=last[axis]).contains(&point[axis]));
         if self.profile.swatches.iter().any(|s| in_canvas(s.point)) {
@@ -1477,78 +1529,86 @@ impl ExternalPaint {
         }
 
         let mode = if self.solid && !is_touchup {
-            let color = self
-                .profile
-                .swatches
-                .get(self.color)
-                .ok_or_else(|| {
-                    tr(
-                        lang,
-                        "Выберите цвет из палитры.",
-                        "Select a swatch color first.",
-                    )
-                })?
-                .color;
+            let color = self.fill_color().ok_or_else(|| {
+                tr(
+                    lang,
+                    "Выберите цвет из палитры.",
+                    "Select a swatch color first.",
+                )
+            })?;
             Mode::Solid(color)
         } else {
             Mode::Artwork
         };
 
-        let brush_range = if self.profile.slider_track.is_some() {
-            let min_d = self.profile.brush_min_px as f32;
-            let max_d = if self.profile.use_multi_brush && !is_touchup {
-                self.profile.brush_max_px.max(self.profile.brush_min_px) as f32
+        let brush_range = self.profile.slider_track.map(|_| BrushRange {
+            min_diameter_px: pitch as f32,
+            max_diameter_px: if orbit.is_some() {
+                pitch as f32
             } else {
-                min_d
-            };
-            Some(BrushRange {
-                min_diameter_px: min_d,
-                max_diameter_px: max_d,
-            })
-        } else {
-            None
-        };
-
-        let (effective_quality, coarse_radius) = if is_touchup {
-            (Quality::UltraDetail, 0)
-        } else if !self.profile.use_multi_brush {
+                self.profile.brush_max_px as f32
+            },
+        });
+        if orbit.is_some() && !self.verify_brush_slider {
+            return Err(tr(
+                lang,
+                "Для кругового нанесения перезахватите тату-кресло через Vision: размер кисти должен проверяться автоматически.",
+                "Capture the Tattoo Chair with Vision again: orbit painting needs automatic brush-size readback.",
+            ).into());
+        }
+        if target.kind() == TargetKind::Rust && brush_range.is_none() {
+            return Err(tr(
+                lang,
+                "Не найден слайдер РАЗМЕР. Обновите захват или откалибруйте ползунок вручную.",
+                "Size slider not found. Capture again or calibrate the slider manually.",
+            )
+            .into());
+        }
+        if is_touchup
+            && (mapping.pitch() < self.profile.brush_min_px
+                || brush_range.map_or(mapping.pitch() != self.profile.brush_min_px, |r| {
+                    mapping.pitch() as f32 > r.max_diameter_px
+                }))
+        {
+            return Err(tr(
+                lang,
+                "Для докраски восстановите калибровку кисти исходного прохода.",
+                "Restore the original brush calibration before touch-up.",
+            )
+            .into());
+        }
+        let (effective_quality, coarse_radius) = if is_touchup
+            || orbit.is_some()
+            || !self.profile.use_multi_brush
+            || brush_range.is_none()
+        {
             (Quality::Custom, 0)
-        } else if quality == Quality::Custom {
-            let max_c = brush_range.map_or(custom_radius, |r| {
-                r.max_coarse_radius(self.profile.brush_min_px)
-            });
-            (Quality::Custom, custom_radius.min(max_c))
         } else {
-            (quality, self.profile.coarse_radius)
+            (quality, custom_radius)
         };
 
-        let body_mask = if !is_touchup && self.profile.body_mask {
-            if self.body_mask.is_none() {
-                self.refresh_body_mask(ctx);
-            }
-            self.body_mask.clone()
+        let body_mask = if !is_touchup && self.uses_body_mask() {
+            Some(Arc::clone(
+                self.body_mask
+                    .as_ref()
+                    .ok_or_else(|| no_body_message(lang))?,
+            ))
         } else {
             None
         };
 
-        let artwork = if !is_touchup && self.profile.stretch_fill {
-            artwork.map(|img| {
-                let cw = (last[0] - first[0] + 1).max(1) as u32;
-                let ch = (last[1] - first[1] + 1).max(1) as u32;
-                let max_side = wipeink_core::art::MAX_PROCESS_SIDE.max(1);
-                let scale = (max_side as f32 / cw.max(ch) as f32).min(1.0);
-                let tw = ((cw as f32 * scale).round() as u32).max(1);
-                let th = ((ch as f32 * scale).round() as u32).max(1);
-                if (tw, th) == img.dimensions() {
-                    img
-                } else {
-                    image::imageops::resize(&img, tw, th, FilterType::Triangle)
-                }
-            })
+        let artwork_fit = if is_touchup {
+            ArtworkFit::Stretch
         } else {
-            artwork
+            self.profile.artwork_fit()
         };
-        let canvas = Canvas { first, last };
+        let bucket_prefill = self.profile.bucket_prefill
+            && self.bucket_tool.is_some()
+            && body_mask.is_none()
+            && matches!(mode, Mode::Solid(_))
+            && (self.brush_slot1.is_some()
+                || self.profile.brush_points[0].is_some()
+                || (self.profile.solid_hard_brush && self.hard_brush_tool.is_some()));
         let target_label = target.label().to_owned();
         let origin = geometry.origin;
         let bucket_tool = self
@@ -1560,7 +1620,7 @@ impl ExternalPaint {
         let brush_slot1 = self
             .brush_slot1
             .map(|p| [origin[0] + p.x as i32, origin[1] + p.y as i32]);
-        let artwork_sig = artwork.as_ref().map_or(0, artwork_signature);
+        let artwork_sig = artwork.as_deref().map_or(0, artwork_signature);
         let checkpoint_label = if is_touchup {
             format!("{target_label} (Touch-up)")
         } else if self.profile.mural_cols > 1 || self.profile.mural_rows > 1 {
@@ -1578,8 +1638,9 @@ impl ExternalPaint {
             target,
             geometry,
             canvas,
-            brush: self.profile.brush_min_px,
+            brush: mapping.pitch(),
             brush_slider: self.profile.slider_track,
+            verify_brush_slider: self.verify_brush_slider,
             brush_points: self.profile.brush_points,
             brush_range,
             coarse_radius,
@@ -1595,13 +1656,14 @@ impl ExternalPaint {
                 self.profile.alpha_threshold
             },
             body_mask,
+            artwork_fit,
             swatches: self.profile.external_swatches(),
             mode,
             artwork,
             delay: Duration::from_millis(self.delay),
             speed_preset: self.profile.speed.to_preset(),
             verify_swatches: self.profile.verify_swatches,
-            bucket_prefill: !is_touchup && self.profile.bucket_prefill && bucket_tool.is_some(),
+            bucket_prefill,
             bucket_tool,
             select_hard_brush: self.profile.solid_hard_brush && hard_brush_tool.is_some(),
             hard_brush_tool,
@@ -1610,6 +1672,7 @@ impl ExternalPaint {
             artwork_sig,
             checkpoint_label,
             checkpoint_resume: None,
+            orbit,
         };
 
         self.job_target_label = target_label;
@@ -1617,7 +1680,8 @@ impl ExternalPaint {
         self.job_logged = false;
         if !is_touchup {
             self.verification = None;
-            self.last_canvas = Some(canvas);
+            self.last_placement = orbit.is_none().then_some((canvas, mapping));
+            self.last_expected_target = None;
         }
         self.job = Some(Job::spawn(ctx, config, Arc::clone(&self.stop))?);
         self.armed = None;
@@ -1668,6 +1732,7 @@ impl ExternalPaint {
             canvas,
             brush: cp.brush_diameter,
             brush_slider: self.profile.slider_track,
+            verify_brush_slider: self.verify_brush_slider,
             brush_points: self.profile.brush_points,
             brush_range,
             coarse_radius: self.profile.coarse_radius,
@@ -1675,6 +1740,7 @@ impl ExternalPaint {
             dither: self.profile.dither,
             alpha_threshold: self.profile.alpha_threshold,
             body_mask: None,
+            artwork_fit: ArtworkFit::Contain,
             swatches: swatches.clone(),
             mode: Mode::Artwork,
             artwork: None,
@@ -1702,12 +1768,15 @@ impl ExternalPaint {
                 cursor: cp.cursor,
                 elapsed_ms: cp.elapsed_ms,
             }),
+            orbit: None,
         };
 
         self.job_target_label = target_label;
         self.job_is_touchup = false;
         self.job_logged = false;
-        self.last_canvas = Some(canvas);
+        self.last_placement = Some((canvas, mapping));
+        self.last_expected_target = None;
+        self.verification = None;
         self.job = Some(Job::spawn(ctx, config, Arc::clone(&self.stop))?);
         self.armed = None;
         self.generation = generation;
@@ -1760,12 +1829,11 @@ impl ExternalPaint {
             );
             return;
         }
-        let step_px = self.profile.rotate_step_px.clamp(80.0, 500.0);
-        let right_button = self.profile.rotate_right_button;
-        let speed = SpeedProfile::preset(self.profile.speed.to_preset());
+        let step = self.profile.orbit_step_counts;
         let reset_pt = self.rotate_controls.map(|c| c.reset);
         let sidebar_x = self.detect_sidebar_x();
         let stop = Arc::clone(&self.stop);
+        stop.store(false, Ordering::Release);
         let restore_hwnd = external_win::current_app_hwnd();
         let ctx = ctx.clone();
         let (tx, rx) = mpsc::sync_channel(1);
@@ -1776,90 +1844,41 @@ impl ExternalPaint {
             .spawn(move || {
                 let res = (|| -> Result<RotateOutcome, String> {
                     let target = DesktopTarget::from_hwnd(hwnd)?;
-                    let _ = target.focus_and_capture(None)?;
-                    let geom = target.geometry()?;
-                    let vp_w = sidebar_x
-                        .map(|s| (s as f32).clamp(120.0, geom.size[0] as f32))
-                        .unwrap_or(geom.size[0] as f32 * 0.65);
-                    let cy = geom.size[1] as f32 * 0.52;
-
-                    let msg = match action {
-                        RotateAction::Reset => {
-                            let pt = reset_pt.ok_or_else(|| {
-                                tr(
-                                    lang,
-                                    "Кнопка сброса вида не найдена.",
-                                    "Reset viewport button not found.",
-                                )
-                                .to_owned()
-                            })?;
-                            target.reset_viewport_or_click(
+                    let (geom, before) = target.focus_and_capture(None)?;
+                    let viewport = sidebar_x.unwrap_or(geom.size[0] * 72 / 100);
+                    let result = (|| {
+                        if let RotateAction::Reset = action {
+                            let pt = reset_pt.ok_or("Camera alignment control not detected.")?;
+                            if !target.reset_viewport_or_click(
                                 geom,
                                 [pt.x as f32, pt.y as f32],
                                 &stop,
-                            )?;
-                            tr(lang, "Ракурс персонажа сброшен.", "Character view reset.")
-                                .to_owned()
-                        }
-                        RotateAction::Left90 => {
-                            let start_x = (vp_w * 0.72).max(step_px + 20.0).min(vp_w - 20.0);
-                            target.rotate_viewport(
-                                geom,
-                                [start_x, cy],
-                                -step_px,
-                                right_button,
-                                speed,
-                                &stop,
-                            )?;
-                            tr(lang, "Поворот -90° выполнен.", "Rotated -90°.").to_owned()
-                        }
-                        RotateAction::Right90 => {
-                            let start_x = (vp_w * 0.28).min((vp_w - step_px - 20.0).max(20.0));
-                            target.rotate_viewport(
-                                geom,
-                                [start_x, cy],
-                                step_px,
-                                right_button,
-                                speed,
-                                &stop,
-                            )?;
-                            tr(lang, "Поворот +90° выполнен.", "Rotated +90°.").to_owned()
-                        }
-                        RotateAction::Flip180 => {
-                            let double = step_px * 2.0;
-                            if double <= vp_w * 0.72 {
-                                let start_x = (vp_w * 0.16).min((vp_w - double - 20.0).max(20.0));
-                                target.rotate_viewport(
-                                    geom,
-                                    [start_x, cy],
-                                    double,
-                                    right_button,
-                                    speed,
-                                    &stop,
-                                )?;
-                            } else {
-                                let start_x = (vp_w * 0.28).min((vp_w - step_px - 20.0).max(20.0));
-                                target.rotate_viewport(
-                                    geom,
-                                    [start_x, cy],
-                                    step_px,
-                                    right_button,
-                                    speed,
-                                    &stop,
-                                )?;
-                                target.rotate_viewport(
-                                    geom,
-                                    [start_x, cy],
-                                    step_px,
-                                    right_button,
-                                    speed,
-                                    &stop,
-                                )?;
+                            )? {
+                                return Err("Camera alignment stopped.".into());
                             }
-                            tr(lang, "Разворот 180° выполнен.", "Rotated 180°.").to_owned()
+                        } else {
+                            let dx = match action {
+                                RotateAction::Left90 => -step,
+                                RotateAction::Right90 => step,
+                                RotateAction::Flip180 => step * 2,
+                                RotateAction::Reset => unreachable!(),
+                            };
+                            target.orbit_viewport(geom, viewport, [dx, 0], &stop)?;
                         }
-                    };
-                    let (new_geom, new_capture) = target.focus_and_capture(restore_hwnd)?;
+                        Ok::<_, String>(())
+                    })();
+                    let capture = target.focus_and_capture(restore_hwnd);
+                    result?;
+                    let (new_geom, new_capture) = capture?;
+                    if !super::external_job::view_changed(&before, &new_capture, viewport) {
+                        return Err(tr(
+                            lang,
+                            "Rust не изменил ракурс.",
+                            "Rust did not change the view.",
+                        )
+                        .into());
+                    }
+                    let msg = tr(lang, "Ракурс обновлён.", "Character view updated.").to_owned();
                     Ok(RotateOutcome {
                         target,
                         geometry: new_geom,
@@ -1934,26 +1953,30 @@ impl ExternalPaint {
                 "Paint a tattoo first before verifying coverage.",
             )
         })?;
-        let canvas = self
-            .last_canvas
-            .or(match self.profile.corners {
-                [Some(first), Some(last)] => Some(Canvas { first, last }),
-                _ => None,
-            })
+        let (_, mapping) = self
+            .last_placement
             .ok_or_else(|| tr(lang, "Не задана область тату.", "Tattoo box is not set."))?;
+        let [w, h] = mapping.size();
+        let first = mapping.screen([0, 0]).unwrap();
+        let pitch = mapping.pitch();
 
-        let width = u32::try_from(i64::from(canvas.last[0]) - i64::from(canvas.first[0]) + 1)
-            .map_err(|_| tr(lang, "Некорректная ширина области.", "Invalid box width."))?;
-        let height = u32::try_from(i64::from(canvas.last[1]) - i64::from(canvas.first[1]) + 1)
-            .map_err(|_| tr(lang, "Некорректная высота области.", "Invalid box height."))?;
-
-        // Focus target briefly so BitBlt sees fresh rendered skin, then restore WipeInk
-        let _ = attached
+        let (geometry, frame) = attached
             .target
-            .focus_and_capture(external_win::current_app_hwnd());
-        let after_canvas = attached
-            .target
-            .capture_region(canvas.first, [width, height])?;
+            .focus_and_capture(external_win::current_app_hwnd())?;
+        if geometry != attached.geometry
+            || !geometry.contains_rect(first, [(w - 1) * pitch + 1, (h - 1) * pitch + 1])
+        {
+            return Err(tr(
+                lang,
+                "Окно изменилось. Обновите захват перед проверкой.",
+                "The window changed. Capture again before verifying coverage.",
+            )
+            .into());
+        }
+        let [left, top] = std::array::from_fn(|i| (first[i] - geometry.origin[i]) as u32);
+        let after_canvas = RgbaImage::from_fn(w, h, |x, y| {
+            *frame.get_pixel(left + x * pitch, top + y * pitch)
+        });
 
         let missed = vision::find_missed_pixels_with_tolerance(
             expected,
@@ -2018,6 +2041,35 @@ impl Studio {
             self.external_paint.scan_windows(&ctx, true);
         }
 
+        ui.horizontal_wrapped(|ui| {
+            let session = &mut self.external_paint;
+            ui.selectable_value(&mut session.solid, false, tr(lang, "Эскиз", "Artwork"));
+            ui.selectable_value(
+                &mut session.solid,
+                true,
+                tr(lang, "Заливка цветом", "Solid color"),
+            );
+            if session.solid {
+                if let Some([r, g, b]) = session.fill_color() {
+                    let (chip, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(chip, 2.0, Color32::from_rgb(r, g, b));
+                    ui.monospace(format!("#{r:02X}{g:02X}{b:02X}"));
+                    ui.small(tr(
+                        lang,
+                        "Цвет меняется в палитре окна.",
+                        "Choose another color in the captured palette.",
+                    ));
+                } else {
+                    ui.small(tr(
+                        lang,
+                        "Захватите окно, затем выберите цвет в палитре.",
+                        "Capture the window, then pick a palette color.",
+                    ));
+                }
+            }
+        });
+
         if self.project.layers.is_empty() && !self.external_paint.solid {
             widgets::card(ui, |ui| {
                 ui.heading(tr(lang, "Выберите эскиз", "Choose a tattoo sketch"));
@@ -2069,13 +2121,12 @@ impl Studio {
 
         let mut trigger_start: Option<bool> = None; // Some(is_touchup)
         let mut save_profile = false;
-        let mut refresh_mask = false;
 
-        let art_image = self
-            .rendered
-            .as_ref()
-            .and_then(|r| r.high_res.as_ref().or(r.selected.as_ref().map(|s| &s.2)))
-            .cloned();
+        let art_image = if self.external_paint.solid {
+            None
+        } else {
+            self.live_artwork()
+        };
         let art_aspect = art_image
             .as_ref()
             .filter(|i| i.height() > 0)
@@ -2088,46 +2139,29 @@ impl Studio {
                     self.paint_preview_column(
                         ui,
                         &ctx,
-                        art_image.as_ref(),
+                        art_image.as_deref(),
                         art_aspect,
                         &mut save_profile,
-                        &mut refresh_mask,
                     );
                 });
                 ui.add_space(4.0);
                 ui.vertical(|ui| {
                     ui.set_width(right_w);
-                    self.paint_controls_column(
-                        ui,
-                        &ctx,
-                        &mut trigger_start,
-                        &mut save_profile,
-                        &mut refresh_mask,
-                    );
+                    self.paint_controls_column(ui, &ctx, &mut trigger_start, &mut save_profile);
                 });
             });
         } else {
             self.paint_preview_column(
                 ui,
                 &ctx,
-                art_image.as_ref(),
+                art_image.as_deref(),
                 art_aspect,
                 &mut save_profile,
-                &mut refresh_mask,
             );
             ui.add_space(8.0);
-            self.paint_controls_column(
-                ui,
-                &ctx,
-                &mut trigger_start,
-                &mut save_profile,
-                &mut refresh_mask,
-            );
+            self.paint_controls_column(ui, &ctx, &mut trigger_start, &mut save_profile);
         }
 
-        if refresh_mask {
-            self.external_paint.refresh_body_mask(&ctx);
-        }
         if save_profile {
             self.external_paint.profile.save();
         }
@@ -2143,52 +2177,37 @@ impl Studio {
         art_image: Option<&RgbaImage>,
         art_aspect: Option<f32>,
         save_profile: &mut bool,
-        refresh_mask: &mut bool,
     ) {
         let lang = self.prefs.lang;
         let generation = self.generation;
-        let overlay_tex = self
-            .external_paint
-            .tattoo_overlay_texture(ctx, art_image, generation);
         widgets::card(ui, |ui| {
-            // Quick 1-click Full-Body Camo bar right above preview
-            let mut chosen_camo: Option<(&str, &[u8])> = None;
+            let mut chosen_camo = None;
             ui.horizontal_wrapped(|ui| {
                 ui.small(
-                    RichText::new(tr(lang, "🎭 Камуфляж (фулл-бади):", "🎭 Full-body camo:"))
+                    RichText::new(tr(lang, "Камуфляж (фулл-бади):", "Full-body camo:"))
                         .color(MUTED),
                 );
-                for (idx, icon_ru, icon_en) in [
-                    (4usize, "🌲 Лес", "🌲 Forest"),
-                    (5, "❄ Зима", "❄ Winter"),
-                    (6, "🏜 Пустыня", "🏜 Desert"),
-                    (7, "🌑 Ночь", "🌑 Urban"),
-                ] {
-                    if let Some((name_ru, name_en, _, bytes)) = EXAMPLES.get(idx)
+                for preset in EXAMPLES {
+                    if let Some((ru, en)) = preset.camo_button
                         && ui
-                            .small_button(tr(lang, icon_ru, icon_en))
-                            .on_hover_text(tr(
-                                lang,
-                                "Натянуть бесшовный камуфляж на всё тело (2×2 + маска тела)",
-                                "Apply seamless camo across full body (2×2 + body mask)",
-                            ))
+                            .small_button(tr(lang, ru, en))
+                            .on_hover_text(tr(lang, preset.description.0, preset.description.1))
                             .clicked()
                     {
-                        chosen_camo = Some((tr(lang, name_ru, name_en), *bytes));
+                        chosen_camo = Some(preset);
                     }
                 }
             });
-            if let Some((camo_name, camo_bytes)) = chosen_camo {
-                self.apply_preset_by_bytes(ctx, camo_name, camo_bytes, false);
-                *save_profile = true;
-                *refresh_mask = true;
+            if let Some(preset) = chosen_camo {
+                self.apply_preset(preset, true);
                 return;
             }
 
             let session = &mut self.external_paint;
             // Top preview toolbar: zone presets + overlay controls
             ui.horizontal_wrapped(|ui| {
-                let has_attach = session.attached.is_some();
+                let has_body_view = session.attached.is_some()
+                    && session.detected_editor != Some(EditorKind::SignEditor);
                 if let (Some(rect), Some(attached)) =
                     (session.detected_sign_canvas, session.attached.as_ref())
                     && ui
@@ -2200,21 +2219,9 @@ impl Studio {
                         ))
                         .clicked()
                 {
-                    let origin = attached.geometry.origin;
-                    session.profile.corners = [
-                        Some([origin[0] + rect.left as i32, origin[1] + rect.top as i32]),
-                        Some([
-                            origin[0] + (rect.right as i32 - 1).max(rect.left as i32 + 16),
-                            origin[1] + (rect.bottom as i32 - 1).max(rect.top as i32 + 16),
-                        ]),
-                    ];
-                    if session.aspect_lock
-                        && let Some(aspect) = art_aspect
-                    {
-                        session.fit_canvas_to_aspect(aspect);
-                    }
+                    session.profile.corners = rect_corners(rect, attached.geometry.origin);
+                    session.zone_placement = None;
                     *save_profile = true;
-                    *refresh_mask = true;
                 }
                 for (zone, label_ru, label_en, tip_ru, tip_en) in [
                     (
@@ -2228,8 +2235,8 @@ impl Studio {
                         BodyZone::FullBody,
                         "🧍 Фулл-бади",
                         "🧍 Full Body",
-                        "Растянуть на весь силуэт тела с автоматической маской кожи",
-                        "Cover full character silhouette with body mask enabled",
+                        "Подогнать рамку и автоматически нанести рисунок с разных ракурсов",
+                        "Fit the box and apply the artwork from multiple camera views",
                     ),
                     (
                         BodyZone::Head,
@@ -2247,53 +2254,52 @@ impl Studio {
                     ),
                 ] {
                     if ui
-                        .add_enabled(has_attach, egui::Button::new(tr(lang, label_ru, label_en)))
+                        .add_enabled(
+                            has_body_view && !session.busy(),
+                            egui::Button::selectable(
+                                session.zone_placement == Some(zone),
+                                tr(lang, label_ru, label_en),
+                            ),
+                        )
                         .on_hover_text(tr(lang, tip_ru, tip_en))
                         .clicked()
                     {
-                        session.place_canvas_on_zone(zone);
                         if zone == BodyZone::FullBody {
+                            session.full_body(ArtworkFit::Stretch);
+                            *save_profile = true;
+                        } else if session.place_canvas_on_zone(zone) {
                             session.profile.body_mask = true;
-                        } else if session.aspect_lock
-                            && let Some(aspect) = art_aspect
-                        {
-                            session.fit_canvas_to_aspect(aspect);
+                            session.profile.set_artwork_fit(ArtworkFit::Contain);
+                            *save_profile = true;
                         }
-                        *save_profile = true;
-                        *refresh_mask = true;
-                    }
-                }
-                if ui
-                    .checkbox(
-                        &mut session.aspect_lock,
-                        tr(lang, "🔒 Пропорции", "🔒 Aspect"),
-                    )
-                    .changed()
-                {
-                    if session.aspect_lock {
-                        session.profile.stretch_fill = false;
-                        if let Some(aspect) = art_aspect {
-                            session.fit_canvas_to_aspect(aspect);
+                        if session.body_mask.is_none() {
+                            session.report(no_body_message(lang), true);
+                        } else {
+                            session.report("", false);
                         }
                     }
-                    *save_profile = true;
-                    *refresh_mask = true;
                 }
-                if ui
-                    .checkbox(
-                        &mut session.profile.stretch_fill,
-                        tr(lang, "↔ Растянуть", "↔ Stretch"),
-                    )
-                    .on_hover_text(tr(
-                        lang,
-                        "Растянуть рисунок на всю ширину/высоту рамки (без пустых полей по бокам)",
-                        "Stretch artwork to fill the entire box width and height",
-                    ))
-                    .changed()
+                if has_body_view && session.body_mask.is_some()
+                    && ui.checkbox(&mut session.body_mask_locked, tr(lang, "Фиксировать маску", "Lock silhouette"))
+                        .on_hover_text(tr(lang,
+                            "Сохранить текущий силуэт при повторном захвате. При повороте камеры сбрасывается.",
+                            "Keep this silhouette when recapturing. Camera rotation clears the lock.")).changed()
+                    && !session.body_mask_locked
                 {
-                    if session.profile.stretch_fill {
-                        session.aspect_lock = false;
-                    }
+                    session.update_body_silhouette(ctx);
+                }
+                ui.checkbox(&mut session.aspect_lock, tr(lang, "Фикс. пропорции рамки", "Lock box ratio"));
+                let mut fit = session.profile.artwork_fit();
+                for (value, ru, en, description_ru, description_en) in [
+                    (ArtworkFit::Contain, "Вписать", "Fit", "Весь рисунок, возможны пустые поля", "Show the entire image; may leave margins"),
+                    (ArtworkFit::Cover, "Заполнить", "Fill", "Без полей, края рисунка могут обрезаться", "No margins; crops the image as needed"),
+                    (ArtworkFit::Stretch, "Растянуть", "Stretch", "Без полей, пропорции рисунка меняются", "No margins; changes the image aspect ratio"),
+                ] {
+                    ui.selectable_value(&mut fit, value, tr(lang, ru, en))
+                        .on_hover_text(tr(lang, description_ru, description_en));
+                }
+                if fit != session.profile.artwork_fit() {
+                    session.profile.set_artwork_fit(fit);
                     *save_profile = true;
                 }
                 ui.checkbox(
@@ -2322,14 +2328,33 @@ impl Studio {
                 if ui.small_button("+").clicked() {
                     session.preview_zoom = (session.preview_zoom + 0.25).clamp(1.0, 4.0);
                 }
-                if let [Some(first), Some(last)] = session.profile.corners {
-                    let cw = (last[0] - first[0] + 1).max(0);
-                    let ch = (last[1] - first[1] + 1).max(0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.monospace(format!("{cw}×{ch} px"));
-                    });
+                if let (Some(attached), [Some(first), Some(last)]) = (&session.attached, session.profile.corners)
+                {
+                    let geom = attached.geometry;
+                    let orig = [last[0] - first[0] + 1, last[1] - first[1] + 1];
+                    let mut size = orig;
+                    ui.label(tr(lang, "Рамка:", "Box:"));
+                    for axis in 0..2 {
+                        if ui.add(egui::DragValue::new(&mut size[axis]).range(1..=geom.size[axis] as i32)
+                            .suffix(" px").speed(1.0)).changed()
+                            && session.aspect_lock
+                        {
+                            size[1 - axis] = (size[axis] as f32 * orig[1 - axis] as f32 / orig[axis].max(1) as f32).round() as i32;
+                        }
+                    }
+                    if size != orig {
+                        let ratio = session.aspect_lock.then_some(orig[0] as f32 / orig[1].max(1) as f32);
+                        session.profile.corners = centered_box(first, last, size, geom, ratio);
+                        session.zone_placement = None;
+                        *save_profile = true;
+                    }
                 }
             });
+            if session.uses_body_mask() && session.attached.is_some() && session.body_mask.is_none()
+            {
+                ui.colored_label(widgets::WARN, no_body_message(lang));
+            }
+            let overlay_tex = session.tattoo_overlay_texture(ctx, art_image, generation);
 
             if let Some(attached) = &session.attached {
                 let geom = attached.geometry;
@@ -2348,6 +2373,10 @@ impl Studio {
                 let mut scroll = egui::ScrollArea::both()
                     .id_salt("rust-live-preview-scroll")
                     .max_height(max_h + 12.0)
+                    .scroll_source(
+                        egui::scroll_area::ScrollSource::SCROLL_BAR
+                            | egui::scroll_area::ScrollSource::MOUSE_WHEEL,
+                    )
                     .auto_shrink([false, false]);
                 if session.preview_zoom <= 1.01 {
                     scroll = scroll.scroll_bar_visibility(
@@ -2403,60 +2432,34 @@ impl Studio {
                     // Live tattoo overlay + mask + 8 handles
                     if let [Some(first), Some(last)] = session.profile.corners {
                         let p0 = to_ui(first);
-                        let p1 = to_ui(last);
+                        let p1 = to_ui([last[0] + 1, last[1] + 1]);
                         let canvas_ui = Rect::from_two_pos(p0, p1);
 
-                        if let Some(mask_tex) = &session.body_mask_tex
-                            && session.profile.body_mask
+                        if let (Some(mask_tex), Some(mask)) =
+                            (&session.body_mask_tex, &session.body_mask)
+                            && session.uses_body_mask()
                         {
-                            painter.image(mask_tex.id(), canvas_ui, uv, Color32::WHITE);
+                            let b = mask.bounds;
+                            let to_ui_local = |x, y| {
+                                to_ui([geom.origin[0] + x as i32, geom.origin[1] + y as i32])
+                            };
+                            let mask_ui = Rect::from_min_max(
+                                to_ui_local(b.left, b.top),
+                                to_ui_local(b.right, b.bottom),
+                            );
+                            painter
+                                .with_clip_rect(painter.clip_rect().intersect(canvas_ui))
+                                .image(mask_tex.id(), mask_ui, uv, Color32::WHITE);
                         }
 
                         if let Some(t_tex) = &overlay_tex {
-                            let draw_ui = if session.profile.stretch_fill {
-                                canvas_ui
-                            } else {
-                                let [tw, th] = t_tex.resolution();
-                                if tw > 0
-                                    && th > 0
-                                    && canvas_ui.width() > 1.0
-                                    && canvas_ui.height() > 1.0
-                                {
-                                    let img_aspect = tw as f32 / th as f32;
-                                    let box_aspect = canvas_ui.width() / canvas_ui.height();
-                                    let size = if box_aspect > img_aspect {
-                                        Vec2::new(
-                                            canvas_ui.height() * img_aspect,
-                                            canvas_ui.height(),
-                                        )
-                                    } else {
-                                        Vec2::new(canvas_ui.width(), canvas_ui.width() / img_aspect)
-                                    };
-                                    Rect::from_center_size(canvas_ui.center(), size)
-                                } else {
-                                    canvas_ui
-                                }
-                            };
                             let alpha = (session.overlay_opacity.clamp(0.1, 1.0) * 255.0) as u8;
                             painter.image(
                                 t_tex.id(),
-                                draw_ui,
+                                canvas_ui,
                                 uv,
                                 Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
                             );
-                            if (draw_ui.width() - canvas_ui.width()).abs() > 3.0
-                                || (draw_ui.height() - canvas_ui.height()).abs() > 3.0
-                            {
-                                painter.rect_stroke(
-                                    draw_ui,
-                                    0.0,
-                                    Stroke::new(
-                                        1.0,
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 130),
-                                    ),
-                                    egui::StrokeKind::Inside,
-                                );
-                            }
                         }
 
                         painter.rect_stroke(
@@ -2512,14 +2515,18 @@ impl Studio {
                         }
 
                         if response.drag_started()
-                            && let Some(pos) = response.interact_pointer_pos()
+                            && let Some(pos) = ui.input(|input| input.pointer.press_origin())
                         {
                             if let Some((handle, _, _)) = handles
                                 .iter()
-                                .find(|(_, h_pos, _)| h_pos.distance(pos) <= 15.0)
+                                .filter(|(_, h_pos, _)| h_pos.distance(pos) <= 12.0)
+                                .min_by(|(_, a, _), (_, b, _)| {
+                                    a.distance_sq(pos).total_cmp(&b.distance_sq(pos))
+                                })
                             {
                                 session.rect_drag = Some(RectDrag::Handle {
                                     handle: *handle,
+                                    anchor: pos,
                                     orig_first: first,
                                     orig_last: last,
                                 });
@@ -2534,7 +2541,7 @@ impl Studio {
                             }
                         }
                     } else if response.drag_started()
-                        && let Some(pos) = response.interact_pointer_pos()
+                        && let Some(pos) = ui.input(|input| input.pointer.press_origin())
                     {
                         session.rect_drag = Some(RectDrag::New { anchor: pos });
                     }
@@ -2550,7 +2557,7 @@ impl Studio {
                             sx,
                             sy,
                             to_screen,
-                            session.aspect_lock.then_some(art_aspect).flatten(),
+                            session.aspect_lock.then_some(art_aspect.unwrap_or(1.0)),
                             &mut session.profile.corners,
                         );
                     }
@@ -2558,7 +2565,8 @@ impl Studio {
                     if response.drag_stopped() && session.rect_drag.is_some() {
                         session.rect_drag = None;
                         *save_profile = true;
-                        *refresh_mask = true;
+                        session.zone_placement = None;
+                        ctx.request_repaint();
                     }
                 });
 
@@ -2624,7 +2632,6 @@ impl Studio {
         ctx: &egui::Context,
         trigger_start: &mut Option<bool>,
         save_profile: &mut bool,
-        refresh_mask: &mut bool,
     ) {
         let lang = self.prefs.lang;
         let image_ready = !self.rendering
@@ -2634,13 +2641,16 @@ impl Studio {
                 .and_then(|r| r.high_res.as_ref())
                 .is_some();
         let selected_layer = self.project.layers.get(self.selected);
-        let show_bg_fix = selected_layer.is_some_and(|l| {
-            let asset = &self.project.assets[l.asset];
-            !l.settings.remove_background
-                && !is_camo_name(&asset.name)
-                && has_opaque_background(&asset.image)
-        });
-        let active_plan = if self.external_paint.profile.mural_cols > 1
+        let show_bg_fix = !self.external_paint.solid
+            && selected_layer.is_some_and(|l| {
+                let asset = &self.project.assets[l.asset];
+                !l.settings.remove_background
+                    && !is_camo_name(&asset.name)
+                    && has_opaque_background(&asset.image)
+            });
+        let active_plan = if self.external_paint.solid {
+            None
+        } else if self.external_paint.profile.mural_cols > 1
             || self.external_paint.profile.mural_rows > 1
             || self.external_paint.profile.tile_repeat > 1
         {
@@ -2678,7 +2688,7 @@ impl Studio {
         let art_sig = self
             .rendered
             .as_ref()
-            .and_then(|r| r.high_res.as_ref())
+            .and_then(|r| r.high_res.as_deref())
             .map_or(0, artwork_signature);
 
         // BLOCK 1: Window & Vision
@@ -2786,20 +2796,22 @@ impl Studio {
                     },
                     sl_w.is_some(),
                 );
-                let mask_ok = session.profile.body_mask && session.body_mask.is_some();
+                let mask_ok = session.uses_body_mask() && session.body_mask.is_some();
                 widgets::badge(
                     ui,
                     tr(
                         lang,
                         if mask_ok {
                             "🧍 Маска: OK"
-                        } else if session.profile.body_mask {
+                        } else if session.uses_body_mask() {
                             "🧍 Маска: ждёт кадр"
                         } else {
                             "🧍 Маска: выкл"
                         },
                         if mask_ok {
                             "🧍 Mask: OK"
+                        } else if session.uses_body_mask() {
+                            "🧍 Mask: not detected"
                         } else {
                             "🧍 Mask: off"
                         },
@@ -2810,6 +2822,9 @@ impl Studio {
 
             if !session.profile.swatches.is_empty() {
                 ui.add_space(4.0);
+                if session.solid {
+                    ui.small(tr(lang, "Выберите цвет заливки:", "Fill color:"));
+                }
                 let mut clicked_swatch = None;
                 let tile_sz = if session.profile.swatches.len() > 32 {
                     Vec2::new(11.0, 10.0)
@@ -2835,7 +2850,11 @@ impl Studio {
                             .on_hover_text(format!(
                                 "#{} ({r}, {g}, {b}): {}",
                                 idx + 1,
-                                tr(lang, "клик для теста", "click to test")
+                                if session.solid {
+                                    tr(lang, "цвет заливки", "fill color")
+                                } else {
+                                    tr(lang, "клик для теста", "click to test")
+                                }
                             ))
                             .clicked()
                         {
@@ -2845,7 +2864,11 @@ impl Studio {
                 });
                 if let Some((idx, pt, [r, g, b])) = clicked_swatch {
                     session.color = idx;
-                    if let Some(attached) = &session.attached {
+                    ctx.request_repaint();
+                    if !session.solid
+                        && !session.busy()
+                        && let Some(attached) = &session.attached
+                    {
                         let stop = Arc::new(AtomicBool::new(false));
                         match attached.target.click_ui(attached.geometry, pt, &stop) {
                             Ok(()) => session.report(
@@ -2859,7 +2882,7 @@ impl Studio {
             }
 
             // Character rotation bar (Tattoo Chair)
-            if session.detected_editor != Some(EditorKind::SignEditor) {
+            if session.detected_editor == Some(EditorKind::TattooChair) {
                 ui.separator();
                 let mut rotate_action = None;
                 let can_rotate =
@@ -2869,21 +2892,24 @@ impl Studio {
                         RichText::new(tr(lang, "🔄 Поворот перса:", "🔄 Rotate char:")).strong(),
                     );
                     ui.add_enabled_ui(can_rotate, |ui| {
-                        if ui.small_button("⟲ -90°").clicked() {
+                        if ui.small_button(tr(lang, "⟲ Влево", "⟲ Left")).clicked() {
                             rotate_action = Some(RotateAction::Left90);
                         }
-                        if ui.small_button("🔄 180°").clicked() {
+                        if ui
+                            .small_button(tr(lang, "🔄 Разворот", "🔄 Turn around"))
+                            .clicked()
+                        {
                             rotate_action = Some(RotateAction::Flip180);
                         }
-                        if ui.small_button("⟳ +90°").clicked() {
+                        if ui.small_button(tr(lang, "⟳ Вправо", "⟳ Right")).clicked() {
                             rotate_action = Some(RotateAction::Right90);
                         }
                         if ui
-                            .small_button(tr(lang, "⌖ Сброс", "⌖ Reset"))
+                            .small_button(tr(lang, "⌖ Выровнять", "⌖ Align"))
                             .on_hover_text(tr(
                                 lang,
-                                "Сбросить ракурс кнопкой камеры",
-                                "Reset camera via top-left reset button",
+                                "Выровнять модель штатной кнопкой Rust",
+                                "Align the character with the native Rust control",
                             ))
                             .clicked()
                         {
@@ -2895,38 +2921,15 @@ impl Studio {
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
-                    ui.small(tr(lang, "Шаг 90°:", "90° step:"));
+                    ui.small(tr(lang, "Шаг поворота:", "Orbit step:"));
                     if ui
                         .add(
-                            egui::DragValue::new(&mut session.profile.rotate_step_px)
-                                .range(80.0..=500.0)
-                                .speed(2.0)
-                                .suffix(" px"),
+                            egui::DragValue::new(&mut session.profile.orbit_step_counts)
+                                .range(200..=1_200)
+                                .speed(4.0),
                         )
                         .changed()
                     {
-                        *save_profile = true;
-                    }
-                    if ui
-                        .selectable_label(
-                            session.profile.rotate_right_button,
-                            tr(lang, "ПКМ", "RMB"),
-                        )
-                        .clicked()
-                        && !session.profile.rotate_right_button
-                    {
-                        session.profile.rotate_right_button = true;
-                        *save_profile = true;
-                    }
-                    if ui
-                        .selectable_label(
-                            !session.profile.rotate_right_button,
-                            tr(lang, "ЛКМ", "LMB"),
-                        )
-                        .clicked()
-                        && session.profile.rotate_right_button
-                    {
-                        session.profile.rotate_right_button = false;
                         *save_profile = true;
                     }
                 });
@@ -3093,7 +3096,12 @@ impl Studio {
 
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut dither, tr(lang, "Дизеринг", "Dithering"));
-                ui.checkbox(&mut body_mask, tr(lang, "Маска тела", "Body mask"));
+                ui.add_enabled_ui(
+                    self.external_paint.detected_editor != Some(EditorKind::SignEditor),
+                    |ui| {
+                        ui.checkbox(&mut body_mask, tr(lang, "Маска тела", "Body mask"));
+                    },
+                );
                 ui.checkbox(
                     &mut multi_brush,
                     tr(lang, "Умная кисть", "Smart multi-brush"),
@@ -3116,8 +3124,8 @@ impl Studio {
                         &mut bucket_prefill,
                         tr(
                             lang,
-                            "🪣 Заливка фона (Bucket)",
-                            "🪣 Bucket pre-fill background",
+                            "🪣 Сплошная заливка вне маски",
+                            "🪣 Bucket for unmasked solid fill",
                         ),
                     );
                 }
@@ -3169,7 +3177,6 @@ impl Studio {
             if body_mask != self.external_paint.profile.body_mask {
                 self.external_paint.profile.body_mask = body_mask;
                 *save_profile = true;
-                *refresh_mask = true;
             }
             if multi_brush != self.external_paint.profile.use_multi_brush {
                 self.external_paint.profile.use_multi_brush = multi_brush;
@@ -3257,10 +3264,6 @@ impl Studio {
                         {
                             *save_profile = true;
                         }
-                        ui.checkbox(
-                            &mut session.solid,
-                            tr(lang, "Заливка одним цветом", "Solid fill"),
-                        );
                     });
                 },
             );
@@ -3388,12 +3391,28 @@ impl Studio {
                     }
                 }
                 let ready = (session.solid || image_ready) && session.is_prepared();
+                let orbit = session.orbits_body();
+                if orbit {
+                    ui.small(tr(
+                        lang,
+                        "Авторакурсы: Rust отдалится, повернёт модель и нанесёт рисунок на видимую кожу с каждой стороны. Сохранение — только вручную.",
+                        "Multi-view painting: Rust zooms out, turns the model and paints each visible side. Save manually.",
+                    ));
+                }
                 ui.add_enabled_ui(ready, |ui| {
                     let btn = egui::Button::new(
                         RichText::new(tr(
                             lang,
-                            "▶ СТАРТ (Ctrl+Shift+F9)",
-                            "▶ START (Ctrl+Shift+F9)",
+                            if orbit {
+                                "▶ ОБОЙТИ И НАНЕСТИ"
+                            } else {
+                                "▶ СТАРТ (Ctrl+Shift+F9)"
+                            },
+                            if orbit {
+                                "▶ ORBIT & PAINT"
+                            } else {
+                                "▶ START (Ctrl+Shift+F9)"
+                            },
                         ))
                         .size(16.5)
                         .strong()
@@ -3463,23 +3482,31 @@ impl Studio {
         });
     }
 
+    fn live_artwork(&mut self) -> Option<Arc<RgbaImage>> {
+        if self.rendering {
+            return None;
+        }
+        let source = self.rendered.as_ref()?.high_res.as_ref()?;
+        if self.external_paint.profile.tile_repeat == 1
+            && self.external_paint.profile.mural_cols == 1
+            && self.external_paint.profile.mural_rows == 1
+        {
+            Some(Arc::clone(source))
+        } else {
+            Some(self.external_paint.placed_artwork(source, self.generation))
+        }
+    }
+
     pub(super) fn start_external_painting(&mut self, ctx: &egui::Context, is_touchup: bool) {
         let artwork = if is_touchup {
             self.external_paint
                 .verification
                 .as_ref()
-                .map(|v| v.touchup_target.clone())
+                .map(|v| Arc::new(v.touchup_target.clone()))
         } else if self.external_paint.solid {
             None
         } else {
-            let repeat = self.external_paint.profile.tile_repeat;
-            let mural_cols = self.external_paint.profile.mural_cols;
-            let mural_rows = self.external_paint.profile.mural_rows;
-            let mural_tile = self.external_paint.profile.mural_tile;
-            self.rendered
-                .as_ref()
-                .and_then(|render| render.high_res.as_ref())
-                .map(|img| apply_mural_and_tile(img, repeat, mural_cols, mural_rows, mural_tile))
+            self.live_artwork()
         };
         let result = self.external_paint.prepare(
             ctx,
@@ -3504,7 +3531,8 @@ impl Studio {
                 } else {
                     self.external_paint.command(Command::ArmStartResume);
                 }
-                self.monitor.open = true;
+                // A topmost monitor can obscure the viewport during a fresh pose capture.
+                self.monitor.open = !self.external_paint.orbits_body();
             }
             Err(error) => self.external_paint.report(error, true),
         }
@@ -3557,235 +3585,179 @@ fn apply_rect_drag(
     aspect_lock: Option<f32>,
     corners: &mut [Option<Point>; 2],
 ) {
-    let w = geom.size[0] as i32;
-    let h = geom.size[1] as i32;
-    let min_x = geom.origin[0];
-    let min_y = geom.origin[1];
-    let max_x = geom.origin[0] + w - 1;
-    let max_y = geom.origin[1] + h - 1;
-
-    match drag {
+    let low = geom.origin;
+    let high = std::array::from_fn(|i| low[i] + geom.size[i] as i32 - 1);
+    let delta = |anchor: Pos2| {
+        [
+            ((pos.x - anchor.x) / sx).round() as i32,
+            ((pos.y - anchor.y) / sy).round() as i32,
+        ]
+    };
+    *corners = match drag {
         RectDrag::Move {
             anchor,
             orig_first,
             orig_last,
         } => {
-            let dx = ((pos.x - anchor.x) / sx).round() as i32;
-            let dy = ((pos.y - anchor.y) / sy).round() as i32;
-            let rw = orig_last[0] - orig_first[0];
-            let rh = orig_last[1] - orig_first[1];
-            let nx = (orig_first[0] - min_x + dx).clamp(0, (w - 1 - rw).max(0));
-            let ny = (orig_first[1] - min_y + dy).clamp(0, (h - 1 - rh).max(0));
-            *corners = [
-                Some([min_x + nx, min_y + ny]),
-                Some([min_x + nx + rw, min_y + ny + rh]),
-            ];
+            let d = delta(anchor);
+            let span = std::array::from_fn::<_, 2, _>(|i| {
+                (orig_last[i] - orig_first[i]).clamp(0, high[i] - low[i])
+            });
+            let first =
+                std::array::from_fn(|i| (orig_first[i] + d[i]).clamp(low[i], high[i] - span[i]));
+            [
+                Some(first),
+                Some(std::array::from_fn(|i| first[i] + span[i])),
+            ]
         }
         RectDrag::Handle {
             handle,
+            anchor,
             orig_first,
             orig_last,
         } => {
-            let pt = to_screen(pos);
-            let mut f = orig_first;
-            let mut l = orig_last;
-            let orig_w = (orig_last[0] - orig_first[0]).max(16) as f32;
-            let orig_h = (orig_last[1] - orig_first[1]).max(16) as f32;
-
-            let fit_corner = |anchor: Point, target: Point, aspect: f32| -> (Point, Point) {
-                let right = target[0] >= anchor[0];
-                let down = target[1] >= anchor[1];
-                let avail_w = if right {
-                    max_x - anchor[0]
-                } else {
-                    anchor[0] - min_x
-                }
-                .max(16);
-                let avail_h = if down {
-                    max_y - anchor[1]
-                } else {
-                    anchor[1] - min_y
-                }
-                .max(16);
-                let dw = (target[0] - anchor[0]).abs().max(16) as f32;
-                let dh = (target[1] - anchor[1]).abs().max(16) as f32;
-                let rel_w = (dw / orig_w - 1.0).abs();
-                let rel_h = (dh / orig_h - 1.0).abs();
-                let desired_w = if rel_w >= rel_h { dw } else { dh * aspect };
-                let max_w = (avail_w as f32).min(avail_h as f32 * aspect).max(16.0);
-                let rw = desired_w.clamp(16.0, max_w);
-                let rh = (rw / aspect).clamp(16.0, avail_h as f32);
-                let rw_i = rw.round() as i32;
-                let rh_i = rh.round() as i32;
-                let fx = if right { anchor[0] } else { anchor[0] - rw_i };
-                let fy = if down { anchor[1] } else { anchor[1] - rh_i };
-                let lx = if right { anchor[0] + rw_i } else { anchor[0] };
-                let ly = if down { anchor[1] + rh_i } else { anchor[1] };
-                ([fx, fy], [lx, ly])
+            let side = match handle {
+                ResizeHandle::TopLeft => [-1, -1],
+                ResizeHandle::Top => [0, -1],
+                ResizeHandle::TopRight => [1, -1],
+                ResizeHandle::Right => [1, 0],
+                ResizeHandle::BottomRight => [1, 1],
+                ResizeHandle::Bottom => [0, 1],
+                ResizeHandle::BottomLeft => [-1, 1],
+                ResizeHandle::Left => [-1, 0],
             };
-
-            match handle {
-                ResizeHandle::TopLeft => {
-                    if let Some(aspect) = aspect_lock {
-                        let clamped = [pt[0].min(orig_last[0] - 16), pt[1].min(orig_last[1] - 16)];
-                        (f, l) = fit_corner(orig_last, clamped, aspect);
-                    } else {
-                        f[0] = pt[0].min(l[0] - 16);
-                        f[1] = pt[1].min(l[1] - 16);
-                    }
-                }
-                ResizeHandle::TopRight => {
-                    if let Some(aspect) = aspect_lock {
-                        let anchor = [orig_first[0], orig_last[1]];
-                        let clamped = [pt[0].max(anchor[0] + 16), pt[1].min(anchor[1] - 16)];
-                        (f, l) = fit_corner(anchor, clamped, aspect);
-                    } else {
-                        l[0] = pt[0].max(f[0] + 16);
-                        f[1] = pt[1].min(l[1] - 16);
-                    }
-                }
-                ResizeHandle::BottomRight => {
-                    if let Some(aspect) = aspect_lock {
-                        let clamped =
-                            [pt[0].max(orig_first[0] + 16), pt[1].max(orig_first[1] + 16)];
-                        (f, l) = fit_corner(orig_first, clamped, aspect);
-                    } else {
-                        l[0] = pt[0].max(f[0] + 16);
-                        l[1] = pt[1].max(f[1] + 16);
-                    }
-                }
-                ResizeHandle::BottomLeft => {
-                    if let Some(aspect) = aspect_lock {
-                        let anchor = [orig_last[0], orig_first[1]];
-                        let clamped = [pt[0].min(anchor[0] - 16), pt[1].max(anchor[1] + 16)];
-                        (f, l) = fit_corner(anchor, clamped, aspect);
-                    } else {
-                        f[0] = pt[0].min(l[0] - 16);
-                        l[1] = pt[1].max(f[1] + 16);
-                    }
-                }
-                ResizeHandle::Top => {
-                    f[1] = pt[1].min(l[1] - 16);
-                    if let Some(aspect) = aspect_lock {
-                        let cx = (f[0] + l[0]) as f32 * 0.5;
-                        let max_span_w = (max_x - min_x).max(16) as f32;
-                        let avail_h = (l[1] - min_y).max(16) as f32;
-                        let nh =
-                            ((l[1] - f[1]) as f32).clamp(16.0, avail_h.min(max_span_w / aspect));
-                        let nw = (nh * aspect).clamp(16.0, max_span_w);
-                        f[1] = l[1] - nh.round() as i32;
-                        f[0] = (cx - nw * 0.5)
-                            .round()
-                            .clamp(min_x as f32, (max_x as f32 - nw).max(min_x as f32))
-                            as i32;
-                        l[0] = (f[0] + nw.round() as i32).clamp(f[0] + 16, max_x);
-                    }
-                }
-                ResizeHandle::Bottom => {
-                    l[1] = pt[1].max(f[1] + 16);
-                    if let Some(aspect) = aspect_lock {
-                        let cx = (f[0] + l[0]) as f32 * 0.5;
-                        let max_span_w = (max_x - min_x).max(16) as f32;
-                        let avail_h = (max_y - f[1]).max(16) as f32;
-                        let nh =
-                            ((l[1] - f[1]) as f32).clamp(16.0, avail_h.min(max_span_w / aspect));
-                        let nw = (nh * aspect).clamp(16.0, max_span_w);
-                        l[1] = f[1] + nh.round() as i32;
-                        f[0] = (cx - nw * 0.5)
-                            .round()
-                            .clamp(min_x as f32, (max_x as f32 - nw).max(min_x as f32))
-                            as i32;
-                        l[0] = (f[0] + nw.round() as i32).clamp(f[0] + 16, max_x);
-                    }
-                }
-                ResizeHandle::Left => {
-                    f[0] = pt[0].min(l[0] - 16);
-                    if let Some(aspect) = aspect_lock {
-                        let cy = (f[1] + l[1]) as f32 * 0.5;
-                        let max_span_h = (max_y - min_y).max(16) as f32;
-                        let avail_w = (l[0] - min_x).max(16) as f32;
-                        let nw =
-                            ((l[0] - f[0]) as f32).clamp(16.0, avail_w.min(max_span_h * aspect));
-                        let nh = (nw / aspect).clamp(16.0, max_span_h);
-                        f[0] = l[0] - nw.round() as i32;
-                        f[1] = (cy - nh * 0.5)
-                            .round()
-                            .clamp(min_y as f32, (max_y as f32 - nh).max(min_y as f32))
-                            as i32;
-                        l[1] = (f[1] + nh.round() as i32).clamp(f[1] + 16, max_y);
-                    }
-                }
-                ResizeHandle::Right => {
-                    l[0] = pt[0].max(f[0] + 16);
-                    if let Some(aspect) = aspect_lock {
-                        let cy = (f[1] + l[1]) as f32 * 0.5;
-                        let max_span_h = (max_y - min_y).max(16) as f32;
-                        let avail_w = (max_x - f[0]).max(16) as f32;
-                        let nw =
-                            ((l[0] - f[0]) as f32).clamp(16.0, avail_w.min(max_span_h * aspect));
-                        let nh = (nw / aspect).clamp(16.0, max_span_h);
-                        l[0] = f[0] + nw.round() as i32;
-                        f[1] = (cy - nh * 0.5)
-                            .round()
-                            .clamp(min_y as f32, (max_y as f32 - nh).max(min_y as f32))
-                            as i32;
-                        l[1] = (f[1] + nh.round() as i32).clamp(f[1] + 16, max_y);
-                    }
+            let d = delta(anchor);
+            let orig: [i32; 2] = std::array::from_fn(|i| (orig_last[i] - orig_first[i] + 1).max(1));
+            let mut size: [i32; 2] = std::array::from_fn(|i| (orig[i] + side[i] * d[i]).max(1));
+            let fixed = std::array::from_fn(|i| match side[i] {
+                -1 => orig_last[i],
+                1 => orig_first[i],
+                _ => (orig_first[i] + orig_last[i]) / 2,
+            });
+            let ratio = aspect_lock.map(|_| orig[0] as f32 / orig[1] as f32);
+            if let Some(r) = ratio {
+                if side[0] == 0
+                    || (side[1] != 0
+                        && (size[1] - orig[1]).abs() as f32 * r > (size[0] - orig[0]).abs() as f32)
+                {
+                    size[0] = (size[1] as f32 * r).round() as i32;
+                } else {
+                    size[1] = (size[0] as f32 / r).round() as i32;
                 }
             }
-            *corners = [Some(f), Some(l)];
+            anchored_box(fixed, side, size, low, high, ratio)
         }
         RectDrag::New { anchor } => {
             let a = to_screen(anchor);
             let b = to_screen(pos);
-            let f = [a[0].min(b[0]), a[1].min(b[1])];
-            let mut l = [a[0].max(b[0]).max(f[0] + 16), a[1].max(b[1]).max(f[1] + 16)];
-            if let Some(aspect) = aspect_lock {
-                let avail_w = (max_x - f[0]).max(16) as f32;
-                let avail_h = (max_y - f[1]).max(16) as f32;
-                let nw = ((l[0] - f[0]) as f32).clamp(16.0, avail_w.min(avail_h * aspect));
-                let nh = (nw / aspect).clamp(16.0, avail_h);
-                l[0] = f[0] + nw.round() as i32;
-                l[1] = f[1] + nh.round() as i32;
+            let side = std::array::from_fn(|i| {
+                if b[i] < a[i] || (a[i] == high[i] && b[i] == a[i]) {
+                    -1
+                } else {
+                    1
+                }
+            });
+            let mut size = std::array::from_fn(|i| (a[i] - b[i]).abs() + 1);
+            if let Some(r) = aspect_lock {
+                size[0] = size[0].max((size[1] as f32 * r).round() as i32);
+                size[1] = (size[0] as f32 / r).round() as i32;
             }
-            *corners = [Some(f), Some(l)];
+            anchored_box(a, side, size, low, high, aspect_lock)
         }
-    }
+    };
 }
 
-/// Extracts the body silhouette mask from the full left character viewport (`0..sidebar_x`)
-/// where the studio backdrop perimeter is visible, then crops/samples it to `canvas_rect`.
-/// Calling `extract_body_mask` directly on a tight torso `canvas_rect` would mistake skin along
-/// the rect perimeter for background!
-pub(super) fn extract_canvas_body_mask(
-    capture: &RgbaImage,
-    sidebar_x: u32,
-    canvas_rect: PixelRect,
-) -> Mask {
-    let (img_w, img_h) = capture.dimensions();
-    let vp_right = sidebar_x.clamp(16, img_w);
-    let vp = PixelRect::new(0, 0, vp_right, img_h);
-    let vp_mask = vision::extract_body_mask(capture, vp);
+fn anchored_box(
+    fixed: Point,
+    side: Point,
+    size: Point,
+    low: Point,
+    high: Point,
+    ratio: Option<f32>,
+) -> [Option<Point>; 2] {
+    let available: Point = std::array::from_fn(|i| match side[i] {
+        -1 => fixed[i] - low[i] + 1,
+        1 => high[i] - fixed[i] + 1,
+        _ => high[i] - low[i] + 1,
+    });
+    let size = bounded_size(size, available, ratio);
+    let first = std::array::from_fn(|i| match side[i] {
+        -1 => fixed[i] + 1 - size[i],
+        1 => fixed[i],
+        _ => (fixed[i] - (size[i] - 1) / 2).clamp(low[i], high[i] + 1 - size[i]),
+    });
+    [
+        Some(first),
+        Some(std::array::from_fn(|i| first[i] + size[i] - 1)),
+    ]
+}
 
-    let cw = canvas_rect.width().clamp(1, 512);
-    let ch = canvas_rect.height().clamp(1, 512);
-    let mut marked = Vec::with_capacity((cw * ch) as usize);
-    for y in 0..ch {
-        let img_y =
-            canvas_rect.top as f32 + (y as f32 + 0.5) * canvas_rect.height() as f32 / ch as f32;
-        let v = (img_y / img_h.max(1) as f32).clamp(0.0, 0.9999);
-        for x in 0..cw {
-            let img_x =
-                canvas_rect.left as f32 + (x as f32 + 0.5) * canvas_rect.width() as f32 / cw as f32;
-            let u = (img_x / vp_right.max(1) as f32).clamp(0.0, 0.9999);
-            marked.push(vp_mask.at_normalized(u, v));
+fn bounded_size(desired: Point, available: Point, ratio: Option<f32>) -> Point {
+    let min = available.map(|n| n.min(17));
+    let size = if let Some(r) = ratio.filter(|r| r.is_finite() && *r > 0.0) {
+        let max_w = (available[0] as f32).min(available[1] as f32 * r);
+        let min_w = (min[0] as f32).max(min[1] as f32 * r).min(max_w);
+        let width = (desired[0] as f32).clamp(min_w, max_w);
+        [width.round() as i32, (width / r).round() as i32]
+    } else {
+        return std::array::from_fn(|i| desired[i].clamp(min[i], available[i]));
+    };
+    std::array::from_fn(|i| size[i].clamp(1, available[i]))
+}
+
+fn centered_box(
+    first: Point,
+    last: Point,
+    size: Point,
+    geom: Geometry,
+    ratio: Option<f32>,
+) -> [Option<Point>; 2] {
+    let center = std::array::from_fn(|i| first[i] + (last[i] - first[i]) / 2);
+    let high = std::array::from_fn(|i| geom.origin[i] + geom.size[i] as i32 - 1);
+    anchored_box(center, [0; 2], size, geom.origin, high, ratio)
+}
+
+fn rect_corners(rect: PixelRect, origin: Point) -> [Option<Point>; 2] {
+    [
+        Some([origin[0] + rect.left as i32, origin[1] + rect.top as i32]),
+        Some([
+            origin[0] + rect.right as i32 - 1,
+            origin[1] + rect.bottom as i32 - 1,
+        ]),
+    ]
+}
+
+fn no_body_message(lang: Lang) -> &'static str {
+    tr(
+        lang,
+        "Силуэт не найден. Обновите кадр с контрастным ракурсом и зафиксируйте маску перед покраской.",
+        "No silhouette detected. Capture a higher-contrast view and lock the silhouette before painting.",
+    )
+}
+
+fn clip_overlay(
+    mut image: RgbaImage,
+    canvas: PixelRect,
+    mask: Option<&Mask>,
+    threshold: u8,
+) -> RgbaImage {
+    let (w, h) = image.dimensions();
+    let sample = |i, span, n| ((2 * i + 1) * span / (2 * n)) as i32;
+    for (x, y, p) in image.enumerate_pixels_mut() {
+        if p[3] < threshold
+            || mask.is_some_and(|mask| {
+                !mask.at_screen([
+                    canvas.left as i32 + sample(x, canvas.width(), w),
+                    canvas.top as i32 + sample(y, canvas.height(), h),
+                ])
+            })
+        {
+            *p = Rgba([0; 4]);
+        } else {
+            p[3] = 255;
         }
     }
-    Mask {
-        bounds: canvas_rect,
-        size: [cw, ch],
-        marked,
-    }
+    image
 }
 
 pub(super) fn apply_mural_and_tile(
@@ -3985,7 +3957,9 @@ fn quality_label(quality: Quality, lang: Lang) -> &'static str {
 }
 
 fn fraction(progress: &Progress) -> f32 {
-    if progress.total == 0 {
+    if let Some(fraction) = progress.orbit_fraction {
+        fraction
+    } else if progress.total == 0 {
         0.0
     } else {
         progress.sent as f32 / progress.total as f32
@@ -4088,12 +4062,6 @@ mod tests {
             tile_repeat: 1,
             ..CalibrationProfile::default()
         };
-        let geom = Geometry {
-            origin: [100, 50],
-            size: [1920, 1080],
-            dpi: 96,
-        };
-        assert!(profile.is_canvas_oversized(geom));
         profile.sanitize();
         assert!(
             profile.slider_track.is_none(),
@@ -4160,7 +4128,7 @@ mod tests {
         );
 
         // 4. Body mask + prepare_with_options full-res multi-brush strokes inside torso
-        let mask = extract_canvas_body_mask(&frame, sidebar_x, torso);
+        let mask = vision::detect_body_silhouette(&frame, Some(sidebar_x)).unwrap();
         let mut artwork = RgbaImage::new(200, 200);
         let c0 = expected_colors[0];
         let c1 = expected_colors[5];
@@ -4183,7 +4151,7 @@ mod tests {
         });
         opts.body_mask = Some(BodyMask {
             mask: &mask,
-            space: MaskSpace::Canvas,
+            space: MaskSpace::Capture { origin: [0; 2] },
         });
 
         let prepared = external::prepare_with_options(Some(&artwork), &opts)
@@ -4214,21 +4182,142 @@ mod tests {
         }
 
         // Full-body zone spans full character silhouette (head to legs)
-        let full_body = vision::suggest_zone_placement(&frame, Some(sidebar_x), BodyZone::FullBody)
-            .expect("suggest_zone_placement(FullBody) must succeed");
+        let full_body = vision::suggest_mask_zone_placement(&mask, BodyZone::FullBody)
+            .expect("silhouette should have visible head and legs");
         assert!(full_body.top <= 120 && full_body.bottom >= 960);
         assert!(full_body.height() > torso.height() * 2);
     }
 
     #[test]
+    fn full_body_camo_matches_the_overlay_and_does_not_repeat_or_fill_the_leg_gap() {
+        let mut frame = RgbaImage::from_pixel(100, 120, Rgba([55, 51, 49, 255]));
+        for (x, y, pixel) in frame.enumerate_pixels_mut() {
+            if ((34..52).contains(&x) && (15..35).contains(&y))
+                || ((28..58).contains(&x) && (35..65).contains(&y))
+                || (((28..40).contains(&x) || (46..58).contains(&x)) && (65..108).contains(&y))
+            {
+                *pixel = Rgba([89, 84, 79, 255]);
+            }
+        }
+        let silhouette = vision::detect_body_silhouette(&frame, Some(88)).unwrap();
+        let rect = vision::suggest_mask_zone_placement(&silhouette, BodyZone::FullBody).unwrap();
+        let red = [125, 15, 15];
+        let blue = [15, 35, 155];
+        let art = RgbaImage::from_fn(8, 8, |_, y| {
+            if y < 4 {
+                Rgba([125, 15, 15, 255])
+            } else {
+                Rgba([15, 35, 155, 255])
+            }
+        });
+        let shifted = [-800, 40];
+        let [Some(first), Some(last)] = rect_corners(rect, shifted) else {
+            unreachable!()
+        };
+        let canvas = Canvas { first, last };
+        let swatches = [
+            Swatch {
+                color: red,
+                point: [99, 2],
+            },
+            Swatch {
+                color: blue,
+                point: [99, 3],
+            },
+        ];
+        let mut options = PrepareOptions::new(canvas, 1, &swatches, Mode::Artwork, 3);
+        options.artwork_fit = ArtworkFit::Stretch;
+        options.body_mask = Some(BodyMask {
+            mask: &silhouette,
+            space: MaskSpace::Capture { origin: shifted },
+        });
+        let prepared = external::prepare_with_options(Some(&art), &options).unwrap();
+        let [w, h] = prepared.mapping.size();
+        let offset = prepared.mapping.screen([0, 0]).unwrap();
+        let local = [
+            (offset[0] - shifted[0]) as u32,
+            (offset[1] - shifted[1]) as u32,
+        ];
+        let grid = PixelRect::new(local[0], local[1], local[0] + w, local[1] + h);
+        let overlay = clip_overlay(
+            external::place_artwork(&art, [w, h], options.artwork_fit),
+            grid,
+            Some(&silhouette),
+            128,
+        );
+        let palette = art::Palette {
+            name: "Fixture colors".into(),
+            colors: vec![red, blue],
+        };
+        let overlay = art::quantize(&overlay, &palette, false);
+        assert_eq!(overlay, *prepared.plan.preview());
+        for (x, y, expected) in [
+            (36, 23, [125, 15, 15, 255]),
+            (31, 100, [15, 35, 155, 255]),
+            (43, 100, [0; 4]),
+        ] {
+            assert_eq!(overlay.get_pixel(x - grid.left, y - grid.top).0, expected);
+        }
+    }
+
+    #[test]
+    fn preview_box_resizes_from_an_offset_handle_and_stays_inside_small_windows() {
+        let geom = Geometry {
+            origin: [-320, -80],
+            size: [320, 180],
+            dpi: 144,
+        };
+        let mut corners = [Some([-280, -60]), Some([-181, -11])];
+        let drag = RectDrag::Handle {
+            handle: ResizeHandle::BottomRight,
+            anchor: Pos2::new(47.0, 30.0),
+            orig_first: corners[0].unwrap(),
+            orig_last: corners[1].unwrap(),
+        };
+        apply_rect_drag(
+            drag,
+            Pos2::new(72.0, 30.0),
+            geom,
+            0.5,
+            0.5,
+            |_| unreachable!(),
+            Some(2.0),
+            &mut corners,
+        );
+        assert_eq!(corners, [Some([-280, -60]), Some([-131, 14])]);
+        let anchored = centered_box([-280, -60], [-181, -11], [900, 450], geom, Some(2.0));
+        assert_eq!(anchored, [Some([-320, -80]), Some([-1, 79])]);
+        let tiny = Geometry {
+            size: [12, 9],
+            ..geom
+        };
+        assert_eq!(
+            centered_box(tiny.origin, tiny.origin, [50, 20], tiny, None),
+            [Some([-320, -80]), Some([-309, -72])]
+        );
+    }
+
+    #[test]
     fn built_in_tattoo_presets_and_opaque_bg_check_work() {
-        for &(name_ru, _, _, bytes) in super::super::EXAMPLES.iter() {
-            let decoded = art::decode(bytes)
+        for preset in EXAMPLES {
+            let name_ru = preset.title.0;
+            let decoded = art::decode(preset.bytes)
                 .unwrap_or_else(|e| panic!("preset {name_ru} failed to decode: {e}"));
             assert!(
                 decoded.width() >= 64 && decoded.height() >= 64,
                 "preset {name_ru} too small"
             );
+            if preset.camo_button.is_some() {
+                assert!(
+                    decoded.pixels().all(|p| p[3] == 255),
+                    "camo {name_ru} leaves gaps"
+                );
+                let left = decoded.get_pixel(0, 0).0;
+                assert!(
+                    decoded.pixels().any(|p| p.0 != left),
+                    "camo {name_ru} has no pattern"
+                );
+            }
         }
 
         let mut solid_bg = RgbaImage::from_pixel(32, 32, Rgba([255, 255, 255, 255]));
@@ -4249,6 +4338,49 @@ mod tests {
 
         let tiled = tile_artwork(&transparent_bg, 2);
         assert_eq!(tiled.dimensions(), (64, 64));
+    }
+
+    #[test]
+    fn solid_fill_uses_the_selected_swatch_without_artwork_and_preserves_cutouts() {
+        let canvas = Canvas {
+            first: [4, 8],
+            last: [24, 28],
+        };
+        let color = [98, 137, 54];
+        let swatches = [
+            Swatch {
+                point: [50, 20],
+                color: [15; 3],
+            },
+            Swatch {
+                point: [50, 24],
+                color,
+            },
+        ];
+        let mask = Mask {
+            bounds: PixelRect::new(0, 0, 30, 30),
+            size: [30; 2],
+            marked: (0..900)
+                .map(|i| (8..24).contains(&(i / 30)) && !(12..17).contains(&(i % 30)))
+                .collect(),
+        };
+        let mut options = PrepareOptions::new(canvas, 1, &swatches, Mode::Solid(color), 3);
+        options.body_mask = Some(BodyMask {
+            mask: &mask,
+            space: MaskSpace::Screen,
+        });
+        let prepared = external::prepare_with_options(None, &options).unwrap();
+        let [w, h] = prepared.mapping.size();
+        let [r, g, b] = color;
+        let preview = clip_overlay(
+            RgbaImage::from_pixel(w, h, Rgba([r, g, b, 255])),
+            PixelRect::new(5, 9, 5 + w, 9 + h),
+            Some(&mask),
+            128,
+        );
+        assert_eq!(&preview, prepared.plan.preview());
+        assert_eq!(preview.get_pixel(0, 0).0, [r, g, b, 255]);
+        assert_eq!(preview.get_pixel(8, 0).0, [0; 4]);
     }
 
     #[test]

@@ -7,9 +7,7 @@ use wipeink_core::{
 };
 
 use super::{
-    EXAMPLES, Page, Replace, Studio, has_opaque_background,
-    i18n::{Lang, tr},
-    is_camo_name,
+    EXAMPLES, Page, Preset, Replace, Studio, has_opaque_background, i18n::tr, is_camo_name,
 };
 use crate::widgets::{self, ACCENT, MUTED, SUCCESS, WARN};
 
@@ -521,19 +519,14 @@ impl Studio {
         }
     }
 
-    pub(super) fn example_texture(
-        &self,
-        ctx: &egui::Context,
-        index: usize,
-        bytes: &[u8],
-    ) -> Option<egui::TextureHandle> {
-        let key = egui::Id::unique(("built-in-artwork", index));
+    fn example_texture(&self, ctx: &egui::Context, preset: &Preset) -> Option<egui::TextureHandle> {
+        let key = egui::Id::unique(("built-in-artwork", preset.title.0));
         if let Some(texture) = ctx.data(|data| data.get_temp(key)) {
             return Some(texture);
         }
-        let image = art::decode(bytes).ok()?;
+        let image = art::decode(preset.bytes).ok()?;
         let thumb = image::imageops::thumbnail(&image, 110, 110);
-        let texture = widgets::upload(ctx, EXAMPLES[index].0, &thumb);
+        let texture = widgets::upload(ctx, preset.title.0, &thumb);
         ctx.data_mut(|data| data.insert_temp(key, texture.clone()));
         Some(texture)
     }
@@ -551,29 +544,12 @@ impl Studio {
         for row in EXAMPLES.chunks(cols) {
             let n = row.len();
             ui.columns(cols, |col_uis| {
-                for (offset, &(name_ru, name_en, desc_ru, bytes)) in row.iter().enumerate() {
-                    let index = EXAMPLES
-                        .iter()
-                        .position(|item| item.0 == name_ru)
-                        .unwrap_or(offset);
-                    let title = tr(lang, name_ru, name_en);
-                    let desc = match (index, lang) {
-                        (0, Lang::En) => "Classic 8-pointed beveled star.",
-                        (1, Lang::En) => "Three orthodox domes with crosses.",
-                        (2, Lang::En) => "Crisp radial elbow/shoulder web.",
-                        (3, Lang::En) => "Traditional dagger & crimson rose.",
-                        (4, Lang::En) => "Seamless woodland camo for full-body fill.",
-                        (5, Lang::En) => "Angular snow-biome winter camo.",
-                        (6, Lang::En) => "Seamless sand-and-brown desert camo.",
-                        (7, Lang::En) => "Dark charcoal stealth camo for night raids.",
-                        (8, Lang::En) => "Warm, bold mountain crest.",
-                        (9, Lang::En) => "Fine linework with a rust accent.",
-                        (10, Lang::En) => "High-contrast geometric compass.",
-                        _ => desc_ru,
-                    };
+                for (offset, preset) in row.iter().enumerate() {
+                    let title = tr(lang, preset.title.0, preset.title.1);
+                    let desc = tr(lang, preset.description.0, preset.description.1);
                     widgets::card(&mut col_uis[offset], |ui| {
                         ui.horizontal(|ui| {
-                            if let Some(texture) = self.example_texture(ui.ctx(), index, bytes) {
+                            if let Some(texture) = self.example_texture(ui.ctx(), preset) {
                                 widgets::preview(
                                     ui,
                                     Some(&texture),
@@ -586,7 +562,7 @@ impl Studio {
                                 ui.strong(title);
                                 ui.small(RichText::new(desc).color(MUTED));
                                 if ui.button(tr(lang, "Выбрать", "Use")).clicked() {
-                                    chosen = Some((title, bytes));
+                                    chosen = Some(preset);
                                 }
                             });
                         });
@@ -597,32 +573,22 @@ impl Studio {
                 }
             });
         }
-        if let Some((name, bytes)) = chosen {
-            self.apply_preset_by_bytes(ui.ctx(), name, bytes, jump_to_paint);
+        if let Some(preset) = chosen {
+            self.apply_preset(preset, jump_to_paint);
         }
     }
 
-    pub(super) fn apply_preset_by_bytes(
-        &mut self,
-        ctx: &egui::Context,
-        name: &str,
-        bytes: &[u8],
-        jump_to_paint: bool,
-    ) {
-        match art::decode(bytes) {
+    pub(super) fn apply_preset(&mut self, preset: &Preset, jump_to_paint: bool) {
+        let name = tr(self.prefs.lang, preset.title.0, preset.title.1);
+        match art::decode(preset.bytes) {
             Ok(image) => {
                 self.add_art(name.to_owned(), image, art::Style::FullColor);
                 #[cfg(windows)]
-                if is_camo_name(name) {
-                    self.external_paint.profile.tile_repeat =
-                        self.external_paint.profile.tile_repeat.max(2);
-                    self.external_paint.profile.body_mask = true;
-                    if self.external_paint.attached.is_some() {
-                        self.external_paint
-                            .place_canvas_on_zone(wipeink_core::vision::BodyZone::FullBody);
+                {
+                    self.external_paint.solid = false;
+                    if preset.camo_button.is_some() {
+                        self.external_paint.configure_camo(self.prefs.lang);
                     }
-                    self.external_paint.refresh_body_mask(ctx);
-                    self.external_paint.profile.save();
                 }
                 if jump_to_paint {
                     self.page = Page::Paint;

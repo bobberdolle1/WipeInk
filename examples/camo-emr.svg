@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" shape-rendering="crispEdges">
+  <rect width="256" height="256" fill="#50583a"/>
+  <!-- One unit is one cell on a wrapped 32 by 32 grid. -->
+  <g transform="scale(8)">
+    <g fill="#6c7449">
+      <path d="M-4 7h3V5h4v1h3v2h3v2h2v3H8v2H5v-1H2v2h-4v-3h-3V9h1z"/>
+      <path transform="translate(32 0)" d="M-4 7h3V5h4v1h3v2h3v2h2v3H8v2H5v-1H2v2h-4v-3h-3V9h1z"/>
+      <path d="M14-3h4v1h4v2h2v2h3v3h-4v2h-4V5h-3V4h-3V2h-2v-3h3z"/>
+      <path transform="translate(0 32)" d="M14-3h4v1h4v2h2v2h3v3h-4v2h-4V5h-3V4h-3V2h-2v-3h3z"/>
+      <path d="M14 17h3v-2h4v1h2v2h4v3h-2v3h-4v-1h-2v3h-5v-2h-3v-3h2v-2h1zM4 23h3v-2h3v3H9v2H6v3H2v-3h2zM24 10h3v2h-3z"/>
+    </g>
+    <g fill="#645748">
+      <path d="M3-2h3v-1h3v2h3v2h2v2h-3v2H9V4H6V2H3z"/>
+      <path transform="translate(0 32)" d="M3-2h3v-1h3v2h3v2h2v2h-3v2H9V4H6V2H3z"/>
+      <path d="M-4 19h2v-2h5v2h3v3H3v2H1v2h-3v-2h-3v-3h1z"/>
+      <path transform="translate(32 0)" d="M-4 19h2v-2h5v2h3v3H3v2H1v2h-3v-2h-3v-3h1z"/>
+      <path d="M13 8h2V6h4v2h2v2h4v3h-2v2h-3v-2h-3v1h-3v-2h-3V9h2zM21 25h3v-2h3v2h2v3h-3v2h-4v-2h-3v-2h2zM7 16h3v2H7zM27 5h3v2h-3z"/>
+    </g>
+    <g fill="#303b2b">
+      <path d="M-3-3h5v2h2v2h3v2H5v2H2V3H0v1h-3V2h-2v-3h2z"/>
+      <path transform="translate(32 0)" d="M-3-3h5v2h2v2h3v2H5v2H2V3H0v1h-3V2h-2v-3h2z"/>
+      <path transform="translate(0 32)" d="M-3-3h5v2h2v2h3v2H5v2H2V3H0v1h-3V2h-2v-3h2z"/>
+      <path transform="translate(32 32)" d="M-3-3h5v2h2v2h3v2H5v2H2V3H0v1h-3V2h-2v-3h2z"/>
+      <path d="M8 11h3v2h2v2h3v3h-2v2h-3v-2H8v-2H5v-3h3zM27 11h2v2h3v2h-3v2h-3v-2h-2v-2h3zM0 13h2v2H0zM8 26h3v-2h3v2h3v3h-3v2h-2v-2H8zM21 17h2v2h3v2h-2v1h-3v-2h-2v-2h2zM16 3h2v2h-2zM4 22h2v2H4z"/>
+    </g>
+    <path fill="#858661" d="M1 8h3v2H2v1H0V9h1zM7 7h2v2H7zM19 3h3v1h2v2h-3V5h-2zM16 9h3v2h-3zM27 8h3v2h-3zM16 20h3v2h-2v2h-3v-2h2zM25 25h2v2h-2zM4 27h3v2H4z"/>
+  </g>
+</svg>

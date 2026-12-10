@@ -32,13 +32,13 @@ Instead of poking pixel-by-pixel like old sign clickers, WipeInk captures the ga
 
 ## How it compares
 
-|  | Dot-by-dot macros / sign bots | WipeInk v0.3.0 |
+|  | Dot-by-dot macros / sign bots | WipeInk |
 | --- | --- | --- |
 | Supported modes | Signs only (blind coords) | Auto-detects **Tattoo Chair (`4x8`, 32 colors)** and **Signs / Paintings / Neon (`4x16`, 64 colors)** |
 | Painting method | 1x1 pixel clicking | Multi-brush coarse fills, fine TSP detail passes, optional Bucket pre-fill |
 | Calibration | Manual clicks / guesswork | 1-click `BitBlt` CV (32/64 palette + `РАЗМЕР` slider + body silhouette or sign rectangle) |
 | Big murals & text | External Photoshop editing | Built-in **Mural Grid (`2x1`..`3x3`)** splitter and **Text & Clan Tag Studio** (`RU`/`EN`) |
-| Character angles | Manual guessing | One-click **`-90°` / `180°` / `+90°`** character rotation + viewport reset |
+| Character angles | Manual guessing | Automatic **Full Body → Orbit & Paint**, plus manual **`-90°` / `180°` / `+90°`** turns |
 | Reliability | Restart from scratch on crash/lag | Automatic **Checkpoint & Resume** + accurate pre-start **ETA** |
 | Recording | External screen recorder | Optional in-app **Timelapse GIF** exporter |
 | Color switching (30-40 FPS) | Often drops clicks | Dedicated UI click dwell (`25 ms` + `55 ms` + `40 ms`) |
@@ -49,20 +49,19 @@ Instead of poking pixel-by-pixel like old sign clickers, WipeInk captures the ga
 
 ### Quick start
 1. Grab **`WipeInk.exe`** (or **`WipeInk-portable-win-x64.zip`**) from the [latest release](https://github.com/bobberdolle1/WipeInk/releases/latest) and run it (if SmartScreen warns on an unsigned binary, click *More info -> Run anyway*).
-2. **Load or create artwork (`Sketch` tab)**: drop a `PNG`, `JPG`, `WebP`, `BMP`, or `SVG`, paste from clipboard (`Ctrl+V`), pick a built-in preset (including **Forest / Winter / Desert / Urban Camo**, Thief Stars, Church Domes, Spiderweb, Dagger & Rose), or generate outlined clan text / lettering directly in **Text & Clan Tag**. Use **Remove background** if the image has a solid border.
+2. **Load or create artwork**: import a picture, paste from the clipboard (Ctrl+V), pick a built-in stencil or camo (including MultiCam-style and EMR-style), or make a clan tag in **Sketch**. For a single color with no artwork, choose **Solid color** in **Paint**.
 3. **Capture Rust (`Paint` tab)**:
    - Open the **Tattoo Chair** or any **Sign / Painting / Neon** canvas in **Rust**.
    - `RustClient` is picked automatically. Click **Capture Window & Vision**.
    - WipeInk auto-detects Tattoo Chair (`4x8`, 32 colors) vs Sign Editor (`4x16`, 64 colors), finds the `РАЗМЕР` slider, and snaps to the wooden/metal sign rectangle (disabling body mask automatically for signs) or the character silhouette.
 4. **Place, rotate, or split murals**:
-   - Drag/resize the box directly on the preview, or click **Torso**, **Full Body**, **Head**, **Shoulder**, or **Full-body camo** (`2x2`/`3x3`).
-   - Use **`-90°` / `180°` / `+90°` / Reset** controls to turn the character for back or side tattoos.
+   - Drag or resize the preview box, or snap it to **Torso**, **Full Body**, **Head**, or **Shoulder**. **Full Body → Orbit & Paint** zooms out and turns the model automatically. Each view is masked separately; skin the editor does not show cannot be painted.
+   - Use **Left / Turn around / Right / Align** to choose a single view manually.
    - For multi-sign walls, pick **Mural Grid (`2x1`, `2x2`, `3x2`, `3x3`)** and step tile by tile across adjacent signs.
    - Check live quantized colors (**32/64 Rust colors**), **Dithering**, **Bucket pre-fill** (when available), and pre-start **ETA**.
 5. **Paint, resume & record**:
    - Click **START (`Ctrl+Shift+F9`)** or press `Ctrl+Shift+F9` inside Rust, optionally enable **Record Timelapse GIF**.
-   - Move your mouse (`>12 px`) or press **`Ctrl+Shift+F10` / `Esc`** to stop anytime; interrupted runs save a checkpoint so you can **Resume** from the exact stroke percent.
-   - Use **Verify & Touch-up** afterward to scan and fill missed pixels.
+   - Press **`Ctrl+Shift+F10` / `Esc`** or move the mouse to stop. Single-view runs support checkpoints and **Verify & Touch-up**. After a multi-view run, inspect and save the tattoo in Rust yourself.
 
 ### Hotkeys
 | Shortcut | Action |
@@ -79,19 +78,18 @@ Instead of poking pixel-by-pixel like old sign clickers, WipeInk captures the ga
 
 ### Быстрый старт
 1. Скачай **`WipeInk.exe`** (или **`WipeInk-portable-win-x64.zip`**) из [последнего релиза](https://github.com/bobberdolle1/WipeInk/releases/latest) и запусти (установка не нужна; на предупреждение SmartScreen нажми *Подробнее -> Выполнить в любом случае*).
-2. **Подготовь эскиз (`Эскиз`)**: перетащи `PNG`, `JPG`, `WebP`, `BMP` или `SVG`, вставь через `Ctrl+V`, выбери готовый шаблон (**Лесной / Зимний / Пустынный / Ночной камуфляж**, Воровские звёзды, Купола, Паутина, Кинжал и роза и др.) или сгенерируй надпись/клан-тег через **Текст / Тег клана**. Если есть сплошной фон по краям, нажми **Убрать фон**.
+2. **Подготовь эскиз**: загрузи картинку, вставь её через Ctrl+V, выбери трафарет или камуфляж (в том числе в стиле MultiCam и ЕМР) либо сделай тег клана в **Эскизе**. Чтобы красить одним цветом без эскиза, выбери **Заливка цветом** во вкладке **Нанесение**.
 3. **Захвати окно Rust (`Нанесение`)**:
    - Открой в Rust **тату-редактор** или любую **картину / деревянную / металлическую / неоновую табличку**.
    - WipeInk сам выберет `RustClient`, определит тип редактора (**Тату-кресло 32 цвета** или **Картина/табличка 64 цвета**), найдёт ползунок **`РАЗМЕР`**, подгонит рамку прямо под прямоугольник холста (отключив маску тела для табличек) или силуэт персонажа.
 4. **Размести, поверни или нарежь мурал**:
-   - Подвинь рамку по скриншоту или нажми **Торс**, **Фулл-бади**, **Лицо**, **Плечо** или **Камуфляж (фулл-бади)** (`2x2`/`3x3`).
-   - Для тату на спине или боках поворачивай модель прямо из WipeInk кнопками **`-90°` / `180°` / `+90°` / Сброс**.
+   - Подвинь рамку или нажми **Торс**, **Фулл-бади**, **Лицо** либо **Плечо**. **Фулл-бади → Обойти и нанести** отдаляет модель, поворачивает её и пересчитывает маску для каждого ракурса; скрытые участки недоступны для кисти.
+   - Для одного ракурса используй кнопки **Влево / Разворот / Вправо / Выровнять**.
    - Для больших панно на несколько табличек выбери сетку **Мурал (`2x1`, `2x2`, `3x2`, `3x3`)** и рисуй тайл за тайлом.
    - Перед стартом виден точный **ETA** в секундах/минутах и точный превью в 32/64 цветах игры.
 5. **Запуск, продолжение и таймлапс**:
    - Нажми **СТАРТ (`Ctrl+Shift+F9`)** или жми `Ctrl+Shift+F9` прямо в игре (при желании включи **Таймлапс GIF**).
-   - Остановка по **`Ctrl+Shift+F10`**, **`Esc`** или сдвигу мышки (`>12 px`). Незаконченный прогон сохраняется в чекпоинт, чтобы потом нажать **Продолжить** с нужного процента.
-   - После прохода нажми **Проверить и докрасить**, чтобы закрыть пропуски.
+   - Остановка: **`Ctrl+Shift+F10`**, **`Esc`** или сдвиг мышки. Чекпоинт и **Проверить и докрасить** доступны для одного ракурса. После кругового нанесения проверь и сохрани тату вручную в Rust.
 
 ### Горячие клавиши
 | Клавиши | Действие |

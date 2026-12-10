@@ -3794,7 +3794,7 @@ dependencies = [
 
 [[package]]
 name = "wipeink-app"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "arboard",
  "eframe",
@@ -3811,7 +3811,7 @@ dependencies = [
 
 [[package]]
 name = "wipeink-core"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "image",
  "png",

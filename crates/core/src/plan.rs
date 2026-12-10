@@ -147,6 +147,15 @@ pub enum PlanError {
 }
 
 pub fn plan(target: &RgbaImage, quality: Quality, custom_radius: u8) -> Result<Plan, PlanError> {
+    plan_with_radius_limit(target, quality, custom_radius, None)
+}
+
+pub(crate) fn plan_with_radius_limit(
+    target: &RgbaImage,
+    quality: Quality,
+    custom_radius: u8,
+    max_radius: Option<u8>,
+) -> Result<Plan, PlanError> {
     let started = Instant::now();
     let (width, height) = target.dimensions();
     let area = u64::from(width) * u64::from(height);
@@ -157,6 +166,7 @@ pub fn plan(target: &RgbaImage, quality: Quality, custom_radius: u8) -> Result<P
         return Err(PlanError::CanvasTooLarge(area));
     }
     let profile = quality.profile(custom_radius)?;
+    let radius = profile.radius.min(max_radius.unwrap_or(profile.radius));
     let reference_pixels = target.pixels().filter(|pixel| pixel[3] != 0).count();
     let mut preview = RgbaImage::new(width, height);
     let mut strokes = Vec::new();
@@ -168,8 +178,8 @@ pub fn plan(target: &RgbaImage, quality: Quality, custom_radius: u8) -> Result<P
             height: height as usize,
             strokes: &mut strokes,
         };
-        if profile.radius != 0 && width.min(height) >= 3 {
-            planner.coarse(profile.radius)?;
+        if radius != 0 && width.min(height) >= 3 {
+            planner.coarse(radius)?;
         }
         planner.refine(
             profile.min_detail_run,
@@ -403,10 +413,11 @@ fn batch_strokes(strokes: &mut [Stroke]) -> (usize, f64) {
     if strokes.is_empty() {
         return (0, 0.0);
     }
+    // Keep detail last across all colors, then route within each radius/color batch.
     strokes.sort_unstable_by_key(|stroke| {
         (
-            stroke.color,
             std::cmp::Reverse(stroke.radius),
+            stroke.color,
             stroke.start[1],
             stroke.start[0],
             stroke.end[1],
@@ -417,10 +428,10 @@ fn batch_strokes(strokes: &mut [Stroke]) -> (usize, f64) {
     let mut anchor: Option<[u32; 2]> = None;
     let mut batch_start = 0;
     while batch_start < strokes.len() {
-        let key = (strokes[batch_start].color, strokes[batch_start].radius);
+        let key = (strokes[batch_start].radius, strokes[batch_start].color);
         let mut batch_end = batch_start + 1;
         while batch_end < strokes.len()
-            && (strokes[batch_end].color, strokes[batch_end].radius) == key
+            && (strokes[batch_end].radius, strokes[batch_end].color) == key
         {
             batch_end += 1;
         }
@@ -1058,13 +1069,77 @@ mod tests {
             target.pixels().filter(|p| p[3] != 0).count()
         );
         assert!(plan.strokes.iter().any(|stroke| stroke.radius > 0));
-        assert_eq!(plan.metrics.color_changes, 1);
         assert!(plan.strokes.len() < plan.metrics.reference_pixels / 5);
         let mut simulator = Simulator::new(Arc::clone(&plan));
         assert!(simulator.start());
         finish(&mut simulator);
         assert_eq!(simulator.canvas(), plan.preview());
         assert_eq!(simulator.comparison().error, 0.0);
+    }
+
+    fn separated_color_regions() -> RgbaImage {
+        RgbaImage::from_fn(76, 40, |x, y| match (x, y) {
+            (4..=32, 3..=30) | (6..=12, 35) | (25, 37) => BLACK,
+            (43..=71, 3..=30) | (62..=68, 35) | (54, 37) => RED,
+            _ => CLEAR,
+        })
+    }
+
+    #[test]
+    fn finishes_all_coarse_color_batches_before_detail() {
+        let target = separated_color_regions();
+        let plan = Arc::new(plan(&target, Quality::HighQuality, 0).unwrap());
+        for color in [BLACK.0, RED.0] {
+            assert!(
+                plan.strokes
+                    .iter()
+                    .any(|stroke| stroke.color == color && stroke.radius > 0)
+            );
+        }
+        assert!(plan.strokes.windows(2).all(|pair| {
+            pair[0].radius > pair[1].radius
+                || (pair[0].radius == pair[1].radius && pair[0].color <= pair[1].color)
+        }));
+        assert_eq!(plan.strokes.last().unwrap().radius, 0);
+
+        let (width, height) = target.dimensions();
+        let (pixels, _) = target.as_raw().as_chunks::<4>();
+        for &stroke in &plan.strokes {
+            visit_spans(stroke, width as usize, height as usize, |start, end| {
+                assert!(
+                    pixels[start..end]
+                        .iter()
+                        .all(|&pixel| pixel == stroke.color)
+                );
+            });
+        }
+        let mut simulator = Simulator::new(plan);
+        assert!(simulator.start());
+        finish(&mut simulator);
+        assert_eq!(compare_same_size(&target, simulator.canvas()).error, 0.0);
+    }
+
+    #[test]
+    fn radius_limits_apply_to_every_quality_without_changing_detail_loss() {
+        let target = separated_color_regions();
+        for quality in Quality::ALL {
+            for limit in [0, 1] {
+                let plan = plan_with_radius_limit(&target, quality, 8, Some(limit)).unwrap();
+                assert_eq!(
+                    plan.strokes.iter().map(|stroke| stroke.radius).max(),
+                    Some(limit),
+                    "{quality:?}"
+                );
+                assert_eq!(plan.metrics.spill_pixels, 0);
+                assert_eq!(plan.metrics.mismatched_pixels, 0);
+                if limit == 0 {
+                    let allows_loss =
+                        matches!(quality, Quality::Turbo | Quality::Fast | Quality::Balanced);
+                    assert_eq!(plan.preview().get_pixel(25, 37)[3] == 0, allows_loss);
+                    assert_eq!(plan.preview().get_pixel(54, 37)[3] == 0, allows_loss);
+                }
+            }
+        }
     }
 
     #[test]
@@ -1278,8 +1353,6 @@ mod tests {
         let mut b = make_strokes();
         b.sort_unstable_by_key(|stroke| {
             (
-                stroke.color,
-                std::cmp::Reverse(stroke.radius),
                 stroke.start[1],
                 stroke.start[0],
                 stroke.end[1],

@@ -10,7 +10,7 @@ use wipeink_core::{art, body, plan, project::Project};
 pub(crate) struct Rendered {
     pub selected: Option<(usize, usize, RgbaImage)>,
     pub body_ink: RgbaImage,
-    pub high_res: Option<RgbaImage>,
+    pub high_res: Option<Arc<RgbaImage>>,
     pub plan: Result<Arc<plan::Plan>, String>,
     pub elapsed: std::time::Duration,
 }
@@ -122,17 +122,13 @@ fn render(job: Job) -> Rendered {
         .into_iter()
         .nth(selected_idx)
         .map(|image| (selected_idx, project.layers[selected_idx].asset, image));
-    let high_res = if job.body_target {
-        (body_ink.width() > 0 && body_ink.height() > 0).then(|| body_ink.clone())
-    } else {
-        project.layers.get(selected_idx).map(|layer| {
-            art::process(
-                &project.assets[layer.asset].image,
-                &layer.settings,
-                art::MAX_PROCESS_SIDE,
-            )
-        })
-    };
+    let high_res = project.layers.get(selected_idx).map(|layer| {
+        Arc::new(art::process(
+            &project.assets[layer.asset].image,
+            &layer.settings,
+            art::MAX_PROCESS_SIDE,
+        ))
+    });
     let source = if job.body_target {
         Some(&body_ink)
     } else {
@@ -163,7 +159,7 @@ mod tests {
     use wipeink_core::project::{Asset, Layer};
 
     #[test]
-    fn render_uses_full_res_designer_artwork_when_body_target_is_false() {
+    fn live_artwork_stays_full_size_with_mannequin_preview_enabled() {
         let mut project = Project::default();
         let img = RgbaImage::from_pixel(1024, 1024, image::Rgba([220, 80, 40, 255]));
         project.assets.push(Asset {
@@ -191,7 +187,9 @@ mod tests {
             selected: 0,
             body_target: true,
         });
-        let mhr = mannequin.high_res.expect("mannequin high_res");
-        assert_eq!(mhr.dimensions(), (body::WIDTH, body::HEIGHT));
+        let mhr = mannequin.high_res.expect("full size paint artwork");
+        assert_eq!(mhr, hr);
+        assert!(mhr.pixels().all(|pixel| pixel[3] == 255));
+        assert_eq!(mannequin.body_ink.dimensions(), (body::WIDTH, body::HEIGHT));
     }
 }

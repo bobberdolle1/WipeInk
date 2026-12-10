@@ -28,71 +28,137 @@ use crate::{
     widgets::{self, ACCENT, MUTED, SUCCESS, SURFACE},
 };
 
-pub(super) const EXAMPLES: [(&str, &str, &str, &[u8]); 11] = [
-    (
-        "Воровские звёзды",
-        "Thief Stars (8-pt)",
-        "Классическая восьмиконечная звезда с чёткой гранью.",
-        include_bytes!("../../../examples/vorovskie-zvezdy.svg"),
+pub(super) struct Preset {
+    title: (&'static str, &'static str),
+    description: (&'static str, &'static str),
+    bytes: &'static [u8],
+    camo_button: Option<(&'static str, &'static str)>,
+}
+
+const fn tattoo(
+    title: (&'static str, &'static str),
+    description: (&'static str, &'static str),
+    bytes: &'static [u8],
+) -> Preset {
+    Preset {
+        title,
+        description,
+        bytes,
+        camo_button: None,
+    }
+}
+
+const fn camo(
+    title: (&'static str, &'static str),
+    description: (&'static str, &'static str),
+    bytes: &'static [u8],
+    button: (&'static str, &'static str),
+) -> Preset {
+    Preset {
+        title,
+        description,
+        bytes,
+        camo_button: Some(button),
+    }
+}
+
+pub(super) const EXAMPLES: &[Preset] = &[
+    tattoo(
+        ("Змей", "Serpent"),
+        (
+            "Силуэт змеи с крупными просветами.",
+            "A coiled snake with bold negative space.",
+        ),
+        include_bytes!("../../../examples/tattoo-serpent.svg"),
     ),
-    (
-        "Купола",
-        "Church Domes",
-        "Три золотых купола с крестами на грудь или спину.",
-        include_bytes!("../../../examples/kupola.svg"),
+    tattoo(
+        ("Ворон", "Raven"),
+        ("Чёрный ворон в полёте.", "A black raven in flight."),
+        include_bytes!("../../../examples/tattoo-raven.svg"),
     ),
-    (
-        "Паутина",
-        "Spiderweb",
-        "Плотная паутина для плеча или локтя.",
-        include_bytes!("../../../examples/spiderweb.svg"),
+    tattoo(
+        ("Олдскульный кинжал", "Traditional Dagger"),
+        (
+            "Крупный контур, сталь и бордовый акцент.",
+            "Bold outlines, steel and a burgundy accent.",
+        ),
+        include_bytes!("../../../examples/tattoo-trad-dagger.svg"),
     ),
-    (
-        "Кинжал и роза",
-        "Dagger & Rose",
-        "Олдскульный кинжал сквозь красную розу.",
-        include_bytes!("../../../examples/dagger-rose.svg"),
+    tattoo(
+        ("Затмение", "Eclipse"),
+        (
+            "Солнечный диск с лучами и просветом.",
+            "A sun disc with cutouts and radial rays.",
+        ),
+        include_bytes!("../../../examples/tattoo-sunburst.svg"),
     ),
-    (
-        "Лесной камуфляж",
-        "Forest Camo",
-        "Бесшовный лесной камуфляж для фулл-бади заливки тела.",
+    camo(
+        ("Камуфляж в стиле MultiCam", "MultiCam-style Camo"),
+        (
+            "Неровные песочные, оливковые и коричневые пятна.",
+            "Organic tan, olive and brown patches.",
+        ),
+        include_bytes!("../../../examples/camo-multicam.svg"),
+        ("MultiCam", "MultiCam"),
+    ),
+    camo(
+        ("Камуфляж в стиле ЕМР", "EMR-style Camo"),
+        (
+            "Приглушённая зелёная цифра.",
+            "Muted green digital pixel clusters.",
+        ),
+        include_bytes!("../../../examples/camo-emr.svg"),
+        ("ЕМР", "EMR"),
+    ),
+    camo(
+        ("Лесной камуфляж", "Forest Camo"),
+        (
+            "Зелёные и коричневые пятна.",
+            "Green and brown woodland patches.",
+        ),
         include_bytes!("../../../examples/camo-forest.svg"),
+        ("Лес", "Forest"),
     ),
-    (
-        "Зимний камуфляж",
-        "Winter Camo",
-        "Снежно-серый осколочный камуфляж для зимнего биома.",
+    camo(
+        ("Зимний камуфляж", "Winter Camo"),
+        (
+            "Снежно-серая осколочная графика.",
+            "Angular snow-grey patches.",
+        ),
         include_bytes!("../../../examples/camo-snow.svg"),
+        ("Зима", "Winter"),
     ),
-    (
-        "Пустынный камуфляж",
-        "Desert Camo",
-        "Песочно-коричневый бесшовный камуфляж для пустыни.",
+    camo(
+        ("Пустынный камуфляж", "Desert Camo"),
+        ("Песочно-коричневый рисунок.", "Sand-and-brown patches."),
         include_bytes!("../../../examples/camo-desert.svg"),
+        ("Пустыня", "Desert"),
     ),
-    (
-        "Ночной камуфляж",
-        "Urban Stealth Camo",
-        "Тёмно-графитовый тактический камуфляж для ночных рейдов.",
+    camo(
+        ("Ночной камуфляж", "Urban Camo"),
+        ("Тёмно-графитовый рисунок.", "Dark charcoal pattern."),
         include_bytes!("../../../examples/camo-urban.svg"),
+        ("Город", "Urban"),
     ),
-    (
-        "Last Light",
-        "Last Light",
-        "Горный хребет в тёплой палитре.",
+    tattoo(
+        ("Last Light", "Last Light"),
+        ("Горный хребет в тёплой палитре.", "Warm mountain crest."),
         include_bytes!("../../../examples/last-light.svg"),
     ),
-    (
-        "Tide Mark",
-        "Tide Mark",
-        "Тонкие линии и акцент.",
+    tattoo(
+        ("Tide Mark", "Tide Mark"),
+        (
+            "Тонкие линии с цветовым акцентом.",
+            "Fine linework with a rust accent.",
+        ),
         include_bytes!("../../../examples/tide-mark.svg"),
     ),
-    (
-        "Wayfinder",
-        "Wayfinder",
-        "Геометрический компас с высоким контрастом.",
+    tattoo(
+        ("Wayfinder", "Wayfinder"),
+        (
+            "Контрастный геометрический компас.",
+            "High-contrast geometric compass.",
+        ),
         include_bytes!("../../../examples/wayfinder.svg"),
     ),
 ];
@@ -722,11 +788,12 @@ impl Studio {
             return;
         }
         let Some(output) = &self.rendered else { return };
-        let Some(image) = output
-            .high_res
-            .as_ref()
-            .or_else(|| output.selected.as_ref().map(|(_, _, img)| img))
-        else {
+        let image = if self.body_target {
+            Some(&output.body_ink)
+        } else {
+            output.high_res.as_deref()
+        };
+        let Some(image) = image else {
             self.fail(tr(
                 self.prefs.lang,
                 "Нет изображения для экспорта.",

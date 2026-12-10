@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0 (Automatic Full-Body Tattooing)
+
+- **Full Body → Orbit & Paint** zooms out, turns the model through 20 views, and paints against a fresh body mask at each angle. Check hands and feet before saving: occluded skin and areas outside the editor viewport can still be missed.
+- **Placement and preview** use the detected silhouette to place torso, face, and shoulder presets. Fit, Fill, and Stretch provide separate controls for framing artwork.
+- **Solid color, camo, and stencils** add a single-color mode without an image, MultiCam-style and EMR-style patterns, and new tattoo designs.
+- **Brush size** is checked against the active slider track rather than the numeric label. WipeInk stops before painting if it cannot verify the requested size.
+- **Local testing**: the optional Self Tattoo plugin opens the native editor for admins on an IPv4 loopback server.
+
 ## 0.3.4 (Chroma-Accurate Dark Quantization, Hard Brush Auto-Select & True 1.00 Slider Floor)
 
 - **Chroma-Faithful Dark & Neutral Matching (`art::quantize`)**: Fixed raw OKLab perceptual matching mapping near-black shadows (e.g. `[7, 10, 17]`) to saturated navy blue (`[20, 20, 52]`) and neutral greys to teal by adding chroma-axis weighting and a neutral-chroma guard so blacks stay true black and greys stay neutral grey.

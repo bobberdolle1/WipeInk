@@ -1960,16 +1960,21 @@ impl BrushSliderDetection {
     }
 }
 
-fn is_slider_green(px: [u8; 4]) -> bool {
-    px[3] >= MIN_ALPHA
-        && px[1] >= 65
-        && i16::from(px[1]) - i16::from(px[0]) >= 12
-        && i16::from(px[1]) - i16::from(px[2]) >= 18
+/// Distinguishes the filled portion of a Rust slider from its muted olive track.
+pub fn is_slider_fill_color([r, g, b, a]: [u8; 4]) -> bool {
+    a >= MIN_ALPHA && g >= 65 && g.saturating_sub(r) >= 16 && g.saturating_sub(b) >= 18
 }
 
-/// Locates the topmost green horizontal slider track (`РАЗМЕР`, brush size) in the
-/// right sidebar (or full image if narrow), preferring wide slider tracks with stacked
-/// sibling sliders below them (`РАЗМЕР` / `ИНТЕРВАЛ` / `ПРОЗРАЧНОСТЬ`).
+fn is_slider_track_surface(pixel: [u8; 4]) -> bool {
+    // Rust renders the empty track as opaque olive, distinct from the darker
+    // adjacent numeric input. Recognize it even when there is no green fill.
+    is_slider_fill_color(pixel)
+        || (pixel[3] >= MIN_ALPHA && rgb_delta(rgb(pixel), [71, 83, 53]) <= 4)
+}
+
+/// Locates the topmost horizontal slider track (`РАЗМЕР`, brush size) in the
+/// right sidebar (or full image if narrow), preferring stacked sibling sliders
+/// (`РАЗМЕР` / `ИНТЕРВАЛ` / `ПРОЗРАЧНОСТЬ`).
 pub fn detect_brush_slider(image: &RgbaImage) -> Option<BrushSliderDetection> {
     detect_brush_slider_above(image, None)
 }
@@ -1994,16 +1999,16 @@ fn detect_brush_slider_above(
     }
 
     #[derive(Clone, Copy)]
-    struct GreenRun {
+    struct TrackRun {
         y: u32,
         left: u32,
         right: u32,
     }
-    let mut row_runs: Vec<GreenRun> = Vec::new();
+    let mut row_runs: Vec<TrackRun> = Vec::new();
     for y in 0..search_bottom {
         let mut x = search_left;
         while x < search_right {
-            if !is_slider_green(image.get_pixel(x, y).0) {
+            if !is_slider_track_surface(image.get_pixel(x, y).0) {
                 x += 1;
                 continue;
             }
@@ -2012,9 +2017,12 @@ fn detect_brush_slider_above(
             let mut gap = 0;
             x += 1;
             while x < search_right {
-                if is_slider_green(image.get_pixel(x, y).0) {
+                let pixel = image.get_pixel(x, y).0;
+                if is_slider_track_surface(pixel) {
                     right = x + 1;
                     gap = 0;
+                } else if is_slider_readout_shade(rgb(pixel)) {
+                    break;
                 } else {
                     gap += 1;
                     if gap > 1 {
@@ -2024,12 +2032,12 @@ fn detect_brush_slider_above(
                 x += 1;
             }
             if right - left >= 2 {
-                row_runs.push(GreenRun { y, left, right });
+                row_runs.push(TrackRun { y, left, right });
             }
         }
     }
 
-    // Group vertically contiguous horizontal green runs into bar candidates.
+    // Group vertically contiguous runs into track candidates.
     let mut used = vec![false; row_runs.len()];
     let mut candidates: Vec<BrushSliderDetection> = Vec::new();
     for i in 0..row_runs.len() {
@@ -2042,7 +2050,7 @@ fn detect_brush_slider_above(
         let mut right = first.right;
         let mut top = first.y;
         let mut bottom = first.y + 1;
-        let mut green_pixels = first.right - first.left;
+        let mut track_pixels = first.right - first.left;
         for (j, run) in row_runs.iter().enumerate().skip(i + 1) {
             if used[j] {
                 continue;
@@ -2060,18 +2068,18 @@ fn detect_brush_slider_above(
                 right = right.max(run.right);
                 top = top.min(run.y);
                 bottom = bottom.max(run.y + 1);
-                green_pixels += run.right - run.left;
+                track_pixels += run.right - run.left;
             }
         }
         let bar_h = bottom - top;
         let bar_w = right - left;
-        let fill = green_pixels as f32 / (bar_h * bar_w) as f32;
-        if !(6..=44).contains(&bar_h) || bar_w < 2 || fill < 0.55 {
+        let coverage = track_pixels as f32 / (bar_h * bar_w) as f32;
+        if !(6..=44).contains(&bar_h) || bar_w < 2 || coverage < 0.55 {
             continue;
         }
 
-        // Measure ambient sidebar background above/below the bar so we can trace the dark
-        // inactive portion of the horizontal slider track to the right of the green fill.
+        // A darker track style may not match the olive seed. Trace its continuation
+        // against the local background, but never include the adjacent numeric input.
         let surround_right = (left + 64).min(search_right).max(right);
         let bg_color = sample_vertical_surround(image, left, surround_right, top, bottom);
         let mid_top = top + bar_h / 4;
@@ -2083,8 +2091,7 @@ fn detect_brush_slider_above(
         let mut tx = right;
         while tx < search_right {
             let col = median_column_rgb(image, tx, mid_top, mid_bot);
-            let near_bg = bg_color.is_some_and(|bg| rgb_delta(col, bg) <= 8);
-            if near_bg {
+            if slider_track_boundary(col, bg_color) {
                 break;
             }
             if let Some(ref_rgb) = track_ref {
@@ -2092,14 +2099,13 @@ fn detect_brush_slider_above(
                     track_right = tx + 1;
                     tx += 1;
                 } else {
-                    // Rust paints numeric labels (e.g. "8.00") directly over the right end of
-                    // the slider track. Look ahead over narrow text strokes to see if the track
-                    // resumes cleanly after the label instead of chopping the right 40-50px off.
+                    // Skip narrow overlaid text or decorations only when the same
+                    // track surface resumes before the numeric field or sidebar.
                     let mut resumed_at = None;
                     let look_limit = (tx + max_text_gap).min(search_right);
                     for lx in (tx + 1)..look_limit {
                         let lcol = median_column_rgb(image, lx, mid_top, mid_bot);
-                        if bg_color.is_some_and(|bg| rgb_delta(lcol, bg) <= 8) {
+                        if slider_track_boundary(lcol, bg_color) {
                             break;
                         }
                         if rgb_delta(lcol, ref_rgb) <= 18 {
@@ -2134,15 +2140,22 @@ fn detect_brush_slider_above(
             continue;
         }
         let bounds = PixelRect::new(left, top, track_right, bottom);
-        let fill_bounds = PixelRect::new(left, top, right, bottom);
+        let support = (mid_bot - mid_top) / 2 + 1;
+        let fill_right = (left..track_right)
+            .find(|&x| {
+                (mid_top..mid_bot)
+                    .filter(|&y| is_slider_fill_color(image.get_pixel(x, y).0))
+                    .nth((support - 1) as usize)
+                    .is_none()
+            })
+            .unwrap_or(track_right);
+        let fill_bounds = PixelRect::new(left, top, fill_right, bottom);
         let y_mid = top as f32 + bar_h as f32 * 0.5;
-        let left_pad = 1.5_f32.min(track_w as f32 * 0.25);
-        let right_pad = (bar_h as f32 * 0.25).clamp(2.0, 4.0);
-        let track_start = Point::new(left as f32 + left_pad, y_mid);
-        let track_end = Point::new((track_right as f32 - right_pad).max(track_start.x), y_mid);
-        let current_ratio = ((right - left) as f32 / track_w as f32).clamp(0.0, 1.0);
+        let track_start = Point::new(left as f32 + 1.0, y_mid);
+        let track_end = Point::new((track_right - 1) as f32, y_mid);
+        let current_ratio = (fill_right - left) as f32 / track_w as f32;
         let aspect = (track_w as f32 / bar_h as f32).min(20.0) / 20.0;
-        let confidence = (0.65 * fill.min(1.0) + 0.35 * aspect).clamp(0.0, 1.0);
+        let confidence = (0.65 * coverage.min(1.0) + 0.35 * aspect).clamp(0.0, 1.0);
         candidates.push(BrushSliderDetection {
             bounds,
             track_start,
@@ -2188,6 +2201,14 @@ fn detect_brush_slider_above(
     let mut winner = candidates.swap_remove(best_idx);
     winner.confidence = (winner.confidence + 0.10 * chain_below[best_idx].min(2) as f32).min(1.0);
     Some(winner)
+}
+
+fn slider_track_boundary(color: [u8; 3], background: Option<[u8; 3]>) -> bool {
+    is_slider_readout_shade(color) || background.is_some_and(|bg| rgb_delta(color, bg) <= 8)
+}
+
+fn is_slider_readout_shade(color: [u8; 3]) -> bool {
+    rgb_delta(color, [62, 74, 48]) <= 5
 }
 
 fn is_stacked_slider_pair(
@@ -2718,7 +2739,11 @@ pub fn detect_hard_brush_tool(
 ) -> Option<PixelPoint> {
     let (w, h) = image.dimensions();
     let region_left = sidebar_x.min(w);
-    let band_bottom = slider_top.unwrap_or(h * 32 / 100).saturating_sub(4).min(h);
+    let slider_top = slider_top?;
+    if slider_top >= h {
+        return None;
+    }
+    let band_bottom = slider_top.saturating_sub(4);
     let band_top = band_bottom.saturating_sub((h / 10).max(28));
     if w.saturating_sub(region_left) < 40 || band_bottom.saturating_sub(band_top) < 12 {
         return None;
@@ -2739,7 +2764,7 @@ pub fn detect_hard_brush_tool(
     }
     let min_side = (h / 110).max(6);
     let max_side = (h / 12).max(64);
-    let mut icons: Vec<PixelRect> = collect_mask_components(&mask)
+    let icons: Vec<PixelRect> = collect_mask_components(&mask)
         .into_iter()
         .filter_map(|comp| {
             let rect = mask_cells_to_screen_rect(
@@ -2758,28 +2783,37 @@ pub fn detect_hard_brush_tool(
             ((0.50..=2.0).contains(&aspect) && fill >= 0.30).then_some(rect)
         })
         .collect();
-    icons.sort_by_key(|r| (r.top, r.left));
 
-    for anchor in &icons {
-        let ay = anchor.center().y;
-        let ah = anchor.height() as f32;
-        let aw = anchor.width() as f32;
-        let mut row: Vec<PixelRect> = icons
-            .iter()
-            .copied()
-            .filter(|c| (c.center().y - ay).abs() <= ah.max(12.0) * 0.75)
-            .collect();
-        row.sort_by_key(|r| r.left);
-        row.dedup_by(|a, b| (a.center().x - b.center().x).abs() < aw.max(12.0) * 0.65);
-        if (5..=7).contains(&row.len()) {
-            let slot3 = row[row.len() - 5].center();
-            return Some(PixelPoint::new(
-                slot3.x.round() as u32,
-                slot3.y.round() as u32,
-            ));
-        }
-    }
-    None
+    icons
+        .iter()
+        .filter_map(|anchor| {
+            let ay = anchor.center().y;
+            let y_tolerance = (anchor.height() as f32 * 0.35).max(3.0);
+            let mut centers = icons
+                .iter()
+                .copied()
+                .map(PixelRect::center)
+                .filter(|center| (center.y - ay).abs() <= y_tolerance);
+            let mut row = [Point::default(); 7];
+            for center in &mut row {
+                *center = centers.next()?;
+            }
+            if centers.next().is_some() {
+                return None;
+            }
+            row.sort_by(|a, b| a.x.total_cmp(&b.x));
+            let pitch = (row[6].x - row[0].x) / 6.0;
+            if pitch < min_side as f32
+                || row
+                    .windows(2)
+                    .any(|pair| ((pair[1].x - pair[0].x) - pitch).abs() > pitch * 0.20)
+            {
+                return None;
+            }
+            Some(row[2])
+        })
+        .max_by(|a, b| a.y.total_cmp(&b.y))
+        .map(|slot| PixelPoint::new(slot.x.round() as u32, slot.y.round() as u32))
 }
 
 /// Detects the 3 top-left blue viewport rotation/reset controls (`↺ ✛ ↻`) when present.
@@ -2846,246 +2880,605 @@ pub fn detect_rotate_controls(image: &RgbaImage, sidebar_x: u32) -> Option<Viewp
     None
 }
 
-/// Suggests a tight chest / upper-torso placement `PixelRect` within the left character
-/// viewport (`0..sidebar_x.unwrap_or(image.width() * 72 / 100)`), skipping the head/face
-/// at the top of tall silhouettes and falling back to the tight silhouette bounding box
-/// when the detected foreground region is small.
+/// Detects the character in the viewport left of the editor sidebar. Returns no mask
+/// when the backdrop and UI do not contain a plausible foreground silhouette.
+///
+/// The returned mask is in screenshot coordinates and can be used both to clip
+/// paint and to suggest a placement with [`suggest_mask_zone_placement`].
+pub fn detect_body_silhouette(image: &RgbaImage, sidebar_x: Option<u32>) -> Option<Mask> {
+    let (w, h) = image.dimensions();
+    let vp_right = sidebar_x.unwrap_or(w.saturating_mul(72) / 100).min(w);
+    if vp_right < 16 || h < 16 {
+        return None;
+    }
+    let bounds = PixelRect::new(0, 0, vp_right, h);
+    let backdrop = estimate_region_bg(image, bounds);
+    let viewport_flat = flat_body_backdrop(image, bounds, backdrop);
+
+    // At a close zoom the model can occupy both backdrop probes for every row
+    // below the shoulders. Learn the flat backdrop from the exposed upper corners.
+    let upper = PixelRect::new(0, h / 8, vp_right, h / 3);
+    let left = PixelRect::new(vp_right / 16, upper.top, vp_right / 5, upper.bottom);
+    let right = PixelRect::new(
+        vp_right - left.right,
+        upper.top,
+        vp_right - left.left,
+        upper.bottom,
+    );
+    if !viewport_flat || !flat_body_backdrop(image, left, backdrop) {
+        let corner = estimate_region_bg(image, left);
+        if flat_body_backdrop(image, left, corner)
+            && flat_body_backdrop(image, right, corner)
+            && let Some(body) =
+                retain_body_component(image, segment_flat_body(image, bounds, corner, upper), true)
+        {
+            return Some(body);
+        }
+    }
+
+    let mask = if viewport_flat {
+        segment_flat_body(image, bounds, backdrop, bounds)
+    } else {
+        segment_body_foreground(image, bounds, backdrop)
+    };
+    retain_body_component(image, mask, false)
+}
+
+fn retain_body_component(image: &RgbaImage, mut mask: Mask, cropped_only: bool) -> Option<Mask> {
+    let components = collect_mask_components(&mask);
+    let (body, _) = components
+        .iter()
+        .enumerate()
+        .filter(|(_, comp)| looks_like_body(image, &mask, comp, cropped_only))
+        .max_by_key(|(_, comp)| comp.cells.len())?;
+    for (i, comp) in components.into_iter().enumerate() {
+        if i != body {
+            for idx in comp.cells {
+                mask.marked[idx] = false;
+            }
+        }
+    }
+    Some(mask)
+}
+
+fn flat_body_backdrop(image: &RgbaImage, bounds: PixelRect, reference: [u8; 3]) -> bool {
+    let mut matching = 0;
+    let mut total = 0;
+    for y in (bounds.top..bounds.bottom).step_by((bounds.height() / 96).max(1) as usize) {
+        for x in (bounds.left..bounds.right).step_by((bounds.width() / 96).max(1) as usize) {
+            let p = image.get_pixel(x, y).0;
+            matching += (p[3] >= 128 && rgb_delta(rgb(p), reference) <= 2) as usize;
+            total += 1;
+        }
+    }
+    matching * 3 >= total * 2
+}
+
+fn segment_flat_body(
+    image: &RgbaImage,
+    mut bounds: PixelRect,
+    backdrop: [u8; 3],
+    exposed: PixelRect,
+) -> Mask {
+    // The palette/slider can give a point inside the sidebar, not its left edge.
+    // Recover the last backdrop column before that panel joins a clipped arm.
+    let rows = (exposed.top..exposed.bottom).step_by((exposed.height() / 96).max(1) as usize);
+    let count = rows.len();
+    let matching = |x| {
+        rows.clone()
+            .filter(|&y| rgb_delta(rgb(image.get_pixel(x, y).0), backdrop) <= 3)
+            .count()
+    };
+    if matching(bounds.right - 1) * 4 <= count {
+        let search_left = bounds.right - bounds.width() / 12;
+        if let Some(x) = (search_left..bounds.right - 1)
+            .rev()
+            .find(|&x| matching(x) * 3 >= count * 2)
+        {
+            bounds.right = x + 1;
+        }
+    }
+    let size = reduced_size(bounds, 1024);
+    let marked = (0..size[1])
+        .flat_map(|y| (0..size[0]).map(move |x| at_fraction(image, bounds, [x, y], size)))
+        .map(|p| p[3] >= 128 && rgb_delta(rgb(p), backdrop) > 3)
+        .collect();
+    Mask {
+        bounds,
+        size,
+        marked,
+    }
+}
+
+fn segment_body_foreground(image: &RgbaImage, bounds: PixelRect, reference: [u8; 3]) -> Mask {
+    // Unlike perimeter flood-fill, compare even enclosed pixels against the backdrop:
+    // a hole between a bent arm and the torso must not become paintable.
+    let size = reduced_size(bounds, 1024);
+    let [w, h] = size;
+    let mut marked = Vec::with_capacity(w as usize * h as usize);
+    let left_xs: [u32; 9] = std::array::from_fn(|i| (w - 1) * (4 + 2 * i as u32) / 100);
+    let right_xs = left_xs.map(|x| w - 1 - x);
+    let anchor = left_xs[4] as f32;
+    let inv_span = 1.0 / (right_xs[4] - left_xs[4]) as f32;
+    for y in 0..h {
+        let sample = |x| at_fraction(image, bounds, [x, y], size);
+        let left_samples = left_xs.map(sample);
+        let right_samples = right_xs.map(sample);
+        let median = |samples: [[u8; 4]; 9]| -> [u8; 4] {
+            std::array::from_fn(|channel| {
+                let mut values = samples.map(|p| p[channel]);
+                *values.select_nth_unstable(4).1
+            })
+        };
+        let left = median(left_samples);
+        let right = median(right_samples);
+        let (use_left, use_right) = match (left[3] >= 128, right[3] >= 128) {
+            (true, true) if rgb_delta(rgb(left), rgb(right)) > 24 => {
+                // A panel or clothing can cover one probe band. Trust the side
+                // closer to the viewport's usual backdrop instead of blending it in.
+                let use_left = rgb_delta(rgb(left), reference) <= rgb_delta(rgb(right), reference);
+                (use_left, !use_left)
+            }
+            sides => sides,
+        };
+        if !use_left && !use_right {
+            marked.extend((0..w).map(|x| sample(x)[3] >= 128));
+            continue;
+        }
+        let left_color = rgb(if use_left { left } else { right });
+        let right_color = rgb(if use_right { right } else { left });
+        let backdrop = |x| {
+            let t = (x as f32 - anchor) * inv_span;
+            std::array::from_fn(|c| {
+                let a = f32::from(left_color[c]);
+                (a + (f32::from(right_color[c]) - a) * t).round() as u8
+            })
+        };
+        let noise = |xs: [u32; 9], samples: [[u8; 4]; 9]| {
+            let mut deltas =
+                std::array::from_fn::<_, 9, _>(|i| rgb_delta(rgb(samples[i]), backdrop(xs[i])));
+            *deltas.select_nth_unstable(4).1
+        };
+        let left_noise = use_left.then(|| noise(left_xs, left_samples));
+        let right_noise = use_right.then(|| noise(right_xs, right_samples));
+        let spread = left_noise.into_iter().chain(right_noise).min().unwrap_or(0);
+        let tolerance = 3 + spread.min(5) * 2;
+        marked.extend((0..w).map(|x| {
+            let p = sample(x);
+            p[3] >= 128 && rgb_delta(rgb(p), backdrop(x)) > tolerance
+        }));
+    }
+    Mask {
+        bounds,
+        size,
+        marked,
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct BodySpan {
+    left: usize,
+    right: usize,
+}
+
+impl BodySpan {
+    fn from_row(row: &[bool]) -> Self {
+        row.iter()
+            .position(|&b| b)
+            .map_or(Self::default(), |left| Self {
+                left,
+                right: row.iter().rposition(|&b| b).unwrap() + 1,
+            })
+    }
+
+    fn width(self) -> usize {
+        self.right - self.left
+    }
+
+    fn center(self) -> usize {
+        self.left + self.width() / 2
+    }
+
+    fn union(self, other: Self) -> Self {
+        if self.width() == 0 {
+            other
+        } else if other.width() == 0 {
+            self
+        } else {
+            Self {
+                left: self.left.min(other.left),
+                right: self.right.max(other.right),
+            }
+        }
+    }
+}
+
+fn fills_cropped_view(rows: &[BodySpan], viewport_width: usize) -> bool {
+    let n = rows.len();
+    let centered =
+        |row: &BodySpan| row.left <= viewport_width / 2 && row.right > viewport_width / 2;
+    let narrow_top = rows[n / 8..n / 3]
+        .iter()
+        .filter(|row| centered(row) && row.width() * 2 <= viewport_width)
+        .count();
+    let flaring = rows[n / 4..n * 3 / 4]
+        .iter()
+        .filter(|row| row.width() * 2 > viewport_width && row.width() * 4 < viewport_width * 3)
+        .count();
+    let broad_bottom = rows[n / 2..]
+        .iter()
+        .filter(|row| row.width() * 4 >= viewport_width * 3)
+        .count();
+    // A clipped neck opens into a broad back, not an abrupt rectangular panel.
+    narrow_top >= (n / 10).max(2) && flaring >= (n / 16).max(2) && broad_bottom >= (n / 4).max(2)
+}
+
+fn looks_like_body(
+    image: &RgbaImage,
+    mask: &Mask,
+    comp: &MaskComponent,
+    cropped_only: bool,
+) -> bool {
+    let [mw, mh] = mask.size;
+    let (mw, mh) = (mw as usize, mh as usize);
+    let width = comp.x_max - comp.x_min + 1;
+    let height = comp.y_max - comp.y_min + 1;
+    let cx = comp.x_min + width / 2;
+    let cy = comp.y_min + height / 2;
+    if width < (mw / 25).max(5)
+        || height < (mh / 12).max(5)
+        || !(mw / 5..=mw * 4 / 5).contains(&cx)
+        || !(mh / 5..=mh * 4 / 5).contains(&cy)
+    {
+        return false;
+    }
+    let tall = height * 5 >= mh;
+    let wide = width * 5 >= mw * 4;
+    let reaches_top_and_bottom = comp.y_min <= mh / 20 && comp.y_max + 1 >= mh - mh / 20;
+    if cropped_only && (!reaches_top_and_bottom || width * 4 < mw * 3) {
+        return false;
+    }
+    let mut spans = Vec::new();
+    if tall {
+        spans.resize(height, BodySpan::default());
+        for &idx in &comp.cells {
+            let x = idx % mw;
+            let span = &mut spans[idx / mw - comp.y_min];
+            *span = span.union(BodySpan {
+                left: x,
+                right: x + 1,
+            });
+        }
+        if reaches_top_and_bottom && fills_cropped_view(&spans, mw) {
+            return true;
+        }
+    }
+    if cropped_only {
+        return false;
+    }
+    if wide {
+        if !tall {
+            return false;
+        }
+        let broad = |row: &BodySpan| row.width() * 4 >= mw * 3;
+        // A wide, horizontal arm band needs narrower rows above and below it.
+        // If no row is this wide, the component may still be a diagonal pose.
+        if let Some(first) = spans.iter().position(broad) {
+            let last = spans.iter().rposition(broad).unwrap();
+            let slim_centered = |row: &&BodySpan| {
+                row.left <= mw / 2 && row.right > mw / 2 && row.width() * 2 <= width
+            };
+            let min_slim_rows = (height / 12).max(2);
+            return spans[..first].iter().filter(slim_centered).count() >= min_slim_rows
+                && spans[last + 1..].iter().filter(slim_centered).count() >= min_slim_rows
+                && spans[first..=last].iter().filter(|row| broad(row)).count()
+                    >= (height / 25).max(2);
+        }
+    }
+    if comp.cells.len() * 4 < width * height {
+        return false;
+    }
+
+    // UI panels maintain their outside width through the middle rows. A real
+    // silhouette tapers and has visible edges, unlike a smooth backdrop gradient.
+    if tall {
+        let mut min_span = width;
+        let mut max_span = 0;
+        let mut visible_edges = 0;
+        for percent in [15, 30, 50, 70, 85] {
+            let offset = (height - 1) * percent / 100;
+            let y = comp.y_min + offset;
+            let span = spans[offset];
+            let left = span.left;
+            let right = span.right - 1;
+            min_span = min_span.min(span.width());
+            max_span = max_span.max(span.width());
+
+            let edge_visible = |inside, outside| {
+                let sample = |x| at_fraction(image, mask.bounds, [x, y as u32], mask.size);
+                let a = sample(inside as u32);
+                let b = sample(outside as u32);
+                rgb_delta(rgb(a), rgb(b)) >= 4 || a[3].abs_diff(b[3]) >= 128
+            };
+            visible_edges += (left >= 2 && edge_visible(left, left - 2)) as usize;
+            visible_edges += (right + 2 < mw && edge_visible(right, right + 2)) as usize;
+        }
+        if min_span * 5 <= max_span * 4 && visible_edges >= 3 {
+            return true;
+        }
+    }
+
+    // A small exposed skin region may not have enough outline for body proportions.
+    // Require skin-like color evidence as well, rather than picking a compact UI icon.
+    if width * 5 >= mw || height * 5 >= mh || width > height * 2 || height > width * 2 {
+        return false;
+    }
+    let mut warm = 0;
+    let mut total = 0;
+    for &idx in comp.cells.iter().step_by((comp.cells.len() / 16).max(1)) {
+        let at = [(idx % mw) as u32, (idx / mw) as u32];
+        let [r, g, b, _] = at_fraction(image, mask.bounds, at, mask.size);
+        warm += (r >= 96 && r.saturating_sub(g) >= 12 && g.saturating_sub(b) >= 8) as usize;
+        total += 1;
+    }
+    warm * 4 >= total * 3
+}
+
+/// Suggests a tight chest / upper-torso placement in the left character viewport.
 pub fn suggest_body_placement(image: &RgbaImage, sidebar_x: Option<u32>) -> Option<PixelRect> {
     suggest_zone_placement(image, sidebar_x, BodyZone::Torso)
 }
 
-/// Suggests a placement `PixelRect` for the requested [`BodyZone`] within the left character
-/// viewport (`0..sidebar_x.unwrap_or(image.width() * 72 / 100)`).
+/// Detects a character silhouette and suggests placement for the requested [`BodyZone`].
 pub fn suggest_zone_placement(
     image: &RgbaImage,
     sidebar_x: Option<u32>,
     zone: BodyZone,
 ) -> Option<PixelRect> {
-    let (w, h) = image.dimensions();
-    if w < 16 || h < 16 {
-        return None;
-    }
-    let vp_right = sidebar_x.unwrap_or(w * 72 / 100).min(w);
-    if vp_right < 16 {
-        return None;
-    }
-    let viewport = PixelRect::new(0, 0, vp_right, h);
-    let mask = extract_body_mask(image, viewport);
-    let [mw, mh] = mask.size;
-    if mw == 0 || mh == 0 {
-        return None;
-    }
-    let (mwu, mhu) = (mw as usize, mh as usize);
-
-    // Collect connected foreground components so small corner UI artifacts do not
-    // distort the character silhouette bounds.
-    let components = collect_mask_components(&mask);
-
-    let main_idx = components
-        .iter()
-        .enumerate()
-        .max_by_key(|(_, comp)| comp.cells.len())
-        .map(|(idx, _)| idx)?;
-    let main_len = components[main_idx].cells.len();
-    if main_len < 4 {
-        return None;
-    }
-    let main_x_min = components[main_idx].x_min;
-    let main_x_max = components[main_idx].x_max;
-
-    let mut body_marked = vec![false; mwu * mhu];
-    let (mut sil_x0, mut sil_y0) = (mwu, mhu);
-    let (mut sil_x1, mut sil_y1) = (0_usize, 0_usize);
-    for (idx, comp) in components.iter().enumerate() {
-        let mid_x = (comp.x_min + comp.x_max) / 2;
-        let aligned_secondary =
-            comp.cells.len() >= main_len / 8 && mid_x >= main_x_min && mid_x <= main_x_max;
-        if idx == main_idx || aligned_secondary {
-            for &cell in &comp.cells {
-                body_marked[cell] = true;
-                let x = cell % mwu;
-                let y = cell / mwu;
-                sil_x0 = sil_x0.min(x);
-                sil_y0 = sil_y0.min(y);
-                sil_x1 = sil_x1.max(x);
-                sil_y1 = sil_y1.max(y);
-            }
-        }
-    }
-
-    let to_screen_rect = |mx0: usize, my0: usize, mx1: usize, my1: usize| -> PixelRect {
-        mask_cells_to_screen_rect(viewport, [mw, mh], [mx0, my0, mx1, my1])
-    };
-
-    let sil_rect = to_screen_rect(sil_x0, sil_y0, sil_x1, sil_y1);
-    if zone == BodyZone::FullBody {
-        return Some(sil_rect);
-    }
-    let sil_h_cells = sil_y1 - sil_y0 + 1;
-    let min_tall_px = (viewport.height() / 5).max(48);
-    if sil_rect.height() < min_tall_px || sil_rect.width() < 24 || sil_h_cells < 20 {
-        return Some(sil_rect);
-    }
-
-    if zone == BodyZone::Head {
-        let head_y1 = (sil_y0 + (sil_h_cells * 21 / 100)).min(sil_y1);
-        let (mut hx0, mut hx1) = (sil_x1, sil_x0);
-        for my in sil_y0..=head_y1 {
-            let row_off = my * mwu;
-            for mx in sil_x0..=sil_x1 {
-                if body_marked[row_off + mx] {
-                    hx0 = hx0.min(mx);
-                    hx1 = hx1.max(mx);
-                }
-            }
-        }
-        if hx1 > hx0 && head_y1 > sil_y0 {
-            let head_rect = to_screen_rect(hx0, sil_y0, hx1, head_y1);
-            if head_rect.width() >= 8 && head_rect.height() >= 8 {
-                return Some(head_rect);
-            }
-        }
-        return Some(sil_rect);
-    }
-
-    let head_skip_y = sil_y0 + (sil_h_cells * 20 / 100);
-    let torso_cap_y = (sil_y0 + (sil_h_cells * 60 / 100)).min(sil_y1);
-    if torso_cap_y <= head_skip_y {
-        return Some(sil_rect);
-    }
-
-    let mut sum_x = 0_u64;
-    let mut count_fg = 0_u64;
-    for my in head_skip_y..=torso_cap_y {
-        let row_off = my * mwu;
-        for mx in sil_x0..=sil_x1 {
-            if body_marked[row_off + mx] {
-                sum_x += mx as u64;
-                count_fg += 1;
-            }
-        }
-    }
-    if count_fg == 0 {
-        return Some(sil_rect);
-    }
-    let cx = (sum_x / count_fg) as usize;
-
-    if zone == BodyZone::Shoulder {
-        let sh_y0 = sil_y0 + (sil_h_cells * 24 / 100);
-        let sh_y1 = (sil_y0 + (sil_h_cells * 66 / 100)).min(sil_y1);
-        let sh_x0 = cx.max(sil_x0);
-        let mut sx1 = sh_x0;
-        let mut sy0 = sh_y1;
-        let mut sy1 = sh_y0;
-        for my in sh_y0..=sh_y1 {
-            let row_off = my * mwu;
-            for mx in sh_x0..=sil_x1 {
-                if body_marked[row_off + mx] {
-                    sx1 = sx1.max(mx);
-                    sy0 = sy0.min(my);
-                    sy1 = sy1.max(my);
-                }
-            }
-        }
-        if sx1 > sh_x0 + 2 && sy1 > sy0 + 2 {
-            let sh_rect = to_screen_rect(sh_x0, sy0, sx1, sy1);
-            if sh_rect.width() >= 8 && sh_rect.height() >= 8 {
-                return Some(sh_rect);
-            }
-        }
-        return Some(sil_rect);
-    }
-
-    let leg_split_floor_y = sil_y0 + (sil_h_cells * 42 / 100);
-    let mut torso_rows: Vec<(usize, usize, usize)> = Vec::new();
-    let mut gap_streak = 0_usize;
-    for my in head_skip_y..=torso_cap_y {
-        let row_off = my * mwu;
-        if let Some((seg_l, seg_r)) =
-            central_foreground_segment(&body_marked[row_off..row_off + mwu], sil_x0, sil_x1, cx)
-        {
-            gap_streak = 0;
-            torso_rows.push((my, seg_l, seg_r));
-        } else if my >= leg_split_floor_y && !torso_rows.is_empty() {
-            gap_streak += 1;
-            if gap_streak >= 3 {
-                break;
-            }
-        }
-    }
-    if torso_rows.len() < 4 {
-        return Some(sil_rect);
-    }
-
-    let mut widths: Vec<usize> = torso_rows.iter().map(|&(_, l, r)| r - l + 1).collect();
-    let mid = widths.len() / 2;
-    let med_w = *widths.select_nth_unstable(mid).1;
-
-    // Trim narrow neck rows right below the 20% head-skip boundary if shoulders widen below.
-    let neck_trim_limit = sil_y0 + (sil_h_cells * 34 / 100);
-    let mut start_idx = 0;
-    while start_idx + 4 < torso_rows.len()
-        && torso_rows[start_idx].0 <= neck_trim_limit
-        && (torso_rows[start_idx].2 - torso_rows[start_idx].1 + 1) * 100 < med_w * 60
-    {
-        start_idx += 1;
-    }
-    let trimmed = &torso_rows[start_idx..];
-    if trimmed.len() < 4 {
-        return Some(sil_rect);
-    }
-
-    let mut lefts: Vec<usize> = trimmed.iter().map(|&(_, l, _)| l).collect();
-    let mut rights: Vec<usize> = trimmed.iter().map(|&(_, _, r)| r).collect();
-    let t_mid = trimmed.len() / 2;
-    let med_l = *lefts.select_nth_unstable(t_mid).1;
-    let med_r = *rights.select_nth_unstable(t_mid).1;
-    if med_r <= med_l {
-        return Some(sil_rect);
-    }
-
-    let span_w = med_r - med_l + 1;
-    let inset_x = if span_w >= 20 { span_w / 10 } else { 0 };
-    let box_l = (med_l + inset_x).min(cx);
-    let box_r = med_r.saturating_sub(inset_x).max(cx);
-    let box_y0 = trimmed.first().unwrap().0;
-    let box_y1 = trimmed.last().unwrap().0;
-    if box_r <= box_l || box_y1 <= box_y0 {
-        return Some(sil_rect);
-    }
-
-    let chest_rect = to_screen_rect(box_l, box_y0, box_r, box_y1);
-    if chest_rect.width() < 8 || chest_rect.height() < 8 {
-        Some(sil_rect)
-    } else {
-        Some(chest_rect)
-    }
+    let mask = detect_body_silhouette(image, sidebar_x)?;
+    suggest_mask_zone_placement(&mask, zone)
 }
 
-fn central_foreground_segment(
-    row: &[bool],
-    x0: usize,
-    x1: usize,
-    cx: usize,
-) -> Option<(usize, usize)> {
-    let seed = if row[cx] {
-        Some(cx)
-    } else if cx > x0 && row[cx - 1] {
-        Some(cx - 1)
-    } else if cx < x1 && row[cx + 1] {
-        Some(cx + 1)
+/// Suggests placement for the requested [`BodyZone`] using an existing silhouette mask.
+/// A cropped view may not show the requested zone. This does not re-segment the screenshot.
+pub fn suggest_mask_zone_placement(mask: &Mask, zone: BodyZone) -> Option<PixelRect> {
+    let viewport = mask.bounds;
+    let [mw, mh] = mask.size;
+    if mw == 0 || mh == 0 || viewport.area() == 0 {
+        return None;
+    }
+    let (mw, mh) = (mw as usize, mh as usize);
+    let mut rows = Vec::with_capacity(if zone == BodyZone::FullBody { 0 } else { mh });
+    let mut outline = BodySpan::default();
+    let (mut top, mut bottom) = (mh, 0);
+    for (y, row) in mask.marked.chunks_exact(mw).take(mh).enumerate() {
+        let span = BodySpan::from_row(row);
+        if zone != BodyZone::FullBody {
+            rows.push(span);
+        }
+        if span.width() != 0 {
+            outline = outline.union(span);
+            top = top.min(y);
+            bottom = y + 1;
+        }
+    }
+    if top == mh {
+        return None;
+    }
+
+    let to_screen = |span: BodySpan, y0, y1: usize| {
+        mask_cells_to_screen_rect(
+            viewport,
+            mask.size,
+            [span.left, top + y0, span.right - 1, top + y1 - 1],
+        )
+    };
+    let height = bottom - top;
+    let full = to_screen(outline, 0, height);
+    if zone == BodyZone::FullBody
+        || full.height() < (viewport.height() / 5).max(48)
+        || full.width() < 24
+        || height < 20
+    {
+        return Some(full);
+    }
+
+    let rows = &rows[top..bottom];
+    let bottom_cropped = bottom >= mh - (mh / 50).max(1);
+    let close_up = top <= mh / 20 && bottom >= mh - mh / 20 && fills_cropped_view(rows, mw);
+    let steady = (height / 100).max(3);
+    let widths: Vec<usize> = (0..height)
+        .map(|y| {
+            // A three-row median ignores a single protruding or missing edge sample.
+            let mut widths = [
+                rows[y.saturating_sub(1)].width(),
+                rows[y].width(),
+                rows[(y + 1).min(height - 1)].width(),
+            ];
+            widths.sort_unstable();
+            widths[1]
+        })
+        .collect();
+    let stable_at = |y, min| widths[y..y + steady].iter().all(|&width| width >= min);
+    let (head_end, shoulder_start) = if close_up {
+        let shoulder = (height / 4..height * 3 / 4)
+            .find(|&y| stable_at(y, mw / 2))
+            .unwrap_or(height / 2);
+        (None, shoulder)
+    } else if let Some((head, shoulder)) = head_neck_landmarks(&widths, steady) {
+        (Some(head), shoulder)
+    } else {
+        // A side profile or a head with an indistinct neck can still have a
+        // visible expansion where the upper body begins.
+        let upper = height / 5;
+        let head_width = *widths[..upper].iter().max().unwrap();
+        let shoulder = (upper..height / 2)
+            .find(|&y| stable_at(y, head_width * 4 / 3))
+            .unwrap_or(height * 3 / 10);
+        ((top != 0).then_some(upper.min(shoulder)), shoulder)
+    };
+    let fit = |span: BodySpan, y0, y1| {
+        if span.width() == 0 || y0 >= y1 {
+            return None;
+        }
+        let rect = to_screen(span, y0, y1);
+        (rect.width() >= 8 && rect.height() >= 8).then_some(rect)
+    };
+    if zone == BodyZone::Head {
+        let end = head_end?;
+        let head = rows[..end]
+            .iter()
+            .copied()
+            .fold(BodySpan::default(), BodySpan::union);
+        return fit(head, 0, end);
+    }
+
+    // Learn the core width below outstretched arms, rather than fitting to a
+    // band that can run to both viewport edges. Do not confuse legs with arms:
+    // the expansion and contraction must both happen in the upper body.
+    let below_shoulder = height - shoulder_start;
+    let upper_body_end = shoulder_start + below_shoulder / 2;
+    let upper_body = &widths[shoulder_start..upper_body_end];
+    let arm_end = if !close_up {
+        let peak = *upper_body.iter().max()?;
+        let head_width = *widths[..head_end.unwrap_or(shoulder_start)].iter().max()?;
+        if peak * 5 >= head_width * 11 {
+            let peak_y = shoulder_start + upper_body.iter().position(|&width| width == peak)?;
+            (peak_y + 1..(upper_body_end + steady).min(height - steady)).find(|&y| {
+                widths[y..y + steady]
+                    .iter()
+                    .all(|&width| width * 8 < peak * 5)
+            })
+        } else {
+            None
+        }
     } else {
         None
-    }?;
-    let mut l = seed;
-    while l > x0 && row[l - 1] {
-        l -= 1;
+    };
+    let core_start = arm_end.unwrap_or(shoulder_start + below_shoulder / 10);
+    let torso_limit = shoulder_start
+        + if bottom_cropped {
+            below_shoulder * 9 / 10
+        } else {
+            below_shoulder * 2 / 3
+        };
+    if core_start >= torso_limit {
+        return None;
     }
-    let mut r = seed;
-    while r < x1 && row[r + 1] {
-        r += 1;
+    let axis_sample = (torso_limit - core_start) / 3;
+    let mut centers = [
+        rows[core_start].center(),
+        rows[core_start + axis_sample / 2].center(),
+        rows[core_start + axis_sample].center(),
+    ];
+    centers.sort_unstable();
+    let axis = centers[1];
+    let mut core_rows = Vec::new();
+    let mut core_bottom = core_start;
+    for y in core_start..torso_limit {
+        let offset = (top + y) * mw;
+        if let Some(segment) = central_foreground_segment(&mask.marked[offset..offset + mw], axis) {
+            core_rows.push(segment);
+            core_bottom = y + 1;
+        } else if !core_rows.is_empty() && y - core_bottom + 1 >= steady {
+            break; // The central gap between the legs is not part of the torso.
+        }
     }
-    Some((l, r))
+    if core_rows.len() < steady {
+        return None;
+    }
+    let mid = core_rows.len() / 2;
+    let core = BodySpan {
+        left: core_rows
+            .select_nth_unstable_by_key(mid, |row| row.left)
+            .1
+            .left,
+        right: core_rows
+            .select_nth_unstable_by_key(mid, |row| row.right)
+            .1
+            .right,
+    };
+
+    if zone == BodyZone::Shoulder {
+        // Use the visible right deltoid: start outside the center chest and
+        // cap the outer edge close to the torso, even if a wrist is visible.
+        let left = core.center() + core.width() / 6;
+        let shoulder_end =
+            (shoulder_start + (core.width() * 3 / 5).max(height / 12)).min(core_bottom);
+        let upper = &rows[shoulder_start..shoulder_end];
+        let first = upper
+            .iter()
+            .position(|row| row.right >= left + (core.width() / 6).max(3))?;
+        let right =
+            (core.right + core.width() / 5).min(upper[first..].iter().map(|row| row.right).max()?);
+        return fit(
+            BodySpan { left, right },
+            shoulder_start + first,
+            shoulder_end,
+        );
+    }
+
+    let torso_start = arm_end.map_or(shoulder_start, |end| {
+        shoulder_start + (end - shoulder_start) / 2
+    });
+    let inset = core.width() / if close_up { 5 } else { 10 };
+    fit(
+        BodySpan {
+            left: core.left + inset,
+            right: core.right - inset,
+        },
+        torso_start,
+        core_bottom,
+    )
+}
+
+fn head_neck_landmarks(widths: &[usize], steady: usize) -> Option<(usize, usize)> {
+    let mut head_width = 0;
+    for start in steady * 2..widths.len() * 2 / 3 {
+        head_width = head_width.max(widths[start - steady]);
+        if head_width < 8
+            || widths[start..start + steady]
+                .iter()
+                .any(|&w| w * 5 > head_width * 4)
+        {
+            continue;
+        }
+        let mut neck_width = widths[start];
+        let shoulder = (start + 1..=widths.len() - steady).find(|&y| {
+            neck_width = neck_width.min(widths[y]);
+            widths[y..y + steady]
+                .iter()
+                .all(|&w| w * 4 >= neck_width * 5)
+        })?;
+        // A step from jaw to neck gives a distinct chin row. For a gradual
+        // contour, keep the full jaw through the trough of the neck.
+        let step = widths[start - 1].saturating_sub(widths[start]);
+        let head_end = if step * 2 >= head_width - neck_width {
+            start
+        } else {
+            shoulder
+        };
+        return Some((head_end, shoulder));
+    }
+    None
+}
+
+fn central_foreground_segment(row: &[bool], axis: usize) -> Option<BodySpan> {
+    let seed = if row[axis] {
+        axis
+    } else if axis > 0 && row[axis - 1] {
+        axis - 1
+    } else if axis + 1 < row.len() && row[axis + 1] {
+        axis + 1
+    } else {
+        return None;
+    };
+    let left = row[..seed].iter().rposition(|&b| !b).map_or(0, |x| x + 1);
+    let right = row[seed + 1..]
+        .iter()
+        .position(|&b| !b)
+        .map_or(row.len(), |x| seed + 1 + x);
+    Some(BodySpan { left, right })
 }
 
 /// Post-paint CV verification report comparing expected target artwork against a live
@@ -3611,12 +4004,12 @@ mod tests {
             fill(
                 &mut image,
                 PixelRect::new(1640, y, 1850, y + 16),
-                [24, 24, 22, 255],
+                [71, 83, 53, 255],
             );
             fill(
                 &mut image,
                 PixelRect::new(1640, y, 1640 + fill_w, y + 16),
-                [115, 148, 56, 255],
+                [132, 164, 75, 255],
             );
         }
         // 4x8 palette grid below the sliders.
@@ -3643,6 +4036,45 @@ mod tests {
         assert!(slider.bounds.left >= 1638 && slider.bounds.right >= 1848);
         assert!(slider.bounds.width() >= 200);
         assert!((slider.current_ratio - (90.0 / 210.0)).abs() < 0.05);
+    }
+
+    #[test]
+    fn detect_brush_slider_measures_only_the_track_at_minimum_and_maximum() {
+        let left = 208;
+        let right = left + 188;
+        for size_fill in [0, 152, right - left] {
+            let mut image = RgbaImage::from_pixel(480, 240, Rgba([21, 21, 12, 255]));
+            for (top, fill_width) in [(51, size_fill), (93, 0), (135, right - left)] {
+                fill(
+                    &mut image,
+                    PixelRect::new(left, top, right, top + 30),
+                    [71, 83, 53, 255],
+                );
+                fill(
+                    &mut image,
+                    PixelRect::new(left, top, left + fill_width, top + 30),
+                    [132, 164, 75, 255],
+                );
+                fill(
+                    &mut image,
+                    PixelRect::new(right, top, right + 60, top + 30),
+                    [62, 74, 48, 255],
+                );
+                fill(
+                    &mut image,
+                    PixelRect::new(right + 1, top + 5, right + 6, top + 25),
+                    [188, 224, 126, 255],
+                );
+            }
+
+            let slider =
+                detect_brush_slider_above(&image, Some(185)).expect("Size track even with no fill");
+            assert_eq!(slider.bounds, PixelRect::new(left, 51, right, 81));
+            assert_eq!(slider.fill_bounds.right, left + size_fill);
+            assert_eq!(slider.point_for_ratio(0.0), Point::new(209.0, 66.0));
+            assert_eq!(slider.point_for_ratio(1.0), Point::new(395.0, 66.0));
+            assert!((slider.current_ratio - size_fill as f32 / 188.0).abs() < 0.01);
+        }
     }
 
     #[test]
@@ -3728,6 +4160,293 @@ mod tests {
         let shoulder = suggest_zone_placement(&image, Some(580), BodyZone::Shoulder)
             .expect("should suggest shoulder placement");
         assert!(shoulder.left >= 270);
+    }
+
+    #[test]
+    fn body_silhouette_detects_dark_camo_without_filling_limb_gaps() {
+        let backdrop = |x: u32, y: u32| {
+            let d = (x / 70 + y / 12) as u8;
+            Rgba([48 + d, 45 + d, 41 + d, 255])
+        };
+        let mut image = RgbaImage::from_fn(300, 240, |x, y| {
+            let in_rect = |left: u32, top: u32, right, bottom| {
+                (left..right).contains(&x) && (top..bottom).contains(&y)
+            };
+            let body = in_rect(92, 29, 122, 59)
+                || in_rect(100, 59, 114, 68)
+                || in_rect(83, 68, 131, 146)
+                || in_rect(61, 76, 83, 130)
+                || in_rect(89, 146, 104, 214)
+                || in_rect(112, 146, 127, 214);
+            let arm_gap = in_rect(73, 89, 83, 118);
+            let [r, g, b, a] = backdrop(x, y).0;
+            if body && !arm_gap {
+                if (x / 7 + y / 13) % 2 == 0 {
+                    Rgba([r + 9, g + 4, b + 5, a])
+                } else {
+                    Rgba([r - 5, g + 8, b - 6, a])
+                }
+            } else {
+                Rgba([r, g, b, a])
+            }
+        });
+        fill(
+            &mut image,
+            PixelRect::new(5, 24, 37, 159),
+            [45, 114, 204, 255],
+        );
+        fill(
+            &mut image,
+            PixelRect::new(223, 8, 298, 225),
+            [235, 190, 160, 255],
+        );
+
+        let mask = detect_body_silhouette(&image, Some(212)).expect("dark camo silhouette");
+        assert!(mask.at_screen([100, 40]));
+        assert!(mask.at_screen([104, 104]));
+        assert!(mask.at_screen([64, 112]));
+        assert!(mask.at_screen([120, 194]));
+        assert!(!mask.at_screen([78, 105])); // enclosed arm gap
+        assert!(!mask.at_screen([108, 194])); // open leg gap
+        assert!(!mask.at_screen([20, 85]));
+        assert!(!mask.at_screen([250, 85]));
+        let full = suggest_mask_zone_placement(&mask, BodyZone::FullBody);
+        assert_eq!(full, Some(PixelRect::new(61, 29, 131, 214)));
+        assert_eq!(
+            suggest_zone_placement(&image, Some(212), BodyZone::FullBody),
+            full
+        );
+    }
+
+    #[test]
+    fn body_silhouette_keeps_clipped_t_pose_arms_and_excludes_sidebar() {
+        let backdrop = Rgba([51, 47, 44, 255]);
+        let mut image = RgbaImage::from_pixel(380, 240, backdrop);
+        let panel = PixelRect::new(300, 0, 380, 240);
+        fill(&mut image, panel, [26, 30, 25, 255]);
+        fill(
+            &mut image,
+            PixelRect::new(17, 7, 37, 24),
+            [111, 143, 59, 255],
+        );
+        assert!(detect_body_silhouette(&image, Some(312)).is_none());
+        // A wide UI strip is not a silhouette on its own.
+        fill(
+            &mut image,
+            PixelRect::new(0, 117, 300, 133),
+            [95, 131, 57, 255],
+        );
+        assert!(detect_body_silhouette(&image, Some(312)).is_none());
+        // Painted arms cover both of the usual backdrop probe bands.
+        fill(
+            &mut image,
+            PixelRect::new(0, 117, 300, 133),
+            [73, 90, 67, 255],
+        );
+        fill(
+            &mut image,
+            PixelRect::new(126, 44, 174, 87),
+            [64, 69, 60, 255],
+        );
+        fill(
+            &mut image,
+            PixelRect::new(137, 87, 163, 106),
+            [62, 70, 61, 255],
+        );
+        fill(
+            &mut image,
+            PixelRect::new(118, 106, 182, 240),
+            [52, 48, 52, 255],
+        );
+        let mask = detect_body_silhouette(&image, Some(312)).expect("clipped T-pose");
+        for pt in [[151, 60], [152, 165], [0, 126], [299, 126], [151, 239]] {
+            assert!(mask.at_screen(pt), "body pixel {pt:?} was lost");
+        }
+        for pt in [[30, 15], [25, 144], [270, 105], [300, 126], [311, 180]] {
+            assert!(
+                !mask.at_screen(pt),
+                "UI or backdrop pixel {pt:?} was included"
+            );
+        }
+        assert_eq!(
+            suggest_mask_zone_placement(&mask, BodyZone::FullBody),
+            Some(PixelRect::new(0, 44, 300, 240))
+        );
+        let head = suggest_mask_zone_placement(&mask, BodyZone::Head).expect("visible head");
+        assert!(
+            head.top <= 49 && (87..=95).contains(&head.bottom),
+            "{head:?}"
+        );
+        assert!(head.left >= 120 && head.right <= 180, "{head:?}");
+        let torso = suggest_mask_zone_placement(&mask, BodyZone::Torso).expect("visible torso");
+        assert!(
+            (106..=143).contains(&torso.top) && torso.bottom >= 210,
+            "{torso:?}"
+        );
+        assert!(torso.left >= 118 && torso.right <= 182, "{torso:?}");
+        let shoulder = suggest_mask_zone_placement(&mask, BodyZone::Shoulder).expect("deltoid");
+        assert!(
+            shoulder.left > 150 && (182..=210).contains(&shoulder.right),
+            "{shoulder:?}"
+        );
+        assert!(
+            shoulder.top >= 106 && shoulder.bottom <= 165,
+            "{shoulder:?}"
+        );
+    }
+
+    #[test]
+    fn body_zones_follow_a_side_profile_with_a_forward_jaw() {
+        let mut image = RgbaImage::from_pixel(320, 220, Rgba([53, 47, 43, 255]));
+        let skin = [196, 152, 122, 255];
+        // The chin projects to the right of the core and remains visible until y=81.
+        fill(&mut image, PixelRect::new(129, 25, 173, 68), skin);
+        fill(&mut image, PixelRect::new(137, 68, 173, 81), skin);
+        fill(&mut image, PixelRect::new(134, 81, 159, 97), skin);
+        fill(&mut image, PixelRect::new(115, 97, 169, 220), skin);
+        fill(&mut image, PixelRect::new(103, 113, 115, 157), skin);
+        let mask = detect_body_silhouette(&image, Some(250)).expect("side profile");
+        let head = suggest_mask_zone_placement(&mask, BodyZone::Head).expect("visible profile");
+        assert!(
+            head.right >= 173 && (81..=98).contains(&head.bottom),
+            "{head:?}"
+        );
+        let torso = suggest_mask_zone_placement(&mask, BodyZone::Torso).expect("visible torso");
+        assert!(torso.top >= 97 && torso.bottom >= 195, "{torso:?}");
+        assert!(torso.left >= 115 && torso.right <= 169, "{torso:?}");
+        let shoulder = suggest_mask_zone_placement(&mask, BodyZone::Shoulder).expect("deltoid");
+        assert!(
+            shoulder.top >= 97 && shoulder.left > 142 && shoulder.right <= 169,
+            "{shoulder:?}"
+        );
+    }
+
+    #[test]
+    fn body_silhouette_keeps_a_zoomed_back_without_absorbing_rectangular_ui() {
+        let mut image = RgbaImage::from_pixel(380, 240, Rgba([53, 47, 43, 255]));
+        let panel = PixelRect::new(300, 0, 380, 240);
+        fill(&mut image, panel, [26, 30, 25, 255]);
+        let skin = [196, 152, 122, 255];
+        fill(&mut image, PixelRect::new(0, 126, 300, 240), skin);
+        // A stepped UI rectangle with a centered heading is not a cropped body.
+        fill(&mut image, PixelRect::new(107, 0, 193, 126), skin);
+        assert!(detect_body_silhouette(&image, Some(314)).is_none());
+        for y in 38..126 {
+            let flare = (y - 38) * 107 / (126 - 38);
+            fill(
+                &mut image,
+                PixelRect::new(107 - flare, y, 193 + flare, y + 1),
+                skin,
+            );
+        }
+        // Hair against the top of the frame and an interior tank top use different colors.
+        fill(
+            &mut image,
+            PixelRect::new(107, 0, 193, 18),
+            [23, 21, 21, 255],
+        );
+        fill(
+            &mut image,
+            PixelRect::new(124, 180, 176, 240),
+            [37, 34, 36, 255],
+        );
+        fill(
+            &mut image,
+            PixelRect::new(5, 6, 40, 23),
+            [115, 145, 66, 255],
+        );
+        let mask = detect_body_silhouette(&image, Some(314)).expect("cropped neck and back");
+        for point in [[150, 0], [120, 55], [0, 160], [299, 160], [150, 239]] {
+            assert!(mask.at_screen(point), "missed back pixel {point:?}");
+        }
+        for point in [[25, 15], [20, 75], [281, 52], [300, 160], [313, 210]] {
+            assert!(
+                !mask.at_screen(point),
+                "included backdrop or UI pixel {point:?}"
+            );
+        }
+        assert_eq!(
+            suggest_mask_zone_placement(&mask, BodyZone::FullBody),
+            Some(PixelRect::new(0, 0, 300, 240))
+        );
+        assert!(suggest_mask_zone_placement(&mask, BodyZone::Head).is_none());
+        let torso = suggest_mask_zone_placement(&mask, BodyZone::Torso).expect("visible back");
+        assert!(torso.top > 55 && torso.bottom >= 200, "{torso:?}");
+        assert!(
+            torso.left > 0 && torso.right < 300 && torso.width() >= 100,
+            "{torso:?}"
+        );
+    }
+
+    #[test]
+    fn body_silhouette_rejects_empty_studio_and_ui_distractors() {
+        let mut image = RgbaImage::from_fn(320, 240, |x, y| {
+            let d = (x / 24 + y / 16 + (x + y) % 2) as u8;
+            Rgba([45 + d, 42 + d, 39 + d, 255])
+        });
+        assert!(detect_body_silhouette(&image, Some(225)).is_none());
+        let vignette = RgbaImage::from_fn(320, 240, |x, y| {
+            let distance = 2 * x.abs_diff(110).pow(2) + y.abs_diff(120).pow(2);
+            let glow = 18_u32.saturating_sub(distance / 370) as u8;
+            Rgba([48 + glow, 45 + glow, 41 + glow, 255])
+        });
+        assert!(detect_body_silhouette(&vignette, Some(225)).is_none());
+
+        for i in 0..3 {
+            let left = 5 + i * 19;
+            fill(
+                &mut image,
+                PixelRect::new(left, 6, left + 16, 22),
+                [63, 117, 204, 255],
+            );
+        }
+        fill(
+            &mut image,
+            PixelRect::new(74, 64, 151, 164),
+            [174, 178, 184, 255],
+        );
+        fill(
+            &mut image,
+            PixelRect::new(173, 100, 193, 124),
+            [93, 162, 85, 255],
+        );
+        fill(
+            &mut image,
+            PixelRect::new(232, 15, 311, 221),
+            [211, 165, 133, 255],
+        );
+        assert!(detect_body_silhouette(&image, Some(225)).is_none());
+    }
+
+    #[test]
+    fn detect_hard_brush_requires_complete_spaced_row_above_slider() {
+        let mut image = RgbaImage::from_pixel(800, 600, Rgba([50, 50, 50, 255]));
+        for i in 0..7 {
+            let left = 588 + i * 25;
+            fill(
+                &mut image,
+                PixelRect::new(left, 137, left + 11, 148),
+                [200, 200, 200, 255],
+            );
+        }
+        assert_eq!(
+            detect_hard_brush_tool(&image, 575, Some(174)),
+            Some(PixelPoint::new(644, 143))
+        );
+        assert_eq!(detect_hard_brush_tool(&image, 575, None), None);
+
+        fill(
+            &mut image,
+            PixelRect::new(663, 137, 674, 148),
+            [50, 50, 50, 255],
+        );
+        assert_eq!(detect_hard_brush_tool(&image, 575, Some(174)), None);
+        fill(
+            &mut image,
+            PixelRect::new(672, 137, 683, 148),
+            [200, 200, 200, 255],
+        );
+        assert_eq!(detect_hard_brush_tool(&image, 575, Some(174)), None);
     }
 
     #[test]

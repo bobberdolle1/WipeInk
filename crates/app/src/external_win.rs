@@ -39,17 +39,19 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetActiveWindow, GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, IsWindowEnabled,
     MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MOVE, MOUSEEVENTF_MOVE_NOCOALESCE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MBUTTON,
-    VK_MENU, VK_RBUTTON, VK_RWIN, VK_SHIFT, VK_XBUTTON1, VK_XBUTTON2,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_LWIN,
+    VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RWIN, VK_SHIFT, VK_XBUTTON1, VK_XBUTTON2,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GA_ROOT, GUI_INMENUMODE,
     GUI_INMOVESIZE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE, GUITHREADINFO, GW_HWNDPREV, GetAncestor,
     GetClassNameW, GetClientRect, GetForegroundWindow, GetGUIThreadInfo, GetPhysicalCursorPos,
-    GetSystemMetrics, GetWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, PW_RENDERFULLCONTENT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    GetSystemMetrics, GetWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, PW_RENDERFULLCONTENT, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SetForegroundWindow,
+    ShowWindow,
 };
+use wipeink_core::vision::is_slider_fill_color;
 
 const PW_CLIENTONLY: u32 = 1;
 
@@ -398,11 +400,8 @@ const SLIDER_MIN_STEP_DWELL: Duration = Duration::from_millis(10);
 const SLIDER_MIN_RELEASE_DWELL: Duration = Duration::from_millis(55);
 const SLIDER_MIN_CLICK_DWELL: Duration = Duration::from_millis(60);
 const ESTIMATED_SLIDER_SPAN_PX: u64 = 150;
-const ROTATION_MIN_STEPS: usize = 18;
-const ROTATION_MAX_STEPS: usize = 24;
-const ROTATION_MIN_PRESS_DWELL: Duration = Duration::from_millis(16);
-const ROTATION_MIN_STEP_DWELL: Duration = Duration::from_millis(4);
-const ROTATION_MIN_RELEASE_DWELL: Duration = Duration::from_millis(16);
+const ORBIT_MOVE_DWELL: Duration = Duration::from_millis(25);
+const ORBIT_PACKET_COUNTS: usize = 10;
 const CATCHUP_WAIT: Duration = Duration::from_millis(6);
 #[allow(dead_code)]
 const MAX_FRAME: Duration = Duration::from_millis(100);
@@ -627,6 +626,17 @@ impl DesktopTarget {
         let root = self.0.root.hwnd();
         let fg_match = root_ancestor(foreground()) == root;
         let overlapped = own_window_overlaps(root, geometry.origin, geometry.size);
+        if self.0.kind == TargetKind::Rust {
+            if !fg_match || overlapped {
+                return Err(
+                    "Bring Rust to the foreground without overlapping windows to capture it."
+                        .into(),
+                );
+            }
+            // PrintWindow sends a synchronous request to the game window. Rust's
+            // renderer need not answer it, so read the composed screen instead.
+            return bitblt_screen(geometry.origin, geometry.size).map(|image| (geometry, image));
+        }
         let image = if fg_match && !overlapped {
             bitblt_screen(geometry.origin, geometry.size)
                 .or_else(|_| print_window_client(root, geometry.size))?
@@ -658,6 +668,12 @@ impl DesktopTarget {
             return Err(CHANGED.into());
         }
         let target_hwnd = self.0.root.hwnd();
+        // SAFETY: target_hwnd is the validated root window.
+        if unsafe { IsHungAppWindow(target_hwnd) } != 0 {
+            return Err(
+                "The target window is not responding. Wait for it before capturing.".into(),
+            );
+        }
         let was_foreground = root_ancestor(foreground()) == target_hwnd;
         if !was_foreground {
             // Allow foreground handoff before yielding focus away from WipeInk.
@@ -699,6 +715,15 @@ impl DesktopTarget {
         let root = self.0.root.hwnd();
         let fg_match = root_ancestor(foreground()) == root;
         let overlapped = own_window_overlaps(root, origin, size);
+        if self.0.kind == TargetKind::Rust {
+            if !fg_match || overlapped {
+                return Err(
+                    "Bring Rust to the foreground without overlapping windows to capture it."
+                        .into(),
+                );
+            }
+            return bitblt_screen(origin, size);
+        }
         if fg_match
             && !overlapped
             && let Ok(image) = bitblt_screen(origin, size)
@@ -887,92 +912,115 @@ impl DesktopTarget {
         wait_precise(UI_POST_CLICK_SETTLE, || pacing.check_near(to, to, false))
     }
 
-    /// Smoothly rotates a 3D viewport (e.g. Rust Tattoo Chair turntable) by dragging horizontally
-    /// from `start_client` by `dx_px` client pixels over ~18-24 steps using right or left button.
-    /// Returns `Ok(true)` if completed, `Ok(false)` if stopped via `stop` or zero delta.
-    #[allow(dead_code)]
-    pub fn rotate_viewport(
+    /// Rust orbits on relative mouse events. Absolute pointer moves only move the
+    /// cursor, and left-dragging can put ink on the model.
+    pub fn orbit_viewport(
         &self,
         geometry: Geometry,
-        start_client: [f32; 2],
-        dx_px: f32,
-        right_button: bool,
-        speed: SpeedProfile,
+        viewport_right: u32,
+        delta: Point,
         stop: &AtomicBool,
-    ) -> Result<bool, String> {
-        if stop.load(Ordering::Acquire) {
-            return Ok(false);
-        }
-        let Some(plan) = plan_viewport_rotation(geometry, start_client, dx_px)? else {
-            return Ok(false);
-        };
+    ) -> Result<(), String> {
         let _dpi = DpiScope::physical()?;
+        self.check_ready(geometry, false)?;
+        let viewport_right = viewport_right.min(geometry.size[0]);
+        let span = viewport_right.min(geometry.size[1]);
+        if span < 120 {
+            return Err("The tattoo viewport is too small to rotate safely.".into());
+        }
+        let center = geometry
+            .client_to_screen([viewport_right as f32 * 0.5, geometry.size[1] as f32 * 0.52]);
+        let desktop = VirtualScreen::read()?;
         let pacing = Pacing {
             root: self.0.root.hwnd(),
             stop,
         };
-        self.check_ready(geometry, false)?;
-        let desktop = VirtualScreen::read()?;
-        if let Err(err) = pacing.move_and_settle(desktop, plan.start, false, INITIAL_SETTLE_WAIT) {
-            return cancel_or_err(stop, err);
-        }
-        if let Err(err) = wait_precise(speed.move_delay.max(UI_HOVER_SETTLE), || {
-            pacing.check_near(plan.start, plan.start, false)
-        }) {
-            return cancel_or_err(stop, err);
-        }
-
-        let held_kind = if right_button {
-            HeldButton::Right
-        } else {
-            HeldButton::Left
-        };
-        let button = MouseHold::press(right_button)?;
-        let press_dwell = speed.press_dwell.max(ROTATION_MIN_PRESS_DWELL);
-        let step_dwell = speed
-            .step_dwell
-            .max(speed.move_delay)
-            .max(ROTATION_MIN_STEP_DWELL);
-        let release_dwell = speed.release_dwell.max(ROTATION_MIN_RELEASE_DWELL);
-
-        let drag_result = (|| {
-            wait_precise(press_dwell, || {
-                pacing.check_near_with(plan.start, plan.start, held_kind)
-            })?;
-            let mut prev_prev = plan.start;
-            let mut prev = plan.start;
-            for step in 1..=plan.steps {
-                let point = rotation_step_point(plan.start, plan.end, step, plan.steps);
-                pacing.ensure_on_track_with(prev_prev, prev, held_kind)?;
-                if point != prev {
-                    pacing.send_move(desktop, point)?;
+        // Re-anchor released between batches; Windows pointer acceleration must
+        // not walk the cursor into the sidebar or onto the toolbar.
+        let span = (span as usize / 8).min(110);
+        let batches = orbit_magnitude(delta).div_ceil(span);
+        let mut previous = [0; 2];
+        for batch in 1..=batches {
+            let next = rotation_step_point([0; 2], delta, batch, batches);
+            let chunk = std::array::from_fn(|i| next[i] - previous[i]);
+            previous = next;
+            pacing.move_and_settle(desktop, center, false, INITIAL_SETTLE_WAIT)?;
+            wait_precise(UI_HOVER_SETTLE, || pacing.check_near(center, center, false))?;
+            let button = MouseHold::press(true)?;
+            let steps = orbit_magnitude(chunk).div_ceil(ORBIT_PACKET_COUNTS);
+            let orbit = (|| {
+                let mut last = center;
+                let mut sent = [0; 2];
+                for step in 1..=steps {
+                    wait_precise(ORBIT_MOVE_DWELL, || pacing.check_with(HeldButton::Right))?;
+                    let cursor = physical_cursor()?;
+                    let client = [
+                        cursor[0] - geometry.origin[0],
+                        cursor[1] - geometry.origin[1],
+                    ];
+                    if client[0] < 0
+                        || client[0] >= viewport_right as i32
+                        || client[1] < geometry.size[1] as i32 / 10
+                        || client[1] >= geometry.size[1] as i32
+                        || !cursor_within(cursor, last, 48)
+                    {
+                        return Err(POINTER_MOVED.into());
+                    }
+                    last = cursor;
+                    let next = rotation_step_point([0; 2], chunk, step, steps);
+                    send_mouse(
+                        MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE,
+                        std::array::from_fn(|i| next[i] - sent[i]),
+                    )?;
+                    sent = next;
                 }
-                if step == plan.steps {
-                    pacing.ensure_on_track_with(prev, point, held_kind)?;
-                    wait_precise(release_dwell, || {
-                        pacing.check_near_with(prev, point, held_kind)
-                    })?;
-                } else {
-                    wait_precise(step_dwell, || {
-                        pacing.check_near_with(prev, point, held_kind)
-                    })?;
-                    prev_prev = prev;
-                    prev = point;
+                wait_precise(ORBIT_MOVE_DWELL, || pacing.check_with(HeldButton::Right))
+            })();
+            release_mouse_hold(orbit, button)?;
+            // SendInput queues the release. Do not start the next batch
+            // until Windows has observed it; otherwise our own right button
+            // can be mistaken for a competing user press.
+            let release_deadline = Instant::now() + UI_POST_CLICK_SETTLE;
+            while key_down(VK_RBUTTON) {
+                pacing.check_with(HeldButton::Right)?;
+                if Instant::now() >= release_deadline {
+                    return Err("Release the right mouse button before rotating.".into());
                 }
+                thread::sleep(Duration::from_millis(1));
             }
-            Ok(())
-        })();
+        }
+        wait_precise(UI_POST_CLICK_SETTLE, || pacing.check(false))
+    }
 
-        match release_mouse_hold(drag_result, button) {
-            Ok(()) => {}
-            Err(err) => return cancel_or_err(stop, err),
+    /// Zooms out via the tattoo editor's wheel without touching the model or tools.
+    pub fn widen_viewport(
+        &self,
+        geometry: Geometry,
+        viewport_right: u32,
+        stop: &AtomicBool,
+    ) -> Result<(), String> {
+        let _dpi = DpiScope::physical()?;
+        self.check_ready(geometry, false)?;
+        let center = geometry.client_to_screen([
+            viewport_right.min(geometry.size[0]) as f32 * 0.5,
+            geometry.size[1] as f32 * 0.52,
+        ]);
+        let pacing = Pacing {
+            root: self.0.root.hwnd(),
+            stop,
+        };
+        pacing.move_and_settle(VirtualScreen::read()?, center, false, INITIAL_SETTLE_WAIT)?;
+        for _ in 0..18 {
+            wait_precise(Duration::from_millis(40), || {
+                pacing.check_near(center, center, false)
+            })?;
+            send_mouse_data(
+                windows_sys::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_WHEEL,
+                [0, 0],
+                (-120i32) as u32,
+            )?;
         }
-        if let Err(err) = wait_precise(UI_POST_CLICK_SETTLE, || {
-            pacing.check_near(plan.end, plan.end, false)
-        }) {
-            return cancel_or_err(stop, err);
-        }
-        Ok(!stop.load(Ordering::Acquire))
+        wait_precise(UI_POST_CLICK_SETTLE, || pacing.check(false))
     }
 
     /// Clicks a client-space UI button (e.g. top-left `↺ ✛ ↻` viewport controls or Bucket tool)
@@ -997,31 +1045,75 @@ impl DesktopTarget {
         }
     }
 
-    /// Sets a continuous horizontal/linear slider (`track_start` .. `track_end`) to `ratio` in `0.0..=1.0`.
-    /// Drags from an interior anchor point (away from edge borders and numeric readout labels)
-    /// cleanly to `target` with Unity-frame-safe hold/release dwells, then verifies with a tap if needed.
+    /// Sets the size before painting. For auto-detected tracks, verify the live fill instead
+    /// of treating a successfully injected mouse event as a successful brush change.
     pub fn set_slider_ratio(
         &self,
         geometry: Geometry,
-        track_start: Point,
-        track_end: Point,
+        [start, end]: [Point; 2],
         ratio: f32,
+        verify_green_fill: bool,
         profile: SpeedProfile,
         stop: &AtomicBool,
     ) -> Result<(), String> {
-        let clamped = ratio.clamp(0.0, 1.0);
-        let target = slider_point(track_start, track_end, clamped);
-        let anchor_ratio = if clamped <= 0.5 { 0.72 } else { 0.28 };
-        let anchor = slider_point(track_start, track_end, anchor_ratio);
-        let dist_sq = |a: Point, b: Point| {
-            let dx = i64::from(a[0]) - i64::from(b[0]);
-            let dy = i64::from(a[1]) - i64::from(b[1]);
-            dx * dx + dy * dy
-        };
-        if dist_sq(anchor, target) >= 16 {
-            self.drag_slider(geometry, anchor, target, profile, stop)?;
+        if !geometry.contains(start) || !geometry.contains(end) {
+            return Err(
+                "The Size slider is outside the calibrated client area. Recapture it first.".into(),
+            );
         }
-        self.click_ui(geometry, target, stop)
+        if verify_green_fill && (start[0] >= end[0] || start[1] != end[1]) {
+            return Err("The calibrated Size track is invalid. Recapture it first.".into());
+        }
+        let ratio = ratio.clamp(0.0, 1.0);
+        let target = slider_point(start, end, ratio);
+        let span = start[0].abs_diff(end[0]);
+        let requested_offset = start[0].abs_diff(target[0]);
+        let observe = || -> Result<u32, String> {
+            let _dpi = DpiScope::physical()?;
+            self.check_ready(geometry, false)?;
+            let top = (start[1] - 5).max(geometry.origin[1]);
+            let bottom = (start[1] + 6).min(geometry.origin[1] + geometry.size[1] as i32);
+            // Calibration excludes the editable numeric field. Do not sample its
+            // background or bright digits as part of the track, even at maximum.
+            let strip = bitblt_screen([start[0], top], [span + 1, (bottom - top) as u32])?;
+            slider_fill_edge(&strip).ok_or_else(|| {
+                "Size slider: the track is unreadable. No further strokes sent; recapture the slider before resuming."
+                    .into()
+            })
+        };
+        let matches = |edge| slider_position_matches(edge, requested_offset, span);
+        if verify_green_fill && matches(observe()?) {
+            return Ok(());
+        }
+        self.click_ui(geometry, target, stop)?;
+        // Prefer the observed fill edge; when it cannot supply a useful drag,
+        // start near the small end rather than briefly selecting a large brush.
+        let fallback = slider_point(start, end, if ratio < 0.04 { 0.08 } else { 0.0 });
+        let anchor = if verify_green_fill {
+            let edge = observe()?;
+            if matches(edge) {
+                return Ok(());
+            }
+            if edge.abs_diff(requested_offset) < 4 {
+                fallback
+            } else {
+                [start[0] + edge as i32, start[1]]
+            }
+        } else {
+            fallback
+        };
+        self.drag_slider(geometry, anchor, target, profile, stop)?;
+        if verify_green_fill {
+            let observed = observe()?;
+            if !matches(observed) {
+                let requested = (f64::from(ratio) * 100.0).round();
+                let observed = 100.0 * f64::from(observed) / f64::from(span);
+                return Err(format!(
+                    "Size slider: expected {requested:.0}% of the track, observed {observed:.0}%. No further strokes sent; recapture the slider before resuming."
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn root_is_live(&self) -> bool {
@@ -1076,6 +1168,9 @@ impl DesktopTarget {
             return Err(CHANGED.into());
         }
         // SAFETY: these queries take a User32 identifier, not a dereferenced pointer.
+        if unsafe { IsHungAppWindow(root) } != 0 {
+            return Err("The target window is not responding.".into());
+        }
         let visible = unsafe { IsWindowVisible(root) != 0 && IsIconic(root) == 0 };
         if !visible || is_cloaked(root) == Some(true) {
             return Err("The calibrated window is hidden or minimized.".into());
@@ -1216,6 +1311,10 @@ impl Pacing<'_> {
         }
         if root_ancestor(foreground()) != self.root {
             return Err(FOREGROUND.into());
+        }
+        if key_down(VK_ESCAPE) {
+            self.stop.store(true, Ordering::Release);
+            return Err("Emergency stop requested.".into());
         }
         if mouse_buttons_down_with(held)
             || [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
@@ -1375,51 +1474,43 @@ fn slider_point(start: Point, end: Point, ratio: f32) -> Point {
     })
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct RotationPlan {
-    start: Point,
-    end: Point,
-    steps: usize,
+fn slider_fill_edge(strip: &RgbaImage) -> Option<u32> {
+    // Measure the bright prefix only. Once the unfilled track begins, text or
+    // other isolated green pixels cannot extend the measured fill.
+    let support = strip.height() / 2 + 1;
+    let mut track_columns = 0;
+    let mut edge = 0;
+    for x in 0..strip.width() {
+        let (mut color, mut track) = (0, 0);
+        for y in 0..strip.height() {
+            let pixel = strip.get_pixel(x, y).0;
+            color += u32::from(is_slider_fill_color(pixel));
+            let [r, g, b, a] = pixel;
+            track += u32::from(a >= 224 && g >= 24 && g.saturating_add(4) >= r && g >= b);
+        }
+        let visible = track >= support;
+        track_columns += u32::from(visible);
+        if x == edge {
+            if !visible {
+                return None;
+            }
+            edge += u32::from(color >= support);
+        }
+    }
+    let span = strip.width() - 1;
+    (track_columns >= strip.width() - span / 10).then_some(edge.min(span))
 }
 
-fn viewport_rotation_steps(delta_px: usize) -> usize {
-    if delta_px == 0 {
-        return 0;
+fn slider_position_matches(edge: u32, target: u32, span: u32) -> bool {
+    if target == 0 || target == span {
+        edge == target
+    } else {
+        edge != 0 && edge.abs_diff(target) <= 3
     }
-    delta_px.min((delta_px / 10).clamp(ROTATION_MIN_STEPS, ROTATION_MAX_STEPS))
 }
 
-fn plan_viewport_rotation(
-    geometry: Geometry,
-    start_client: [f32; 2],
-    dx_px: f32,
-) -> Result<Option<RotationPlan>, String> {
-    if geometry.size[0] == 0 || geometry.size[1] == 0 {
-        return Err("Target client area is empty.".into());
-    }
-    if !start_client[0].is_finite() || !start_client[1].is_finite() || !dx_px.is_finite() {
-        return Err("Viewport rotation coordinates must be finite.".into());
-    }
-    let start = geometry.client_to_screen(start_client);
-    if !geometry.contains(start) {
-        return Err("Viewport rotation start point is outside the calibrated client area.".into());
-    }
-    let max_x = (geometry.size[0] - 1) as f32;
-    let max_y = (geometry.size[1] - 1) as f32;
-    let end_client = [
-        (start_client[0] + dx_px).clamp(0.0, max_x),
-        start_client[1].clamp(0.0, max_y),
-    ];
-    let end = geometry.client_to_screen(end_client);
-    let delta = (end[0] - start[0]).unsigned_abs() as usize;
-    if delta == 0 {
-        return Ok(None);
-    }
-    Ok(Some(RotationPlan {
-        start,
-        end,
-        steps: viewport_rotation_steps(delta),
-    }))
+fn orbit_magnitude(delta: Point) -> usize {
+    delta[0].unsigned_abs().max(delta[1].unsigned_abs()) as usize
 }
 
 fn rotation_step_point(start: Point, end: Point, step: usize, steps: usize) -> Point {
@@ -1473,13 +1564,18 @@ impl Drop for MouseHold {
     }
 }
 
-fn send_mouse(flags: MOUSE_EVENT_FLAGS, [dx, dy]: Point) -> Result<(), String> {
+fn send_mouse(flags: MOUSE_EVENT_FLAGS, delta: Point) -> Result<(), String> {
+    send_mouse_data(flags, delta, 0)
+}
+
+fn send_mouse_data(flags: MOUSE_EVENT_FLAGS, [dx, dy]: Point, data: u32) -> Result<(), String> {
     let input = INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
             mi: MOUSEINPUT {
                 dx,
                 dy,
+                mouseData: data,
                 dwFlags: flags,
                 ..Default::default()
             },
@@ -2139,6 +2235,46 @@ mod tests {
     }
 
     #[test]
+    fn slider_readback_requires_visible_fill_and_ignores_disconnected_bright_pixels() {
+        const WIDTH: u32 = 188;
+        let strip = |filled, bright_suffix| {
+            RgbaImage::from_fn(WIDTH, 11, |x, y| {
+                image::Rgba(
+                    if x < filled || (bright_suffix && x >= WIDTH - 6 && y < 8) {
+                        [132, 164, 75, 255]
+                    } else {
+                        [71, 83, 53, 255]
+                    },
+                )
+            })
+        };
+        let span = WIDTH - 1;
+        let edge = |filled| slider_fill_edge(&strip(filled, false)).unwrap();
+        assert!(slider_position_matches(edge(0), 0, span));
+        assert!(!slider_position_matches(edge(0), 1, span));
+        assert!(!slider_position_matches(edge(1), 0, span));
+        assert!(slider_position_matches(edge(152), 152, span));
+        assert!(!slider_position_matches(edge(WIDTH - 2), span, span));
+        assert!(slider_position_matches(edge(WIDTH), span, span));
+
+        // A two-pixel empty gap is enough: the previous reader bridged it to
+        // the bright suffix and reported a false maximum.
+        let interrupted = slider_fill_edge(&strip(WIDTH - 8, true)).unwrap();
+        assert_eq!(interrupted, WIDTH - 8);
+        assert!(!slider_position_matches(interrupted, span, span));
+
+        // A covered first column must not turn a full brush into a false minimum.
+        let covered = RgbaImage::from_fn(WIDTH, 11, |x, _| {
+            image::Rgba(if x == 0 {
+                [21, 21, 12, 255]
+            } else {
+                [132, 164, 75, 255]
+            })
+        });
+        assert_eq!(slider_fill_edge(&covered), None);
+    }
+
+    #[test]
     fn speed_profile_presets_and_from_frame() {
         let turbo = SpeedProfile::preset(SpeedPreset::Turbo);
         let fast = SpeedProfile::preset(SpeedPreset::Fast);
@@ -2219,81 +2355,21 @@ mod tests {
     }
 
     #[test]
-    fn viewport_rotation_plan_clamps_steps_and_bounds() {
-        let geo = Geometry {
-            origin: [100, 50],
-            size: [1280, 720],
-            dpi: 96,
-        };
-
-        let normal = plan_viewport_rotation(geo, [600.0, 360.0], 210.0)
-            .unwrap()
-            .unwrap();
-        assert_eq!(normal.start, [700, 410]);
-        assert_eq!(normal.end, [910, 410]);
-        assert_eq!(normal.steps, 21);
-        assert!((ROTATION_MIN_STEPS..=ROTATION_MAX_STEPS).contains(&normal.steps));
-
-        let clamped_right = plan_viewport_rotation(geo, [1100.0, 360.0], 800.0)
-            .unwrap()
-            .unwrap();
-        assert_eq!(clamped_right.end, [100 + 1279, 410]);
-        assert_eq!(viewport_rotation_steps(1200), ROTATION_MAX_STEPS);
-
-        let clamped_left = plan_viewport_rotation(geo, [50.0, 360.0], -300.0)
-            .unwrap()
-            .unwrap();
-        assert_eq!(clamped_left.end, [100, 410]);
-        assert_eq!(clamped_left.steps, ROTATION_MIN_STEPS);
-
-        let tiny = plan_viewport_rotation(geo, [200.0, 360.0], 5.0)
-            .unwrap()
-            .unwrap();
-        assert_eq!(tiny.steps, 5);
-
-        assert!(
-            plan_viewport_rotation(geo, [200.0, 360.0], 0.0)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            plan_viewport_rotation(geo, [0.0, 360.0], -40.0)
-                .unwrap()
-                .is_none()
-        );
-        assert!(plan_viewport_rotation(geo, [-10.0, 360.0], 50.0).is_err());
-        assert!(plan_viewport_rotation(geo, [f32::NAN, 360.0], 50.0).is_err());
-        assert!(plan_viewport_rotation(geo, [200.0, 360.0], f32::INFINITY).is_err());
-    }
-
-    #[test]
-    fn viewport_rotation_interpolation_hits_endpoints_monotonically() {
-        let start = [700, 410];
-        let end_pos = [910, 410];
-        let steps = 21;
-        let pts_pos: Vec<Point> = (0..=steps)
-            .map(|s| rotation_step_point(start, end_pos, s, steps))
-            .collect();
-        assert_eq!(pts_pos.first().copied(), Some(start));
-        assert_eq!(pts_pos.last().copied(), Some(end_pos));
-        assert!(
-            pts_pos
-                .windows(2)
-                .all(|w| w[1][0] >= w[0][0] && w[1][1] == 410)
-        );
-
-        let end_neg = [520, 410];
-        let steps_neg = 18;
-        let pts_neg: Vec<Point> = (0..=steps_neg)
-            .map(|s| rotation_step_point(start, end_neg, s, steps_neg))
-            .collect();
-        assert_eq!(pts_neg.first().copied(), Some(start));
-        assert_eq!(pts_neg.last().copied(), Some(end_neg));
-        assert!(
-            pts_neg
-                .windows(2)
-                .all(|w| w[1][0] <= w[0][0] && w[1][1] == 410)
-        );
+    fn viewport_rotation_packets_preserve_both_relative_axes() {
+        for delta in [[640, 0], [-505, 235], [0, -318]] {
+            let steps = orbit_magnitude(delta).div_ceil(ORBIT_PACKET_COUNTS);
+            let mut last = [0; 2];
+            for step in 1..=steps {
+                let next = rotation_step_point([0; 2], delta, step, steps);
+                let packet = std::array::from_fn(|i| next[i] - last[i]);
+                assert!(orbit_magnitude(packet) <= ORBIT_PACKET_COUNTS);
+                for i in 0..2 {
+                    assert!(packet[i] == 0 || packet[i].signum() == delta[i].signum());
+                }
+                last = next;
+            }
+            assert_eq!(last, delta);
+        }
     }
 
     #[test]
