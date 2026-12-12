@@ -3525,7 +3525,7 @@ pub fn find_missed_pixels_with_tolerance(
             target_pixels: 0,
             matched_pixels: 0,
             missed_pixels: 0,
-            coverage: 1.0,
+            coverage: 0.0,
         };
     }
 
@@ -3566,7 +3566,7 @@ pub fn find_missed_pixels_with_tolerance(
     }
 
     let coverage = if target_pixels == 0 {
-        1.0
+        0.0
     } else {
         matched_pixels as f32 / target_pixels as f32
     };
@@ -3943,6 +3943,17 @@ mod tests {
         assert!(mask.at_screen([45, 30]));
         // Enclosed dark interior tattoo must stay paintable.
         assert!(mask.at_screen([60, 55]));
+    }
+
+    #[test]
+    fn empty_reference_or_capture_never_reports_success() {
+        let blank = RgbaImage::new(4, 4);
+        let ink = RgbaImage::from_pixel(4, 4, Rgba([1, 2, 3, 255]));
+        assert_eq!(find_missed_pixels(&blank, &ink, None).coverage, 0.0);
+        assert_eq!(
+            find_missed_pixels(&ink, &RgbaImage::default(), None).coverage,
+            0.0
+        );
     }
 
     #[test]

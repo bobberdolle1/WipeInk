@@ -1,6 +1,21 @@
 # Changelog
 
-## 0.4.0 (Automatic Full-Body Tattooing)
+## 0.4.1 (Stability Update)
+
+- **Single-view recovery:** Resume checks the saved plan, progress, artwork and target before continuing. Verification uses a preview reconstructed from the saved strokes instead of a blank image. Progress is written separately so updates no longer rewrite the entire plan.
+- **Upgrade note:** Checkpoints from earlier versions cannot be resumed. Save the editable project separately and start a new run. Older projects and packs can still be opened. Use 0.4.1 or later to open files saved with the new layer settings.
+- **Display:** The toolbar wraps at narrower widths, and interface zoom now goes up to 200%.
+- **Layers and sharing:** Choose the selected sketch, a flat composition of all layers, or the composition clipped to the mannequin view for painting and PNG export. Export the editable composition as a Tattoo Pack (`.wipeinkpack`).
+- **Timelapse GIF:** Frames are reduced before storage to limit memory use, with samples spread across views and space reserved for the final frame.
+- **ETA:** The revised estimate covers the current view only, not a full orbit.
+- **Diagnostics:** Review local troubleshooting information in Settings before sharing a bug report.
+- **Downloads and checks:** The [download guide](README.md#downloads) distinguishes stable and pre-release features. Windows checks and dependency policy now run on pushes and pull requests.
+
+## 0.4.0-rc.2 (Pre-release)
+
+- Updated Serde and serde_json dependencies. Includes the 0.4.0 pre-release features.
+
+## 0.4.0 (Pre-release: Automatic Full-Body Tattooing)
 
 - **Full Body → Orbit & Paint** zooms out, turns the model through 20 views, and paints against a fresh body mask at each angle. Check hands and feet before saving: occluded skin and areas outside the editor viewport can still be missed.
 - **Placement and preview** use the detected silhouette to place torso, face, and shoulder presets. Fit, Fill, and Stretch provide separate controls for framing artwork.

@@ -17,7 +17,7 @@ use image::RgbaImage;
 use wipeink_core::{
     art, body,
     creative::{TextAlign, TextRenderSpec},
-    project::{self, Asset, Layer, Project},
+    project::{self, Asset, Layer, Project, Source},
 };
 
 use self::i18n::{Lang, StudioPrefs, tr};
@@ -191,8 +191,7 @@ struct Textures {
     original: Option<egui::TextureHandle>,
     original_asset: Option<Arc<RgbaImage>>,
     processed: Option<egui::TextureHandle>,
-    body: Option<egui::TextureHandle>,
-    surface: Option<(body::View, egui::TextureHandle)>,
+    layout: Option<egui::TextureHandle>,
 }
 
 #[derive(Clone)]
@@ -214,7 +213,6 @@ pub(crate) struct Studio {
     pub(super) local: LocalState,
     pub(super) prefs: StudioPrefs,
     pub(super) page: Page,
-    pub(super) selected: usize,
     undo: Vec<Project>,
     redo: Vec<Project>,
     pub(super) drag_checkpoint: Option<Project>,
@@ -227,7 +225,6 @@ pub(crate) struct Studio {
     pub(super) rendered: Option<Rendered>,
     textures: Textures,
     pub(super) rendering: bool,
-    pub(super) body_target: bool,
     pub(super) text_spec: TextRenderSpec,
     dirty: bool,
     next_autosave: Option<Instant>,
@@ -256,13 +253,14 @@ impl Studio {
         external_paint.scan_windows(&ctx, false);
 
         let mut app = Self {
-            project: Project::default(),
+            project: Project {
+                source: prefs.source,
+                ..Project::default()
+            },
             path: None,
             local,
-            body_target: prefs.use_mannequin_layout,
             prefs,
             page: Page::Designer,
-            selected: 0,
             undo: Vec::new(),
             redo: Vec::new(),
             drag_checkpoint: None,
@@ -314,22 +312,19 @@ impl Studio {
 
     pub(super) fn fail(&mut self, message: impl Into<String>) {
         self.status = message.into();
+        crate::state::log_error("studio");
         self.error = true;
     }
 
     pub(super) fn request_render(&mut self) {
         self.generation = self.generation.wrapping_add(1);
-        self.worker.submit(
-            self.generation,
-            &self.project,
-            self.selected,
-            self.body_target,
-        );
+        self.rendered = None;
+        self.worker.submit(self.generation, &self.project);
         self.rendering = true;
     }
 
     fn apply_render(&mut self, ctx: &egui::Context, output: Rendered) {
-        if let Some((_, asset, image)) = &output.selected {
+        if let Some((asset, image)) = &output.selected {
             let original = &self.project.assets[*asset].image;
             if !self
                 .textures
@@ -353,22 +348,15 @@ impl Studio {
             self.textures.original_asset = None;
             self.textures.processed = None;
         }
-        if self.prefs.use_mannequin_layout {
-            let mut mannequin = body::canvas(self.project.view);
-            if self
-                .textures
-                .surface
-                .as_ref()
-                .is_none_or(|(view, _)| *view != self.project.view)
-            {
-                self.textures.surface = Some((
-                    self.project.view,
-                    widgets::upload(ctx, "body surface", &mannequin),
-                ));
+        self.textures.layout = match (self.project.source, output.high_res.as_deref()) {
+            (Source::Flat, Some(image)) => Some(widgets::upload(ctx, "flat layout", image)),
+            (Source::Mannequin, Some(ink)) => {
+                let mut mannequin = body::canvas(self.project.view);
+                image::imageops::overlay(&mut mannequin, ink, 0, 0);
+                Some(widgets::upload(ctx, "body studio", &mannequin))
             }
-            image::imageops::overlay(&mut mannequin, &output.body_ink, 0, 0);
-            self.textures.body = Some(widgets::upload(ctx, "body studio", &mannequin));
-        }
+            _ => None,
+        };
         self.rendered = Some(output);
         self.rendering = false;
     }
@@ -385,9 +373,13 @@ impl Studio {
         self.push_undo(self.project.clone());
     }
 
-    pub(super) fn changed(&mut self) {
+    fn mark_dirty(&mut self) {
         self.dirty = true;
         self.next_autosave = Some(Instant::now() + Duration::from_secs(8));
+    }
+
+    pub(super) fn changed(&mut self) {
+        self.mark_dirty();
         self.request_render();
     }
 
@@ -395,9 +387,6 @@ impl Studio {
         if let Some(project) = self.undo.pop() {
             self.redo
                 .push(std::mem::replace(&mut self.project, project));
-            self.selected = self
-                .selected
-                .min(self.project.layers.len().saturating_sub(1));
             self.changed();
             self.tell(tr(self.prefs.lang, "Отменено", "Undone"));
         }
@@ -407,9 +396,6 @@ impl Studio {
         if let Some(project) = self.redo.pop() {
             self.undo
                 .push(std::mem::replace(&mut self.project, project));
-            self.selected = self
-                .selected
-                .min(self.project.layers.len().saturating_sub(1));
             self.changed();
             self.tell(tr(self.prefs.lang, "Повторено", "Redone"));
         }
@@ -523,8 +509,6 @@ impl Studio {
             placement: body::Placement::default(),
         });
         self.project = next;
-        self.selected = 0;
-        self.body_target = false;
         self.textures = Textures::default();
         self.page = Page::Designer;
         self.changed();
@@ -579,8 +563,7 @@ impl Studio {
             },
             placement,
         });
-        self.selected = self.project.layers.len() - 1;
-        self.body_target = self.prefs.use_mannequin_layout;
+        self.project.selected = self.project.layers.len() - 1;
         self.page = Page::Designer;
         self.changed();
         self.tell(tr(
@@ -591,18 +574,21 @@ impl Studio {
     }
 
     fn select_layer(&mut self, layer: usize) {
-        if layer != self.selected && layer < self.project.layers.len() {
-            self.selected = layer;
+        if layer != self.project.selected && layer < self.project.layers.len() {
+            self.project.selected = layer;
+            if self.project.source == Source::Selected {
+                self.mark_dirty();
+            }
             self.request_render();
         }
     }
 
     fn remove_layer(&mut self) {
-        if self.selected >= self.project.layers.len() {
+        if self.project.selected >= self.project.layers.len() {
             return;
         }
         self.checkpoint();
-        let layer = self.project.layers.remove(self.selected);
+        let layer = self.project.layers.remove(self.project.selected);
         if !self
             .project
             .layers
@@ -616,7 +602,8 @@ impl Studio {
                 }
             }
         }
-        self.selected = self
+        self.project.selected = self
+            .project
             .selected
             .min(self.project.layers.len().saturating_sub(1));
         self.changed();
@@ -626,10 +613,10 @@ impl Studio {
     fn duplicate_layer(&mut self) {
         if self.project.layers.len() >= 256 {
             self.fail("Лимит слоёв (256).");
-        } else if let Some(layer) = self.project.layers.get(self.selected).cloned() {
+        } else if let Some(layer) = self.project.layers.get(self.project.selected).cloned() {
             self.checkpoint();
-            self.selected += 1;
-            self.project.layers.insert(self.selected, layer);
+            self.project.selected += 1;
+            self.project.layers.insert(self.project.selected, layer);
             self.changed();
         }
     }
@@ -644,7 +631,14 @@ impl Studio {
 
     fn perform(&mut self, action: Replace, ctx: &egui::Context) {
         match action {
-            Replace::New => self.install(Project::default(), None, Page::Designer),
+            Replace::New => self.install(
+                Project {
+                    source: self.prefs.source,
+                    ..Project::default()
+                },
+                None,
+                Page::Designer,
+            ),
             Replace::Open(path) => self.open_path(path),
             Replace::Recover(path) => match project::load(&path) {
                 Ok(project) => {
@@ -654,7 +648,7 @@ impl Studio {
                         Page::Paint
                     };
                     self.install(project, None, page);
-                    self.changed();
+                    self.mark_dirty();
                     self.tell(tr(
                         self.prefs.lang,
                         "Черновик восстановлен в полном разрешении.",
@@ -675,17 +669,13 @@ impl Studio {
         self.external_paint.reset();
         self.project = project;
         self.path = path;
-        self.selected = 0;
         self.undo.clear();
         self.redo.clear();
         self.drag_checkpoint = None;
         self.textures = Textures::default();
-        self.rendered = None;
         self.import = None;
         self.dirty = false;
         self.next_autosave = None;
-        // Never silently force 360x480 mannequin mode; respect explicit Settings toggle (default false).
-        self.body_target = self.prefs.use_mannequin_layout;
         self.page = page;
         self.request_render();
     }
@@ -703,10 +693,17 @@ impl Studio {
                         Page::Paint
                     };
                     self.install(project, None, page);
-                    self.changed();
+                    self.mark_dirty();
                     self.tell(tr(self.prefs.lang, "Пак открыт", "Pack opened"));
                 }
-                Err(error) => self.fail(format!("Cannot open pack: {error}")),
+                Err(error) => self.fail(format!(
+                    "{}: {error}",
+                    tr(
+                        self.prefs.lang,
+                        "Не удалось открыть пак",
+                        "Cannot open pack"
+                    )
+                )),
             }
             return;
         }
@@ -729,7 +726,11 @@ impl Studio {
         if let Some(path) = self
             .dialog
             .clone()
-            .set_title("WipeInk — Открыть проект")
+            .set_title(tr(
+                self.prefs.lang,
+                "WipeInk — Открыть проект или пак",
+                "WipeInk — Open project or pack",
+            ))
             .add_filter("WipeInk files", &["wipeink", "wipeinkpack"])
             .pick_file()
         {
@@ -778,6 +779,47 @@ impl Studio {
         }
     }
 
+    fn export_pack(&mut self) {
+        let lang = self.prefs.lang;
+        if self.project.layers.is_empty() {
+            self.fail(tr(
+                lang,
+                "Добавьте эскиз в пак.",
+                "Add artwork to the pack first.",
+            ));
+            return;
+        }
+        let Some(path) = self
+            .dialog
+            .clone()
+            .set_title(tr(lang, "WipeInk — Экспорт пака", "WipeInk — Export pack"))
+            .add_filter("WipeInk pack", &["wipeinkpack"])
+            .set_file_name("Tattoo.wipeinkpack")
+            .save_file()
+        else {
+            return;
+        };
+        let path = extension(path, "wipeinkpack");
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("wipeinkpack"))
+        {
+            self.fail(tr(
+                lang,
+                "Укажите расширение .wipeinkpack.",
+                "Use the .wipeinkpack extension.",
+            ));
+            return;
+        }
+        match project::pack_save(&path, &self.project) {
+            Ok(()) => self.tell(tr(lang, "Пак экспортирован", "Pack exported")),
+            Err(error) => self.fail(format!(
+                "{}: {error}",
+                tr(lang, "Ошибка экспорта пака", "Pack export error")
+            )),
+        }
+    }
+
     fn export_png(&mut self) {
         if self.rendering {
             self.fail(tr(
@@ -787,13 +829,7 @@ impl Studio {
             ));
             return;
         }
-        let Some(output) = &self.rendered else { return };
-        let image = if self.body_target {
-            Some(&output.body_ink)
-        } else {
-            output.high_res.as_deref()
-        };
-        let Some(image) = image else {
+        let Some(image) = self.rendered.as_ref().and_then(|r| r.high_res.as_deref()) else {
             self.fail(tr(
                 self.prefs.lang,
                 "Нет изображения для экспорта.",
@@ -860,13 +896,6 @@ impl Studio {
         }
         #[cfg(windows)]
         {
-            if self.external_paint.detected_editor
-                == Some(wipeink_core::vision::EditorKind::SignEditor)
-                && self.body_target
-            {
-                self.body_target = false;
-                self.request_render();
-            }
             if self.external_paint.swatches_dirty_for_palette {
                 self.external_paint.swatches_dirty_for_palette = false;
                 if matches!(
@@ -1019,33 +1048,30 @@ impl Studio {
                         self.redo();
                     }
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Quick RU / EN switcher
-                        if ui.small_button(lang.code()).clicked() {
-                            self.prefs.lang = match lang {
-                                Lang::Ru => Lang::En,
-                                Lang::En => Lang::Ru,
-                            };
-                            self.monitor.ru = self.prefs.lang.is_ru();
-                            self.prefs.save();
-                        }
-                        #[cfg(windows)]
-                        {
-                            let (label, active) = self.external_paint.topbar_status(lang);
-                            ui.label(RichText::new(label).size(12.5).color(if active {
-                                SUCCESS
-                            } else {
-                                MUTED
-                            }));
-                            let (dot, _) =
-                                ui.allocate_exact_size(egui::vec2(8.0, 12.0), egui::Sense::hover());
-                            ui.painter().circle_filled(
-                                dot.center(),
-                                3.5,
-                                if active { SUCCESS } else { MUTED },
+                    if ui.small_button(lang.code()).clicked() {
+                        self.prefs.lang = match lang {
+                            Lang::Ru => Lang::En,
+                            Lang::En => Lang::Ru,
+                        };
+                        self.monitor.ru = self.prefs.lang.is_ru();
+                        self.prefs.save();
+                    }
+                    #[cfg(windows)]
+                    {
+                        let (label, active) = self.external_paint.topbar_status(lang);
+                        let color = if active { SUCCESS } else { MUTED };
+                        let (dot, response) =
+                            ui.allocate_exact_size(egui::vec2(8.0, 12.0), egui::Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 3.5, color);
+                        if ui.available_width() >= 120.0 {
+                            ui.add(
+                                egui::Label::new(RichText::new(label).size(12.5).color(color))
+                                    .truncate(),
                             );
+                        } else {
+                            response.on_hover_text(label);
                         }
-                    });
+                    }
                 });
             });
 

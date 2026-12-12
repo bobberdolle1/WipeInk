@@ -8,6 +8,6 @@
 
 ## Review checklist
 
-- [ ] The feature stays inside the standalone studio; it does not add game or other external input automation.
+- [ ] I described any effects on window capture, pointer input, interruption or recovery. This change does not expand automation or add hooks or bypasses.
 - [ ] New fixtures and demos are original or redistributable; no Facepunch or player game imagery, recordings, extracted assets, or derivatives were added.
 - [ ] User-visible workflow, file format, and compatibility changes are documented when applicable.

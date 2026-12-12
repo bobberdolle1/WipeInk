@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -14,16 +15,16 @@ use image::RgbaImage;
 use wipeink_core::{
     execution::{Execution, ExecutionState},
     external::{
-        self, ArtworkFit, BodyMask, BrushRange, Canvas, Mapping, MaskSpace, Mode, PrepareOptions,
-        Prepared, Swatch,
+        self, ArtworkFit, BodyMask, BrushRange, Canvas, MaskSpace, Mode, PrepareOptions, Prepared,
+        Swatch,
     },
-    plan::{Plan, Quality},
+    plan::Quality,
     vision::{self, BodyZone, Mask, PixelRect},
 };
 
+use super::session::{CheckpointTarget, CheckpointWriter, PaintCheckpoint};
 use super::session::{
-    CheckpointSwatch, PaintCheckpoint, SavedStroke, TIMELAPSE_MAX_FRAMES, encode_timelapse_gif,
-    timelapse_output_path,
+    TIMELAPSE_MAX_FRAMES, TimelapseFrames, encode_timelapse_gif, timelapse_output_path,
 };
 use crate::external_win::{DesktopTarget, Geometry, Point, SpeedPreset, SpeedProfile};
 
@@ -35,10 +36,7 @@ pub(super) enum Command {
 }
 
 pub(super) struct CheckpointResume {
-    pub plan: Arc<Plan>,
-    pub mapping: Mapping,
-    pub swatches: Vec<Swatch>,
-    pub brush_range: Option<BrushRange>,
+    pub writer: CheckpointWriter,
     pub cursor: usize,
     pub elapsed_ms: u64,
 }
@@ -136,6 +134,8 @@ pub(super) struct Config {
     pub record_timelapse: bool,
     pub artwork_sig: u64,
     pub checkpoint_label: String,
+    pub checkpoint_target: Option<CheckpointTarget>,
+    pub prepared: Option<Prepared>,
     pub checkpoint_resume: Option<CheckpointResume>,
     pub orbit: Option<Orbit>,
 }
@@ -153,7 +153,7 @@ pub(super) struct Progress {
     pub armed: bool,
     pub orbit_fraction: Option<f32>,
     pub expected_target: Option<Arc<RgbaImage>>,
-    pub timelapse_path: Option<PathBuf>,
+    pub checkpoint_error: Option<String>,
 }
 
 impl Default for Progress {
@@ -170,8 +170,86 @@ impl Default for Progress {
             armed: false,
             orbit_fraction: None,
             expected_target: None,
-            timelapse_path: None,
+            checkpoint_error: None,
         }
+    }
+}
+
+// Exports outlive the paint job, including when its controls are dismissed or a new job starts.
+#[derive(Clone, Default)]
+pub(super) struct TimelapseExports(Arc<Mutex<ExportQueue>>);
+
+#[derive(Default)]
+struct ExportQueue {
+    jobs: VecDeque<Export>,
+}
+
+enum Export {
+    Error(String),
+    Saving(egui::Context, JoinHandle<Result<PathBuf, String>>),
+}
+
+impl Drop for ExportQueue {
+    fn drop(&mut self) {
+        for export in self.jobs.drain(..) {
+            if let Export::Saving(_, thread) = export {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
+impl TimelapseExports {
+    fn submit(
+        &self,
+        ctx: &egui::Context,
+        recording: Timelapse,
+        output_path: impl FnOnce() -> Result<PathBuf, String> + Send + 'static,
+    ) {
+        let frames = recording.frames;
+        let worker = (!frames.is_empty()).then(|| {
+            thread::Builder::new()
+                .name("timelapse-gif".into())
+                .spawn(move || {
+                    let path = output_path()?;
+                    encode_timelapse_gif(frames, 120, &path)?;
+                    Ok(path)
+                })
+        });
+        let mut queue = self.0.lock().unwrap();
+        if let Some(error) = recording.error {
+            queue.jobs.push_back(Export::Error(error));
+        }
+        if let Some(worker) = worker {
+            queue.jobs.push_back(match worker {
+                Ok(thread) => Export::Saving(ctx.clone(), thread),
+                Err(error) => Export::Error(format!("Cannot start GIF encoder: {error}")),
+            });
+        }
+        drop(queue);
+        ctx.request_repaint();
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        !self.0.lock().unwrap().jobs.is_empty()
+    }
+
+    pub(super) fn poll(&self) -> Option<Result<PathBuf, String>> {
+        let mut queue = self.0.lock().unwrap();
+        if let Export::Saving(ctx, thread) = queue.jobs.front()?
+            && !thread.is_finished()
+        {
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return None;
+        }
+        let export = queue.jobs.pop_front()?;
+        drop(queue);
+        Some(match export {
+            Export::Error(error) => Err(error),
+            Export::Saving(_, thread) => thread
+                .join()
+                .unwrap_or_else(|_| Err("GIF encoder stopped unexpectedly.".into())),
+        })
     }
 }
 
@@ -187,7 +265,9 @@ impl Job {
         ctx: &egui::Context,
         config: Config,
         stop: Arc<AtomicBool>,
+        exports: &TimelapseExports,
     ) -> Result<Self, String> {
+        let exports = exports.clone();
         stop.store(false, Ordering::Release);
         let ctx = ctx.clone();
         let status = Arc::new(Mutex::new(Progress::default()));
@@ -197,7 +277,11 @@ impl Job {
         let thread = thread::Builder::new()
             .name("external-paint-execution".into())
             .spawn(move || {
-                let result = run(&ctx, config, &interrupt, &rx, &handle);
+                let mut recording = Timelapse::default();
+                let result = run(&ctx, config, &interrupt, &rx, &handle, &mut recording);
+                if recording.error.is_some() || !recording.frames.is_empty() {
+                    exports.submit(&ctx, recording, timelapse_output_path);
+                }
                 if let Err(detail) = result {
                     let mut progress = handle.lock().unwrap();
                     *progress = Progress {
@@ -250,37 +334,27 @@ fn run(
     stop: &AtomicBool,
     commands: &mpsc::Receiver<Command>,
     output: &Mutex<Progress>,
+    recording: &mut Timelapse,
 ) -> Result<(), String> {
-    let (mut prepared, mut execution, mut bucket_done, mut hard_brush_done) = if let Some(resume) =
-        config.checkpoint_resume.take()
-    {
-        let prepared = Prepared {
-            mapping: resume.mapping,
-            plan: Arc::clone(&resume.plan),
-            swatches: resume.swatches,
-            brush_range: resume.brush_range,
-        };
-        let mut exec = Execution::from_checkpoint(resume.plan, resume.cursor, resume.elapsed_ms);
-        exec.set_min_delay(config.delay);
-        (
-            prepared,
-            exec,
-            true,
-            !config.select_hard_brush || config.hard_brush_tool.is_none(),
-        )
-    } else {
-        let prepared = prepare_view(&config)?;
-        if config.orbit.is_none() {
-            config.artwork = None;
-            config.body_mask = None;
-        }
-
-        let mut exec = Execution::new(Arc::clone(&prepared.plan));
-        exec.set_min_delay(config.delay);
-        let bucket_done = !config.bucket_prefill || config.bucket_tool.is_none();
-        let hard_brush_done = !config.select_hard_brush || config.hard_brush_tool.is_none();
-        (prepared, exec, bucket_done, hard_brush_done)
+    let mut prepared = match config.prepared.take() {
+        Some(view) => view,
+        None => prepare_view(&config)?,
     };
+    if config.orbit.is_none() {
+        config.artwork = None;
+        config.body_mask = None;
+    }
+    let mut bucket_done = !config.bucket_prefill || config.bucket_tool.is_none();
+    let mut hard_brush_done = !config.select_hard_brush || config.hard_brush_tool.is_none();
+    let mut checkpoint = CheckpointState::default();
+    let mut execution = if let Some(resume) = config.checkpoint_resume.take() {
+        bucket_done = true;
+        checkpoint.writer = Some(resume.writer);
+        Execution::from_checkpoint(Arc::clone(&prepared.plan), resume.cursor, resume.elapsed_ms)
+    } else {
+        Execution::new(Arc::clone(&prepared.plan))
+    };
+    execution.set_min_delay(config.delay);
 
     let expected_target = config
         .orbit
@@ -299,8 +373,7 @@ fn run(
     let mut not_before = next_dispatch;
     let mut last_checkpoint_cursor = execution.cursor();
 
-    let mut timelapse_frames: Vec<RgbaImage> = Vec::new();
-    let mut next_timelapse_cursor = execution.cursor() + timelapse_stride(total_strokes);
+    let mut capture = CaptureSchedule::default();
     let mut view = 0;
     let mut camera = OrbitCamera::default();
     let orbit_base_pitch = config.brush;
@@ -411,11 +484,17 @@ fn run(
                     execution = Execution::new(Arc::clone(&prepared.plan));
                     execution.set_min_delay(config.delay);
                     execution.start();
-                    next_timelapse_cursor = timelapse_stride(total_strokes);
+                    capture = CaptureSchedule::default();
                     continue;
                 }
-                if config.record_timelapse && timelapse_frames.is_empty() {
-                    capture_timelapse_frame(&config, &mut timelapse_frames);
+                if config.record_timelapse && capture.last.is_none() {
+                    let views = if config.orbit.is_some() {
+                        OrbitView::COUNT
+                    } else {
+                        1
+                    };
+                    capture.begin(execution.cursor(), total_strokes, views);
+                    recording.capture(&config);
                 }
                 if !bucket_done {
                     match run_bucket_prefill(&config, &prepared, stop) {
@@ -452,16 +531,8 @@ fn run(
                 }
 
                 let cur = execution.cursor();
-                if config.record_timelapse
-                    && cur >= next_timelapse_cursor
-                    && cur > 0
-                    && timelapse_frames.len() < TIMELAPSE_MAX_FRAMES
-                {
-                    capture_timelapse_frame(&config, &mut timelapse_frames);
-                    next_timelapse_cursor = cur + timelapse_stride(total_strokes);
-                }
                 if cur >= last_checkpoint_cursor + 25 && cur < total_strokes {
-                    save_checkpoint(&config, &prepared, &execution);
+                    checkpoint.save(&config, &prepared, &execution);
                     last_checkpoint_cursor = cur;
                 }
             }
@@ -469,6 +540,10 @@ fn run(
 
         let status = execution.status();
         let state = status.state;
+        if config.record_timelapse && capture.due(status.completed_strokes, execution.is_finished())
+        {
+            recording.capture(&config);
+        }
         if config.orbit.is_some()
             && state == ExecutionState::Completed
             && view + 1 < OrbitView::COUNT
@@ -492,7 +567,7 @@ fn run(
         let final_state = execution.is_finished();
         if before != state && state == ExecutionState::Paused {
             hard_brush_done = !config.select_hard_brush || config.hard_brush_tool.is_none();
-            save_checkpoint(&config, &prepared, &execution);
+            checkpoint.save(&config, &prepared, &execution);
             last_checkpoint_cursor = status.completed_strokes;
         }
 
@@ -502,24 +577,13 @@ fn run(
                 .is_none_or(|instant: Instant| instant.elapsed() >= Duration::from_millis(75))
         {
             let delivered = finished_strokes + status.completed_strokes;
-            let mut timelapse_path = None;
             if final_state {
                 if state == ExecutionState::Completed {
-                    if config.orbit.is_none() {
+                    if config.checkpoint_target.is_some() {
                         PaintCheckpoint::clear();
                     }
-                    if config.record_timelapse && timelapse_frames.len() < TIMELAPSE_MAX_FRAMES {
-                        capture_timelapse_frame(&config, &mut timelapse_frames);
-                    }
                 } else {
-                    save_checkpoint(&config, &prepared, &execution);
-                }
-                if config.record_timelapse
-                    && !timelapse_frames.is_empty()
-                    && let Some(out_path) = timelapse_output_path()
-                    && encode_timelapse_gif(&timelapse_frames, 120, &out_path).is_ok()
-                {
-                    timelapse_path = Some(out_path);
+                    checkpoint.save(&config, &prepared, &execution);
                 }
             }
 
@@ -572,6 +636,7 @@ fn run(
                 elapsed: elapsed_views + status.elapsed,
                 eta: observed_eta,
                 color: status.active_color,
+                checkpoint_error: checkpoint.error.clone(),
                 detail,
                 preparing: false,
                 armed: arm_until.is_some(),
@@ -580,7 +645,6 @@ fn run(
                     (view as f32 + progress) / OrbitView::COUNT as f32
                 }),
                 expected_target: expected_target.clone(),
-                timelapse_path,
             };
             last_publish = Some(Instant::now());
             ctx.request_repaint();
@@ -611,7 +675,7 @@ fn run(
     }
 }
 
-fn prepare_view(config: &Config) -> Result<Prepared, String> {
+pub(super) fn prepare_view(config: &Config) -> Result<Prepared, String> {
     let mut options = PrepareOptions::new(
         config.canvas,
         config.brush,
@@ -638,8 +702,31 @@ fn prepare_view(config: &Config) -> Result<Prepared, String> {
     Ok(prepared)
 }
 
-fn timelapse_stride(total: usize) -> usize {
-    (total / (TIMELAPSE_MAX_FRAMES - 5).max(1)).max(15)
+#[derive(Default)]
+struct CaptureSchedule {
+    last: Option<usize>,
+    stride: usize,
+}
+
+impl CaptureSchedule {
+    fn begin(&mut self, cursor: usize, total: usize, views: usize) {
+        // Each view gets a before shot, evenly spaced updates, and its own result.
+        let intervals = TIMELAPSE_MAX_FRAMES / views - 1;
+        self.stride = (total - cursor).div_ceil(intervals).max(15);
+        self.last = Some(cursor);
+    }
+
+    fn due(&mut self, cursor: usize, finished: bool) -> bool {
+        let Some(last) = self.last else {
+            return false;
+        };
+        // One tick can acknowledge several strokes or finish exactly on a sample.
+        if cursor <= last || (!finished && cursor - last < self.stride) {
+            return false;
+        }
+        self.last = Some(cursor);
+        true
+    }
 }
 
 pub(super) fn view_changed(a: &RgbaImage, b: &RgbaImage, viewport_right: u32) -> bool {
@@ -941,67 +1028,77 @@ fn run_bucket_prefill(
     Ok(())
 }
 
-fn capture_timelapse_frame(config: &Config, frames: &mut Vec<RgbaImage>) {
-    if frames.len() >= TIMELAPSE_MAX_FRAMES {
-        return;
+#[derive(Default)]
+struct Timelapse {
+    frames: TimelapseFrames,
+    error: Option<String>,
+}
+
+impl Timelapse {
+    fn capture(&mut self, config: &Config) {
+        let (origin, size) = if let Some(orbit) = config.orbit {
+            (
+                config.geometry.origin,
+                [orbit.sidebar_x, config.geometry.size[1]],
+            )
+        } else {
+            (
+                config.canvas.first,
+                std::array::from_fn(|i| config.canvas.first[i].abs_diff(config.canvas.last[i]) + 1),
+            )
+        };
+        self.record(config.target.capture_region(origin, size));
     }
-    let (origin, size) = if let Some(orbit) = config.orbit {
-        (
-            config.geometry.origin,
-            [orbit.sidebar_x, config.geometry.size[1]],
-        )
-    } else {
-        (
-            config.canvas.first,
-            std::array::from_fn(|i| config.canvas.first[i].abs_diff(config.canvas.last[i]) + 1),
-        )
-    };
-    if let Ok(frame) = config.target.capture_region(origin, size) {
-        frames.push(frame);
+
+    fn record(&mut self, frame: Result<RgbaImage, String>) {
+        if let Err(error) = frame.and_then(|image| self.frames.push(image)) {
+            self.error.get_or_insert(error);
+        }
     }
 }
 
-fn save_checkpoint(config: &Config, prepared: &Prepared, execution: &Execution) {
-    if config.orbit.is_some() {
-        return;
+#[derive(Default)]
+struct CheckpointState {
+    writer: Option<CheckpointWriter>,
+    error: Option<String>,
+}
+
+impl CheckpointState {
+    fn save(&mut self, config: &Config, prepared: &Prepared, execution: &Execution) {
+        let cursor = execution.cursor();
+        if config.checkpoint_target.is_none() || cursor == 0 || cursor >= execution.total_strokes()
+        {
+            return;
+        }
+        let result = self.write(config, prepared, cursor, execution.status().elapsed);
+        if result.is_err() && self.error.is_none() {
+            crate::state::log_error("checkpoint");
+        }
+        self.error = result.err();
     }
-    let cursor = execution.cursor();
-    let total = execution.total_strokes();
-    if cursor == 0 || cursor >= total || prepared.plan.strokes.is_empty() {
-        return;
+
+    fn write(
+        &mut self,
+        config: &Config,
+        prepared: &Prepared,
+        cursor: usize,
+        elapsed: Duration,
+    ) -> Result<(), String> {
+        let writer = match &self.writer {
+            Some(writer) => writer,
+            None => self.writer.insert(PaintCheckpoint::begin(
+                config
+                    .checkpoint_target
+                    .clone()
+                    .expect("checked before saving"),
+                config.artwork_sig,
+                config.checkpoint_label.clone(),
+                config.canvas,
+                prepared,
+            )?),
+        };
+        writer.save_progress(cursor, elapsed.as_millis() as u64)
     }
-    let cp = PaintCheckpoint {
-        version: 1,
-        artwork_sig: config.artwork_sig,
-        label: config.checkpoint_label.clone(),
-        cursor,
-        total_strokes: total,
-        elapsed_ms: execution.status().elapsed.as_millis() as u64,
-        canvas_first: config.canvas.first,
-        canvas_last: config.canvas.last,
-        brush_diameter: config.brush,
-        brush_range: config
-            .brush_range
-            .map(|r| [r.min_diameter_px, r.max_diameter_px]),
-        swatches: prepared
-            .swatches
-            .iter()
-            .map(|s| CheckpointSwatch {
-                point: s.point,
-                color: s.color,
-            })
-            .collect(),
-        mapping_size: prepared.mapping.size(),
-        estimated_time_ms: prepared.plan.metrics.estimated_time.as_millis() as u64,
-        strokes: prepared
-            .plan
-            .strokes
-            .iter()
-            .copied()
-            .map(SavedStroke::from)
-            .collect(),
-    };
-    let _ = cp.save();
 }
 
 fn dispatch(
@@ -1074,6 +1171,71 @@ fn dispatch(
 mod tests {
     use super::*;
     use image::Rgba;
+
+    #[test]
+    fn timelapse_reserves_a_result_for_every_orbit_view() {
+        let mut recorded = 0;
+        for view in 0..OrbitView::COUNT {
+            let total = 3000 + view;
+            let mut schedule = CaptureSchedule::default();
+            schedule.begin(0, total, OrbitView::COUNT);
+            let mut captures = vec![0];
+            for cursor in (8..total).step_by(8) {
+                if schedule.due(cursor, false) {
+                    captures.push(cursor);
+                }
+            }
+            assert!(schedule.due(total, true));
+            captures.push(total);
+            assert!(!schedule.due(total, true));
+            assert_eq!(captures.len(), TIMELAPSE_MAX_FRAMES / OrbitView::COUNT);
+            assert!(captures[1] >= total / 3);
+            assert!(captures[2] >= 2 * total / 3);
+            recorded += captures.len();
+        }
+        assert_eq!(recorded, TIMELAPSE_MAX_FRAMES);
+    }
+
+    #[test]
+    fn timelapse_uses_remaining_strokes_and_keeps_short_or_stopped_results() {
+        let mut schedule = CaptureSchedule::default();
+        assert!(!schedule.due(0, true));
+        schedule.begin(100_000, 100_030, 1);
+        assert!(schedule.due(100_015, false));
+        assert!(!schedule.due(100_015, false));
+        assert!(schedule.due(100_030, true));
+        assert!(!schedule.due(100_030, true));
+
+        schedule.begin(0, 1, 1);
+        assert!(schedule.due(1, true));
+        schedule.begin(0, 5000, 1);
+        assert!(schedule.due(5, true));
+        assert!(!schedule.due(5, true));
+    }
+
+    #[test]
+    fn timelapse_partial_capture_reports_error_and_finishes_export_on_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partial.gif");
+        let output = path.clone();
+        let mut recording = Timelapse::default();
+        recording.record(Ok(RgbaImage::new(0, 4)));
+        recording.record(Ok(RgbaImage::from_pixel(8, 4, Rgba([40, 50, 60, 255]))));
+
+        let exports = TimelapseExports::default();
+        let job = exports.clone();
+        let paint_thread = thread::current().id();
+        job.submit(&egui::Context::default(), recording, move || {
+            assert_ne!(thread::current().id(), paint_thread);
+            Ok(output)
+        });
+        drop(job);
+        assert!(exports.poll().unwrap().is_err());
+        assert!(exports.pending());
+        drop(exports);
+        let image = image::open(path).unwrap().into_rgba8();
+        assert_eq!(image.get_pixel(0, 0), &Rgba([40, 50, 60, 255]));
+    }
 
     #[test]
     fn camera_change_ignores_toolbar_and_sidebar_but_detects_a_new_view() {

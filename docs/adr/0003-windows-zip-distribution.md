@@ -8,7 +8,7 @@ A native desktop release needs a checkable package, not just a successful compil
 
 ## Decision
 
-Distribute the initial Windows x64 build as a ZIP with third-party notices, an SPDX SBOM, build metadata, and the approved license. Use the x64 MSVC target with a static C runtime and verify the checksum and launch of the extracted package before publishing a release. The initial package is unsigned; a checksum can detect a mismatch against a trusted digest but does not establish publisher identity. Do not advertise a binary before the checks run for that artifact. See [compatibility](../COMPATIBILITY.md) for user-facing instructions.
+Package the Windows x64 executable both separately and in a ZIP with third-party notices, an SPDX SBOM, build metadata and the [MIT license](../../LICENSE). Generate SHA-256 sums for both files. Use the x64 MSVC target with a static C runtime and verify the checksums and launch of the extracted package before publishing a release. A checksum can detect a mismatch against a trusted digest but does not establish publisher identity. See [compatibility](../COMPATIBILITY.md) for user-facing instructions.
 
 Defer an installer. A possible future per-user installer could use Inno Setup at `%LOCALAPPDATA%\Programs\WipeInk`, request no elevation, and make shortcuts opt-in. If pursued, test installing, upgrading, and uninstalling without deleting user art or projects. This proposal is not an installer shipped by the project.
 

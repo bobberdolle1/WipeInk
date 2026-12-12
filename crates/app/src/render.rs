@@ -1,15 +1,20 @@
 use std::{
+    borrow::Cow,
     sync::{Arc, Condvar, Mutex, mpsc},
     thread::{self, JoinHandle},
 };
 
 use eframe::egui;
 use image::RgbaImage;
-use wipeink_core::{art, body, plan, project::Project};
+use wipeink_core::{
+    art, body, plan,
+    project::{Project, Source},
+};
 
 pub(crate) struct Rendered {
-    pub selected: Option<(usize, usize, RgbaImage)>,
-    pub body_ink: RgbaImage,
+    /// Selected asset and adjusted sketch, independent of the output source.
+    pub selected: Option<(usize, Arc<RgbaImage>)>,
+    /// Unquantized output shared by painting, PNG export and the plan below.
     pub high_res: Option<Arc<RgbaImage>>,
     pub plan: Result<Arc<plan::Plan>, String>,
     pub elapsed: std::time::Duration,
@@ -18,8 +23,6 @@ pub(crate) struct Rendered {
 struct Job {
     generation: u64,
     project: Project,
-    selected: usize,
-    body_target: bool,
 }
 
 #[derive(Default)]
@@ -53,7 +56,7 @@ impl Worker {
                 let job = control.pending.take().unwrap();
                 drop(control);
                 let generation = job.generation;
-                let output = render(job);
+                let output = render(&job.project);
                 if tx.send((generation, output)).is_err() {
                     break;
                 }
@@ -67,19 +70,11 @@ impl Worker {
         }
     }
 
-    pub(crate) fn submit(
-        &self,
-        generation: u64,
-        project: &Project,
-        selected: usize,
-        body_target: bool,
-    ) {
+    pub(crate) fn submit(&self, generation: u64, project: &Project) {
         let (gate, ready) = &*self.queue;
         gate.lock().unwrap().pending = Some(Job {
             generation,
             project: project.clone(),
-            selected,
-            body_target,
         });
         ready.notify_one();
     }
@@ -103,40 +98,53 @@ impl Drop for Worker {
     }
 }
 
-fn render(job: Job) -> Rendered {
+fn render(project: &Project) -> Rendered {
     let started = std::time::Instant::now();
-    let project = &job.project;
-    let selected_idx = job.selected.min(project.layers.len().saturating_sub(1));
-    let processed: Vec<_> = project
-        .layers
-        .iter()
-        .map(|layer| art::process(&project.assets[layer.asset].image, &layer.settings, 480))
-        .collect();
-    let body_ink = body::compose(
-        project.view,
-        processed
-            .iter()
-            .zip(project.layers.iter().map(|layer| &layer.placement)),
-    );
-    let selected = processed
-        .into_iter()
-        .nth(selected_idx)
-        .map(|image| (selected_idx, project.layers[selected_idx].asset, image));
-    let high_res = project.layers.get(selected_idx).map(|layer| {
-        Arc::new(art::process(
-            &project.assets[layer.asset].image,
-            &layer.settings,
-            art::MAX_PROCESS_SIDE,
-        ))
-    });
-    let source = if job.body_target {
-        Some(&body_ink)
-    } else {
-        selected.as_ref().map(|(_, _, image)| image)
+    let limit = match project.source {
+        Source::Selected => art::MAX_PROCESS_SIDE,
+        Source::Flat | Source::Mannequin => body::WIDTH.max(body::HEIGHT),
     };
-    let target = source.map_or_else(RgbaImage::default, |image| {
-        art::quantize(image, &project.palette, project.dither)
+    let process = |index: usize| {
+        let layer = &project.layers[index];
+        art::process(&project.assets[layer.asset].image, &layer.settings, limit)
+    };
+    let selected = project
+        .layers
+        .get(project.selected)
+        .map(|layer| (layer.asset, Arc::new(process(project.selected))));
+    let high_res = selected.as_ref().map(|(_, sketch)| {
+        if project.source == Source::Selected {
+            return Arc::clone(sketch);
+        }
+        let mannequin = project.source == Source::Mannequin;
+        let processed: Vec<_> = project
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|(_, layer)| !mannequin || layer.placement.region.visible_in(project.view))
+            .map(|(index, layer)| {
+                let image = if index == project.selected {
+                    Cow::Borrowed(sketch.as_ref())
+                } else {
+                    Cow::Owned(process(index))
+                };
+                (image, &layer.placement)
+            })
+            .collect();
+        let layers = processed
+            .iter()
+            .map(|(art, placement)| (art.as_ref(), *placement));
+        Arc::new(if mannequin {
+            body::compose(project.view, layers)
+        } else {
+            body::compose_flat(layers)
+        })
     });
+    let target = high_res
+        .as_deref()
+        .map_or_else(RgbaImage::default, |image| {
+            art::quantize(image, &project.palette, project.dither)
+        });
     let plan = if target.pixels().any(|pixel| pixel[3] != 0) {
         plan::plan(&target, project.quality, project.custom_radius)
             .map(Arc::new)
@@ -146,7 +154,6 @@ fn render(job: Job) -> Rendered {
     };
     Rendered {
         selected,
-        body_ink,
         high_res,
         plan,
         elapsed: started.elapsed(),
@@ -156,40 +163,86 @@ fn render(job: Job) -> Rendered {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wipeink_core::project::{Asset, Layer};
+    use wipeink_core::project::{self, Asset, Layer};
+
+    fn layers() -> Project {
+        let mut project = Project {
+            selected: 1,
+            quality: plan::Quality::HighQuality,
+            ..Project::default()
+        };
+        for (color, region) in [
+            ([240, 16, 16, 255], body::Region::Chest),
+            ([0, 40, 255, 255], body::Region::UpperBack),
+        ] {
+            let asset = project.assets.len();
+            project.assets.push(Asset {
+                name: region.label().into(),
+                image: Arc::new(RgbaImage::from_pixel(600, 32, image::Rgba(color))),
+            });
+            project.layers.push(Layer {
+                asset,
+                settings: art::Adjustments::default(),
+                placement: body::Placement {
+                    region,
+                    mode: body::Mode::Fill,
+                    ..body::Placement::default()
+                },
+            });
+        }
+        project
+    }
+
+    fn assert_plan_matches(output: &Rendered, project: &Project) {
+        let image = output.high_res.as_deref().unwrap();
+        let target = art::quantize(image, &project.palette, project.dither);
+        assert_eq!(output.plan.as_ref().unwrap().preview(), &target);
+    }
 
     #[test]
-    fn live_artwork_stays_full_size_with_mannequin_preview_enabled() {
-        let mut project = Project::default();
-        let img = RgbaImage::from_pixel(1024, 1024, image::Rgba([220, 80, 40, 255]));
-        project.assets.push(Asset {
-            name: "BigArt".into(),
-            image: Arc::new(img),
-        });
-        project.layers.push(Layer {
-            asset: 0,
-            settings: art::Adjustments::default(),
-            placement: body::Placement::default(),
-        });
+    fn selected_sketch_plans_the_full_resolution_adjusted_layer() {
+        let mut project = layers();
+        project.layers[1].settings.rotation = 1;
+        let output = render(&project);
+        let image = output.high_res.as_deref().unwrap();
+        assert_eq!(image.dimensions(), (32, 600));
+        assert_eq!(image[(0, 0)], project.assets[1].image[(0, 0)]);
+        assert_plan_matches(&output, &project);
+    }
 
-        let full_res = render(Job {
-            generation: 1,
-            project: project.clone(),
-            selected: 0,
-            body_target: false,
-        });
-        let hr = full_res.high_res.expect("high_res must exist");
-        assert_eq!(hr.dimensions(), (1024, 1024));
+    #[test]
+    fn flat_pack_reopens_with_both_layers_and_selected_sketch_for_editing() {
+        let mut project = layers();
+        project.source = Source::Flat;
+        project.layers[1].placement.offset = [0.0, 0.5];
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("layers.wipeinkpack");
+        project::pack_save(&pack, &project).unwrap();
+        let reopened = project::pack_load(&pack).unwrap();
+        let output = render(&reopened);
+        let image = output.high_res.as_deref().unwrap();
+        assert_eq!(image[(0, 0)], project.assets[0].image[(0, 0)]);
+        assert_eq!(
+            image[(0, body::HEIGHT - 1)],
+            project.assets[1].image[(0, 0)]
+        );
+        let (_, sketch) = output.selected.as_ref().unwrap();
+        assert_eq!(sketch[(0, 0)], project.assets[1].image[(0, 0)]);
+        assert_plan_matches(&output, &reopened);
+    }
 
-        let mannequin = render(Job {
-            generation: 2,
-            project,
-            selected: 0,
-            body_target: true,
-        });
-        let mhr = mannequin.high_res.expect("full size paint artwork");
-        assert_eq!(mhr, hr);
-        assert!(mhr.pixels().all(|pixel| pixel[3] == 255));
-        assert_eq!(mannequin.body_ink.dimensions(), (body::WIDTH, body::HEIGHT));
+    #[test]
+    fn mannequin_uses_visible_ink_only_and_never_paints_the_backdrop() {
+        let mut project = layers();
+        project.source = Source::Mannequin;
+        for (view, visible) in [(body::View::Front, 0), (body::View::Rear, 1)] {
+            project.view = view;
+            let output = render(&project);
+            let image = output.high_res.as_deref().unwrap();
+            assert_eq!(image.dimensions(), (body::WIDTH, body::HEIGHT));
+            assert_eq!(image[(0, 0)][3], 0);
+            assert_eq!(image[(180, 139)], project.assets[visible].image[(0, 0)]);
+            assert_plan_matches(&output, &project);
+        }
     }
 }

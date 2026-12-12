@@ -4,6 +4,7 @@ use eframe::egui::{self, RichText, Ui};
 use wipeink_core::{
     art, body,
     creative::{TextAlign, render_text_art},
+    project::Source,
 };
 
 use super::{
@@ -12,6 +13,55 @@ use super::{
 use crate::widgets::{self, ACCENT, MUTED, SUCCESS, WARN};
 
 impl Studio {
+    pub(super) fn source_selector(&mut self, ui: &mut Ui) {
+        let lang = self.prefs.lang;
+        let mut source = self.project.source;
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(tr(lang, "Нанесение и PNG:", "Paint & PNG:"));
+            ui.selectable_value(
+                &mut source,
+                Source::Selected,
+                tr(lang, "Выбранный слой", "Selected layer"),
+            )
+            .on_hover_text(tr(
+                lang,
+                "Эскиз в полном разрешении без раскладки.",
+                "Full-resolution sketch without layout transforms.",
+            ));
+            ui.selectable_value(
+                &mut source,
+                Source::Flat,
+                tr(lang, "Все слои", "All layers"),
+            )
+            .on_hover_text(tr(
+                lang,
+                "Плоский холст 360×480 без обрезки по телу.",
+                "Flat 360×480 canvas without body clipping.",
+            ));
+            ui.selectable_value(
+                &mut source,
+                Source::Mannequin,
+                tr(lang, "Манекен", "Mannequin"),
+            )
+            .on_hover_text(tr(
+                lang,
+                "Только краска на видимых участках манекена, 360×480.",
+                "Ink on visible body regions only, 360×480.",
+            ));
+        });
+        if source != self.project.source {
+            if !self.project.layers.is_empty() {
+                self.checkpoint();
+                self.mark_dirty();
+            }
+            self.project.source = source;
+            self.prefs.source = source;
+            self.prefs.save();
+            self.textures.layout = None;
+            self.request_render();
+        }
+    }
+
     fn layer_picker(&mut self, ui: &mut Ui) {
         let lang = self.prefs.lang;
         let count = self.project.layers.len();
@@ -19,7 +69,7 @@ impl Studio {
             return;
         }
         ui.horizontal_wrapped(|ui| {
-            let mut selected = self.selected;
+            let mut selected = self.project.selected;
             egui::ComboBox::from_id_salt("project-layer")
                 .selected_text(format!(
                     "{:02}  {}",
@@ -49,6 +99,7 @@ impl Studio {
                     (1, tr(lang, "Вверх", "Up")),
                 ] {
                     let other = self
+                        .project
                         .selected
                         .checked_add_signed(shift)
                         .filter(|index| *index < count);
@@ -58,8 +109,8 @@ impl Studio {
                         && let Some(other) = other
                     {
                         self.checkpoint();
-                        self.project.layers.swap(self.selected, other);
-                        self.selected = other;
+                        self.project.layers.swap(self.project.selected, other);
+                        self.project.selected = other;
                         self.changed();
                     }
                 }
@@ -117,7 +168,7 @@ impl Studio {
                         self.import_paste();
                     }
                     if ui
-                        .button(tr(lang, "📁 Открыть проект (.wipeink)", "📁 Open project"))
+                        .button(tr(lang, "Открыть проект или пак", "Open project or pack"))
                         .clicked()
                     {
                         self.choose_open(&ctx);
@@ -161,8 +212,26 @@ impl Studio {
             return;
         }
 
+        self.source_selector(ui);
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(tr(lang, "Экспорт PNG", "Export PNG")).clicked() {
+                self.export_png();
+            }
+            if ui
+                .button(tr(lang, "Экспорт .wipeinkpack", "Export .wipeinkpack"))
+                .on_hover_text(tr(
+                    lang,
+                    "Сохранить все слои, настройки и выбранный источник.",
+                    "Share all editable layers, settings and the chosen source.",
+                ))
+                .clicked()
+            {
+                self.export_pack();
+            }
+        });
+
         // Direct 1-click opaque background warning (skip intentional edge-to-edge camo fills)
-        let layer_idx = self.selected;
+        let layer_idx = self.project.selected;
         let show_bg_warn = self.project.layers.get(layer_idx).is_some_and(|layer| {
             let asset = &self.project.assets[layer.asset];
             !layer.settings.remove_background
@@ -192,7 +261,7 @@ impl Studio {
             });
         }
 
-        let mut settings = self.project.layers[self.selected].settings.clone();
+        let mut settings = self.project.layers[layer_idx].settings.clone();
         let width = ((ui.available_width() - 13.0) / 2.0).max(160.0);
         let height = (ui.clip_rect().bottom() - ui.cursor().top() - 280.0)
             .clamp(170.0, (width * 0.78).clamp(200.0, 360.0));
@@ -211,10 +280,7 @@ impl Studio {
                 );
             });
             ui.vertical(|ui| {
-                widgets::eyebrow(
-                    ui,
-                    tr(lang, "РЕЗУЛЬТАТ (ПАЛИТРА RUST)", "PROCESSED PREVIEW"),
-                );
+                widgets::eyebrow(ui, tr(lang, "ВЫБРАННЫЙ СЛОЙ С ПРАВКАМИ", "EDITED LAYER"));
                 let sense = if self.mask_enabled {
                     egui::Sense::click_and_drag()
                 } else {
@@ -484,11 +550,14 @@ impl Studio {
         if dither != self.project.dither {
             self.checkpoint();
             self.project.dither = dither;
-            self.external_paint.profile.dither = dither;
-            self.external_paint.profile.save();
+            #[cfg(windows)]
+            {
+                self.external_paint.profile.dither = dither;
+                self.external_paint.profile.save();
+            }
             self.changed();
         }
-        if self.project.layers[self.selected].settings != settings {
+        if self.project.layers[layer_idx].settings != settings {
             if dragged || (modified_by_mask && !ended) {
                 if self.drag_checkpoint.is_none() {
                     self.drag_checkpoint = Some(self.project.clone());
@@ -496,13 +565,14 @@ impl Studio {
             } else if self.drag_checkpoint.is_none() {
                 self.checkpoint();
             }
-            self.project.layers[self.selected].settings = settings;
+            self.project.layers[layer_idx].settings = settings;
             self.changed();
         }
         if drag_ended && let Some(snapshot) = self.drag_checkpoint.take() {
             self.push_undo(snapshot);
         }
 
+        self.body_mannequin_section(ui);
         self.text_studio_section(ui);
 
         // Optional stroke count badge
@@ -599,49 +669,68 @@ impl Studio {
     }
 
     pub(super) fn body_mannequin_section(&mut self, ui: &mut Ui) {
-        let lang = self.prefs.lang;
-        let mut view = self.project.view;
-        ui.horizontal_wrapped(|ui| {
-            for item in body::View::ALL {
-                ui.selectable_value(&mut view, item, item.label());
-            }
-        });
-        if view != self.project.view {
-            self.checkpoint();
-            self.project.view = view;
-            self.changed();
+        if self.project.source == Source::Selected || self.project.layers.is_empty() {
+            return;
         }
-        let view_width = (ui.available_width() * 0.45).clamp(200.0, 340.0);
+        let lang = self.prefs.lang;
+        let mannequin = self.project.source == Source::Mannequin;
+        let mut view = self.project.view;
+        if mannequin {
+            widgets::eyebrow(ui, tr(lang, "МАНЕКЕН · 360×480", "MANNEQUIN · 360×480"));
+            ui.horizontal_wrapped(|ui| {
+                for item in body::View::ALL {
+                    ui.selectable_value(&mut view, item, item.label());
+                }
+            });
+            if view != self.project.view {
+                self.checkpoint();
+                self.project.view = view;
+                self.changed();
+            }
+        } else {
+            widgets::eyebrow(ui, tr(lang, "ВСЕ СЛОИ · 360×480", "ALL LAYERS · 360×480"));
+        }
+        let view_width = (ui.available_width() * 0.45).clamp(160.0, 340.0);
         let view_height = 300.0;
-        let mut placement = self
-            .project
-            .layers
-            .get(self.selected)
-            .map(|layer| layer.placement.clone());
+        let selected = self.project.selected;
+        let mut placement = self.project.layers[selected].placement.clone();
         let mut selected_region = None;
         let mut dragging = false;
         let mut drag_ended = false;
         ui.horizontal_top(|ui| {
             let (response, rect) = widgets::preview(
                 ui,
-                self.textures.body.as_ref(),
+                self.textures.layout.as_ref(),
                 egui::vec2(view_width, view_height),
-                "...",
-                egui::Sense::click(),
+                tr(lang, "Обработка…", "Rendering…"),
+                if mannequin {
+                    egui::Sense::click()
+                } else {
+                    egui::Sense::hover()
+                },
             );
-            if !self.rendering
+            if mannequin
+                && !self.rendering
+                && response.clicked()
                 && let Some(pos) = response.hover_pos().filter(|pos| rect.contains(*pos))
             {
                 let x = (((pos.x - rect.min.x) / rect.width()) * body::WIDTH as f32) as u32;
                 let y = (((pos.y - rect.min.y) / rect.height()) * body::HEIGHT as f32) as u32;
-                if let Some(region) = body::region_at(view, x, y)
-                    && response.clicked()
-                {
-                    selected_region = Some(region);
-                }
+                selected_region = body::region_at(view, x, y);
             }
             ui.vertical(|ui| {
-                if let Some(placement) = &mut placement {
+                ui.strong(&self.project.assets[self.project.layers[selected].asset].name);
+                if mannequin {
+                    if !placement.region.visible_in(view) {
+                        ui.colored_label(
+                            WARN,
+                            tr(
+                                lang,
+                                "Слой не виден с этой стороны.",
+                                "Layer hidden in this view.",
+                            ),
+                        );
+                    }
                     egui::ComboBox::from_id_salt("region-opt")
                         .selected_text(placement.region.label())
                         .show_ui(ui, |ui| {
@@ -652,49 +741,42 @@ impl Studio {
                                 ui.selectable_value(&mut placement.region, region, region.label());
                             }
                         });
-                    let [x, y] = &mut placement.offset;
-                    for (value, range, label) in [
-                        (
-                            &mut placement.scale,
-                            0.1..=3.0,
-                            tr(lang, "Масштаб", "Scale"),
-                        ),
-                        (
-                            &mut placement.rotation,
-                            -180.0..=180.0,
-                            tr(lang, "Поворот", "Rotation"),
-                        ),
-                        (x, -1.0..=1.0, "X"),
-                        (y, -1.0..=1.0, "Y"),
-                    ] {
-                        let response = ui.add(egui::Slider::new(value, range).text(label));
-                        dragging |= response.dragged();
-                        drag_ended |= response.drag_stopped();
-                    }
-                    ui.checkbox(&mut placement.mirror, tr(lang, "Отразить", "Mirror"));
                 }
+                let [x, y] = &mut placement.offset;
+                for (value, range, label) in [
+                    (
+                        &mut placement.scale,
+                        0.1..=3.0,
+                        tr(lang, "Масштаб", "Scale"),
+                    ),
+                    (
+                        &mut placement.rotation,
+                        -180.0..=180.0,
+                        tr(lang, "Поворот", "Rotation"),
+                    ),
+                    (x, -1.0..=1.0, "X"),
+                    (y, -1.0..=1.0, "Y"),
+                ] {
+                    let response = ui.add(egui::Slider::new(value, range).text(label));
+                    dragging |= response.dragged();
+                    drag_ended |= response.drag_stopped();
+                }
+                ui.checkbox(&mut placement.mirror, tr(lang, "Отразить", "Mirror"));
             });
         });
-        if let Some(mut placement) = placement {
-            if let Some(region) = selected_region {
-                placement.region = region;
-            }
-            if self
-                .project
-                .layers
-                .get(self.selected)
-                .is_some_and(|layer| layer.placement != placement)
-            {
-                if dragging {
-                    if self.drag_checkpoint.is_none() {
-                        self.drag_checkpoint = Some(self.project.clone());
-                    }
-                } else if self.drag_checkpoint.is_none() {
-                    self.checkpoint();
+        if let Some(region) = selected_region {
+            placement.region = region;
+        }
+        if self.project.layers[selected].placement != placement {
+            if dragging {
+                if self.drag_checkpoint.is_none() {
+                    self.drag_checkpoint = Some(self.project.clone());
                 }
-                self.project.layers[self.selected].placement = placement;
-                self.changed();
+            } else if self.drag_checkpoint.is_none() {
+                self.checkpoint();
             }
+            self.project.layers[selected].placement = placement;
+            self.changed();
         }
         if drag_ended && let Some(snapshot) = self.drag_checkpoint.take() {
             self.push_undo(snapshot);

@@ -1,4 +1,6 @@
-# Private candidate measurements
+# Historical candidate measurements
+
+These observations predate the current 0.4.1 work. The original revision was not recorded here. They are not current performance figures, release verification or a measurement of GIF memory use.
 
 Host: Windows 11 Pro x64, Ryzen 5 7500F (6 cores / 12 threads), 31.6 GiB reported physical memory, GeForce RTX 3080, one 1920 × 1080 display at 96 DPI. Native release executable built with Rust 1.98.0. These measurements do not represent other Windows versions, cold boot runs, or Rust (the game).
 

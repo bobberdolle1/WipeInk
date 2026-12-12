@@ -232,6 +232,30 @@ pub fn region_mask(view: View, region: Region) -> GrayImage {
     mask
 }
 
+/// Stack every layer on a single rectangular chart. Offsets, scale, rotation,
+/// mirror and fitting use the same coordinates as a region, without a body mask.
+pub fn compose_flat<'a>(
+    layers: impl IntoIterator<Item = (&'a RgbaImage, &'a Placement)>,
+) -> RgbaImage {
+    let full = Rect {
+        left: 0.0,
+        top: 0.0,
+        right: WIDTH as f32,
+        bottom: HEIGHT as f32,
+    };
+    let chart = Chart { full, fit: full };
+    let stack: Vec<_> = layers
+        .into_iter()
+        .filter_map(|(art, placement)| ProjectedLayer::new(art, placement, chart))
+        .collect();
+    if stack.is_empty() {
+        return RgbaImage::new(WIDTH, HEIGHT);
+    }
+    RgbaImage::from_fn(WIDTH, HEIGHT, |x, y| {
+        straight_rgba(sample_stack(&stack, x as f32 + 0.5, y as f32 + 0.5, true))
+    })
+}
+
 /// Rasterize the ink alone (transparent elsewhere), stacking back to front in
 /// iterator order. Hidden placements do not project through an occluder.
 pub fn compose<'a>(
@@ -258,17 +282,12 @@ pub fn compose<'a>(
     for pixel in &map.pixels {
         let mut ink = [0.0; 4];
         for sample in pixel.samples(&map.samples) {
-            let mut covered = [0.0; 4];
-            for layer in &stacks[sample.region as usize] {
-                let top = layer.sample(sample);
-                if top[3] == 0.0 {
-                    continue;
-                }
-                let keep = 1.0 - top[3];
-                for channel in 0..4 {
-                    covered[channel] = top[channel] + covered[channel] * keep;
-                }
-            }
+            let covered = sample_stack(
+                &stacks[sample.region as usize],
+                sample.x,
+                sample.y,
+                sample.safe,
+            );
             // Subpixel ownership is exclusive, so adjacent regions contribute
             // additively to this pixel rather than blending over each other.
             let coverage = f32::from(sample.coverage) * 0.25;
@@ -276,22 +295,38 @@ pub fn compose<'a>(
                 ink[channel] += covered[channel] * coverage;
             }
         }
-        let alpha = byte(ink[3] * 255.0);
-        if alpha != 0 {
-            let straight = 255.0 / ink[3];
-            image.put_pixel(
-                pixel.index % WIDTH,
-                pixel.index / WIDTH,
-                Rgba([
-                    byte(ink[0] * straight),
-                    byte(ink[1] * straight),
-                    byte(ink[2] * straight),
-                    alpha,
-                ]),
-            );
-        }
+        image.put_pixel(pixel.index % WIDTH, pixel.index / WIDTH, straight_rgba(ink));
     }
     image
+}
+
+fn sample_stack(stack: &[ProjectedLayer<'_>], x: f32, y: f32, safe: bool) -> [f32; 4] {
+    let mut ink = [0.0; 4];
+    for layer in stack {
+        let top = layer.sample(x, y, safe);
+        if top[3] == 0.0 {
+            continue;
+        }
+        let keep = 1.0 - top[3];
+        for channel in 0..4 {
+            ink[channel] = top[channel] + ink[channel] * keep;
+        }
+    }
+    ink
+}
+
+fn straight_rgba(ink: [f32; 4]) -> Rgba<u8> {
+    let alpha = byte(ink[3] * 255.0);
+    if alpha == 0 {
+        return Rgba([0; 4]);
+    }
+    let straight = 255.0 / ink[3];
+    Rgba([
+        byte(ink[0] * straight),
+        byte(ink[1] * straight),
+        byte(ink[2] * straight),
+        alpha,
+    ])
 }
 
 // Each contour is a set of (height, center, half width) knots. Body parts are
@@ -1055,11 +1090,9 @@ impl<'a> ProjectedLayer<'a> {
         }))
     }
 
-    fn sample(&self, sample: &SurfaceSample) -> [f32; 4] {
+    fn sample(&self, x: f32, y: f32, safe: bool) -> [f32; 4] {
         match self {
-            Self::Image(image) if image.mode != Mode::Fit || sample.safe => {
-                image.sample(sample.x, sample.y)
-            }
+            Self::Image(image) if image.mode != Mode::Fit || safe => image.sample(x, y),
             Self::Image(_) => [0.0; 4],
             Self::Solid(color) => *color,
             Self::Gradient {
@@ -1069,8 +1102,7 @@ impl<'a> ProjectedLayer<'a> {
                 axis,
             } => {
                 let position =
-                    (0.5 + (sample.x - center[0]) * axis[0] + (sample.y - center[1]) * axis[1])
-                        .clamp(0.0, 1.0);
+                    (0.5 + (x - center[0]) * axis[0] + (y - center[1]) * axis[1]).clamp(0.0, 1.0);
                 array::from_fn(|i| first[i] + delta[i] * position)
             }
         }
@@ -1151,6 +1183,27 @@ mod tests {
 
     fn solid(color: [u8; 4]) -> RgbaImage {
         RgbaImage::from_pixel(1, 1, Rgba(color))
+    }
+
+    #[test]
+    fn flat_chart_blends_in_order_and_uses_canvas_relative_offsets() {
+        let base = solid([0, 0, 255, 255]);
+        let accent = solid([255, 0, 0, 128]);
+        let background = Placement {
+            mode: Mode::Fill,
+            ..Placement::default()
+        };
+        let foreground = Placement {
+            region: Region::UpperBack,
+            scale: 0.25,
+            offset: [-0.4, -0.45],
+            ..Placement::default()
+        };
+        let ink = compose_flat([(&base, &background), (&accent, &foreground)]);
+        assert_eq!(ink[(0, 0)].0, [128, 0, 127, 255]);
+        assert_eq!(ink[(WIDTH / 2, HEIGHT / 2)], base[(0, 0)]);
+        let reversed = compose_flat([(&accent, &foreground), (&base, &background)]);
+        assert_eq!(reversed[(0, 0)], base[(0, 0)]);
     }
 
     #[test]

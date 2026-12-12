@@ -1,132 +1,75 @@
-<p align="center"><img src="assets/banner.svg" alt="WipeInk - Tattoo Auto-Painter for Rust"></p>
+<p align="center"><img src="assets/banner.svg" alt="WipeInk Tattoo Studio"></p>
 
-<h1 align="center">WipeInk</h1>
+# WipeInk
 
-<p align="center">
-  Computer-vision auto-painter for Rust on Windows: Skin Deep tattoos, wooden/metal/neon signs, multi-sign murals, and clan lettering.<br>
-  Авто-татуировщик и авто-рисовальщик для Rust с компьютерным зрением: тату Skin Deep, картины, таблички, неон, муралы и надписи.
-</p>
+Design tattoos, signs, murals and clan lettering on Windows x64. The RU/EN editor works with local artwork. **Paint** can capture a window and control the mouse, including in Rust's tattoo and sign editors.
 
-<p align="center">
-  <a href="https://github.com/bobberdolle1/WipeInk/releases/latest"><img src="https://img.shields.io/github/v/release/bobberdolle1/WipeInk?style=flat-square&color=e06c3a" alt="Release"></a>
-  <a href="https://github.com/bobberdolle1/WipeInk/releases"><img src="https://img.shields.io/github/downloads/bobberdolle1/WipeInk/total?style=flat-square&color=2ea043" alt="Downloads"></a>
-  <a href="https://github.com/bobberdolle1/WipeInk/stargazers"><img src="https://img.shields.io/github/stars/bobberdolle1/WipeInk?style=flat-square" alt="Stars"></a>
-  <img src="https://img.shields.io/badge/platform-Windows%20x64-0078d4?style=flat-square" alt="Windows x64">
-  <img src="https://img.shields.io/badge/UI-RU%20%2F%20EN-6e7681?style=flat-square" alt="RU / EN">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT License"></a>
-</p>
+Эскизы татуировок, вывесок, муралов и клановых надписей для Windows x64. В редакторе можно работать локально. **Нанесение** умеет захватывать окно и управлять мышью, в том числе в редакторах тату и табличек Rust.
 
-<p align="center">
-  <a href="https://github.com/bobberdolle1/WipeInk/releases/latest"><strong>Download WipeInk.exe (Windows x64)</strong></a> ·
-  <a href="#english">English</a> ·
-  <a href="#русский">Русский</a> ·
-  <a href="docs/PROMO.md">Share Templates</a> ·
-  <a href="#build-from-source">Build</a>
-</p>
+[Downloads / Скачать](#downloads) · [English](#english) · [Русский](#русский) · [Guide / Руководство](docs/USAGE.md) · [Changelog](CHANGELOG.md) · [Build](#build-from-source)
 
----
+## Downloads
 
-WipeInk is a standalone Windows app written in Rust (`eframe`/`egui` + Win32 `BitBlt`/`SendInput`) built for **Rust** (Skin Deep tattoos + Sign/Painting/Neon editors).
+| Windows x64 | Features / Возможности |
+| --- | --- |
+| **[v0.4.1 — Latest / Стабильная](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.4.1)** | Checked recovery, layer selection, editable packs, solid color and automatic orbit. / Проверка чекпоинтов, выбор слоёв, редактируемые пакеты, заливка цветом и автоматический обход. |
+| [v0.4.0-rc.2 — Pre-release / Предварительная](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.4.0-rc.2) | Earlier preview of orbit and solid color. / Ранняя версия обхода и заливки цветом. |
 
-Instead of poking pixel-by-pixel like old sign clickers, WipeInk captures the game window in one click, detects whether you are in the **Tattoo Chair (`4x8`, 32 colors)** or **Sign / Painting Editor (`4x16`, 64 colors)**, snaps onto the sign canvas or character silhouette, fills solid regions with a thick brush (or Bucket pre-fill), and draws fine details along a shortest-path TSP route. No Python or extra runtime needed, just run `WipeInk.exe`.
+[All releases / Все версии](https://github.com/bobberdolle1/WipeInk/releases)
 
-## How it compares
+**Before running / Перед запуском**
 
-|  | Dot-by-dot macros / sign bots | WipeInk |
-| --- | --- | --- |
-| Supported modes | Signs only (blind coords) | Auto-detects **Tattoo Chair (`4x8`, 32 colors)** and **Signs / Paintings / Neon (`4x16`, 64 colors)** |
-| Painting method | 1x1 pixel clicking | Multi-brush coarse fills, fine TSP detail passes, optional Bucket pre-fill |
-| Calibration | Manual clicks / guesswork | 1-click `BitBlt` CV (32/64 palette + `РАЗМЕР` slider + body silhouette or sign rectangle) |
-| Big murals & text | External Photoshop editing | Built-in **Mural Grid (`2x1`..`3x3`)** splitter and **Text & Clan Tag Studio** (`RU`/`EN`) |
-| Character angles | Manual guessing | Automatic **Full Body → Orbit & Paint**, plus manual **`-90°` / `180°` / `+90°`** turns |
-| Reliability | Restart from scratch on crash/lag | Automatic **Checkpoint & Resume** + accurate pre-start **ETA** |
-| Recording | External screen recorder | Optional in-app **Timelapse GIF** exporter |
-| Color switching (30-40 FPS) | Often drops clicks | Dedicated UI click dwell (`25 ms` + `55 ms` + `40 ms`) |
+In **Assets**, download `WipeInk-portable-win-x64.zip` (includes notices) or `WipeInk.exe`, plus `SHA256SUMS.txt` **from the same release**. In the download folder, run the PowerShell command for your file.
 
----
+В разделе **Assets** скачайте `WipeInk-portable-win-x64.zip` (с лицензиями) или `WipeInk.exe` и файл `SHA256SUMS.txt` **из того же релиза**. В папке загрузки выполните в PowerShell команду для своего файла.
+
+```powershell
+Get-FileHash -Algorithm SHA256 -LiteralPath .\WipeInk-portable-win-x64.zip
+# or / или
+Get-FileHash -Algorithm SHA256 -LiteralPath .\WipeInk.exe
+```
+
+Compare all 64 hex digits with the line for that filename in `SHA256SUMS.txt` (case doesn't matter). If missing or different, **do not run it**. The release is unsigned. A match checks file integrity, not the publisher or safety. Do not bypass SmartScreen or other protections. For the ZIP, extract the entire archive before opening `WipeInk.exe`.
+
+Сверьте все 64 символа с суммой для того же имени файла в `SHA256SUMS.txt` без учёта регистра. Если суммы нет или она отличается, **не запускайте файл**. У сборки нет цифровой подписи. Совпадение подтверждает целостность, но не личность издателя и не безопасность. Не обходите SmartScreen и другие средства защиты. Перед запуском `WipeInk.exe` из ZIP распакуйте весь архив.
 
 ## English
 
-### Quick start
-1. Grab **`WipeInk.exe`** (or **`WipeInk-portable-win-x64.zip`**) from the [latest release](https://github.com/bobberdolle1/WipeInk/releases/latest) and run it (if SmartScreen warns on an unsigned binary, click *More info -> Run anyway*).
-2. **Load or create artwork**: import a picture, paste from the clipboard (Ctrl+V), pick a built-in stencil or camo (including MultiCam-style and EMR-style), or make a clan tag in **Sketch**. For a single color with no artwork, choose **Solid color** in **Paint**.
-3. **Capture Rust (`Paint` tab)**:
-   - Open the **Tattoo Chair** or any **Sign / Painting / Neon** canvas in **Rust**.
-   - `RustClient` is picked automatically. Click **Capture Window & Vision**.
-   - WipeInk auto-detects Tattoo Chair (`4x8`, 32 colors) vs Sign Editor (`4x16`, 64 colors), finds the `РАЗМЕР` slider, and snaps to the wooden/metal sign rectangle (disabling body mask automatically for signs) or the character silhouette.
-4. **Place, rotate, or split murals**:
-   - Drag or resize the preview box, or snap it to **Torso**, **Full Body**, **Head**, or **Shoulder**. **Full Body → Orbit & Paint** zooms out and turns the model automatically. Each view is masked separately; skin the editor does not show cannot be painted.
-   - Use **Left / Turn around / Right / Align** to choose a single view manually.
-   - For multi-sign walls, pick **Mural Grid (`2x1`, `2x2`, `3x2`, `3x3`)** and step tile by tile across adjacent signs.
-   - Check live quantized colors (**32/64 Rust colors**), **Dithering**, **Bucket pre-fill** (when available), and pre-start **ETA**.
-5. **Paint, resume & record**:
-   - Click **START (`Ctrl+Shift+F9`)** or press `Ctrl+Shift+F9` inside Rust, optionally enable **Record Timelapse GIF**.
-   - Press **`Ctrl+Shift+F10` / `Esc`** or move the mouse to stop. Single-view runs support checkpoints and **Verify & Touch-up**. After a multi-view run, inspect and save the tattoo in Rust yourself.
+**Rust account risk.** [Facepunch ToS §3.1(v)](https://facepunch.com/legal/tos) prohibits creating, using, making available or distributing automation software that interacts with or affects Facepunch Services. WipeInk sends mouse input. Using it with Rust may lead to suspension or a ban, even on a private server. This unofficial project claims neither approval nor anti-cheat safety. Do not automate Rust without authorization.
 
-### Hotkeys
-| Shortcut | Action |
-| --- | --- |
-| `Ctrl+Shift+F9` | Start / Resume (works inside Rust) |
-| `Ctrl+Shift+F10` / `Esc` | Emergency stop |
-| `Ctrl+Shift+F8` | Manual hover capture override |
-| `Ctrl+I` / `Ctrl+V` | Open image / Paste clipboard |
-| `Ctrl+Z` / `Ctrl+Y` | Undo / Redo edits |
+1. In **Sketch**, import an image (`Ctrl+I`), paste (`Ctrl+V`), or choose a stencil, camo pattern or text.
+2. Adjust the image, then save an editable `.wipeink` project (`Ctrl+S`) or export a PNG. You don't need a game to design artwork.
+3. For an authorized target only, review the [Paint controls and limits](docs/USAGE.md#english). **Stop with `Ctrl+Shift+F10` or `Esc`.**
 
----
+**Upgrading to 0.4.1:** Save your project separately. Older checkpoints cannot resume. The new ETA covers the current view, not an entire orbit.
 
 ## Русский
 
-### Быстрый старт
-1. Скачай **`WipeInk.exe`** (или **`WipeInk-portable-win-x64.zip`**) из [последнего релиза](https://github.com/bobberdolle1/WipeInk/releases/latest) и запусти (установка не нужна; на предупреждение SmartScreen нажми *Подробнее -> Выполнить в любом случае*).
-2. **Подготовь эскиз**: загрузи картинку, вставь её через Ctrl+V, выбери трафарет или камуфляж (в том числе в стиле MultiCam и ЕМР) либо сделай тег клана в **Эскизе**. Чтобы красить одним цветом без эскиза, выбери **Заливка цветом** во вкладке **Нанесение**.
-3. **Захвати окно Rust (`Нанесение`)**:
-   - Открой в Rust **тату-редактор** или любую **картину / деревянную / металлическую / неоновую табличку**.
-   - WipeInk сам выберет `RustClient`, определит тип редактора (**Тату-кресло 32 цвета** или **Картина/табличка 64 цвета**), найдёт ползунок **`РАЗМЕР`**, подгонит рамку прямо под прямоугольник холста (отключив маску тела для табличек) или силуэт персонажа.
-4. **Размести, поверни или нарежь мурал**:
-   - Подвинь рамку или нажми **Торс**, **Фулл-бади**, **Лицо** либо **Плечо**. **Фулл-бади → Обойти и нанести** отдаляет модель, поворачивает её и пересчитывает маску для каждого ракурса; скрытые участки недоступны для кисти.
-   - Для одного ракурса используй кнопки **Влево / Разворот / Вправо / Выровнять**.
-   - Для больших панно на несколько табличек выбери сетку **Мурал (`2x1`, `2x2`, `3x2`, `3x3`)** и рисуй тайл за тайлом.
-   - Перед стартом виден точный **ETA** в секундах/минутах и точный превью в 32/64 цветах игры.
-5. **Запуск, продолжение и таймлапс**:
-   - Нажми **СТАРТ (`Ctrl+Shift+F9`)** или жми `Ctrl+Shift+F9` прямо в игре (при желании включи **Таймлапс GIF**).
-   - Остановка: **`Ctrl+Shift+F10`**, **`Esc`** или сдвиг мышки. Чекпоинт и **Проверить и докрасить** доступны для одного ракурса. После кругового нанесения проверь и сохрани тату вручную в Rust.
+**Риск блокировки аккаунта Rust.** [Правила Facepunch, §3.1(v)](https://facepunch.com/legal/tos) запрещают создавать, использовать, предоставлять и распространять программы автоматизации, взаимодействующие с сервисами Facepunch или влияющие на них. WipeInk управляет мышью. Использование с Rust может привести к блокировке, в том числе на частном сервере. Проект неофициальный, одобрение Facepunch и безопасность для античита не подтверждены. Не автоматизируйте Rust без разрешения.
 
-### Горячие клавиши
-| Клавиши | Действие |
-| --- | --- |
-| `Ctrl+Shift+F9` | Старт / продолжить (работает прямо из Rust) |
-| `Ctrl+Shift+F10` / `Esc` | Экстренная остановка |
-| `Ctrl+Shift+F8` | Ручной захват точки под курсором |
-| `Ctrl+I` / `Ctrl+V` | Открыть картинку / вставить из буфера |
-| `Ctrl+Z` / `Ctrl+Y` | Отмена / повтор правок |
+1. Во вкладке **Эскиз** откройте изображение (`Ctrl+I`), вставьте его из буфера (`Ctrl+V`) или выберите трафарет, камуфляж либо текст.
+2. Настройте рисунок и сохраните редактируемый проект `.wipeink` (`Ctrl+S`) или экспортируйте PNG. Для работы над эскизом игра не нужна.
+3. Только если автоматизация разрешена, изучите [управление и ограничения нанесения](docs/USAGE.md#русский). **Остановка: `Ctrl+Shift+F10` или `Esc`.**
 
-### Небольшие советы для Rust
-- При низком FPS (`25-40 FPS`) выбирай скорость **Быстро** или **Обычная**, чтобы все клики по цветам и протяжки ложились ровно.
-- Для портретов и фото включай **Дизеринг**; для звёзд, куполов, камуфляжа и логотипов лучше без дизеринга и с **Умной кистью**.
-- В режиме **Фулл-бади** держи включённой **Маску тела**, чтобы краска не уходила в фон вокруг рук и ног.
-
----
+**При переходе на 0.4.1:** сохраните проект отдельно. Продолжить работу со старого чекпоинта нельзя. Новая оценка времени относится только к текущему ракурсу, а не ко всему обходу.
 
 ## Build from source
 
-Windows x64, Rust 1.95+ (MSVC or MinGW-w64 GNU + `rust-lld`).
+Windows x64. The workspace declares Rust 1.95 as its minimum; Windows CI and packaging use Rust 1.98.0 MSVC. Install the Visual Studio Build Tools C++ workload and a Windows SDK.
 
 ```powershell
-cargo fmt --all -- --check
-cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace
-cargo build --locked --release -p wipeink-app --bin WipeInk
+cargo +1.98.0-x86_64-pc-windows-msvc build --locked --release -p wipeink-app --bin WipeInk
 ```
 
-With MinGW-w64 (`x86_64-pc-windows-gnu`) + `rust-lld`:
+For a local MinGW-w64 build with `rust-lld` instead of MSVC, use a separate PowerShell session:
+
 ```powershell
 $env:RUSTFLAGS = "-C linker=$env:USERPROFILE\.rustup\toolchains\stable-x86_64-pc-windows-gnu\lib\rustlib\x86_64-pc-windows-gnu\bin\rust-lld.exe -C linker-flavor=ld.lld"
-cargo +stable-x86_64-pc-windows-gnu test --locked --workspace
 cargo +stable-x86_64-pc-windows-gnu build --locked --release -p wipeink-app --bin WipeInk
 ```
 
+Output: `target\release\WipeInk.exe`. This local build is not a published release. See [checks](docs/VERIFICATION.md), [platform and file compatibility](docs/COMPATIBILITY.md), [contributing](CONTRIBUTING.md) and [security reporting](SECURITY.md).
+
 ## License
 
-[MIT](LICENSE). Uses standard Windows screen capture (`BitBlt`/`PrintWindow`) and pointer input (`SendInput`) without touching game memory or files.
-
-<sub>#Rust #SkinDeep #RustGame #RustTattoo #AutoPainter #ComputerVision #WipeInk</sub>
+[MIT](LICENSE). Third-party works retain their own terms. The license does not grant permission to automate other services. See [policy and evidence](docs/RESEARCH.md#policy-boundary).

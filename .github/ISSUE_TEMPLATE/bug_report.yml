@@ -1,17 +1,17 @@
-name: Studio bug
-description: Report a reproducible issue in the standalone tattoo studio.
+name: WipeInk bug
+description: Report an issue with artwork, painting, recovery, exports or a Windows build.
 title: "[Bug] "
 body:
   - type: markdown
     attributes:
       value: >-
-        Do not post security details, credentials, private paths, or game screenshots.
+        Do not post security details, credentials, private paths, window titles, checkpoints or game captures.
         See the repository's SECURITY.md for private reporting.
   - type: input
     id: version
     attributes:
       label: WipeInk version or revision
-      description: Include whether you used a packaged build or built from source.
+      description: Include the exact release tag (stable or pre-release) or source revision, and whether you used the EXE, ZIP or a local build.
     validations:
       required: true
   - type: input
@@ -25,13 +25,13 @@ body:
     id: steps
     attributes:
       label: Steps to reproduce
-      description: Reproduce without a game. Attach only original or redistributable art or a synthetic example with its provenance.
+      description: Describe the tab, output source and relevant settings. For resume issues, note which version created the checkpoint. Use an original or redistributable synthetic example; no live game test is required.
     validations:
       required: true
   - type: textarea
     id: results
     attributes:
       label: Expected and actual behavior
-      description: Include the exact error text if available, with sensitive information removed.
+      description: Include the exact error if available. If sharing local diagnostics from Settings, review the text and remove identifying information first.
     validations:
       required: true

@@ -1,3 +1,5 @@
+mod preflight;
+
 use std::{
     collections::hash_map::DefaultHasher,
     fs::{self, File},
@@ -20,17 +22,17 @@ use wipeink_core::{
     art, creative,
     execution::{self, ExecutionState},
     external::{self, ArtworkFit, BrushRange, Canvas, Mapping, Mode, Swatch},
-    plan::{self, Plan, Quality},
+    plan::Quality,
     vision::{self, BodyZone, EditorKind, Mask, PixelPoint, PixelRect, ViewportControls},
 };
 
 use super::{
     EXAMPLES, Studio,
-    external_job::{CheckpointResume, Command, Config, Job, Orbit, Progress},
+    external_job::{CheckpointResume, Command, Config, Job, Orbit, Progress, TimelapseExports},
     has_opaque_background,
     i18n::{Lang, tr},
     is_camo_name,
-    session::{PaintCheckpoint, app_data_dir},
+    session::{CheckpointTarget, PaintCheckpoint, app_data_dir},
 };
 use crate::{
     external_hotkeys::{Hotkeys, Key},
@@ -121,7 +123,7 @@ impl SavedSpeed {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct SavedSwatch {
     pub(super) point: [i32; 2],
     pub(super) color: [u8; 3],
@@ -145,7 +147,7 @@ impl From<SavedSwatch> for Swatch {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct CalibrationProfile {
     pub(super) origin: Option<[i32; 2]>,
@@ -401,7 +403,7 @@ pub(super) struct ExternalPaint {
     zone_placement: Option<BodyZone>,
     placed_artwork_cache: Option<(u64, Arc<RgbaImage>)>,
     tattoo_overlay_cache: Option<(u64, egui::TextureHandle)>,
-    mural_plan_cache: Option<(u64, Arc<Plan>)>,
+    preflight: preflight::Preflight,
     pub(super) aspect_lock: bool,
     pub(super) preview_rust_palette: bool,
     pub(super) overlay_opacity: f32,
@@ -423,7 +425,9 @@ pub(super) struct ExternalPaint {
     pub(super) delay: u64,
     pub(super) hotkey_start_requested: bool,
     pub(super) swatches_dirty_for_palette: bool,
-    pub(super) saved_checkpoint: Option<PaintCheckpoint>,
+    saved_checkpoint: Option<Arc<PaintCheckpoint>>,
+    checkpoint_error: Option<String>,
+    exports: TimelapseExports,
     pub(super) last_timelapse_path: Option<PathBuf>,
     rotate_rx: Option<mpsc::Receiver<Result<RotateOutcome, String>>>,
     generation: u64,
@@ -437,6 +441,7 @@ impl Default for ExternalPaint {
 
 impl ExternalPaint {
     pub(super) fn load() -> Self {
+        let checkpoint = PaintCheckpoint::load();
         Self {
             keys: None,
             stop: Arc::new(AtomicBool::new(false)),
@@ -459,7 +464,7 @@ impl ExternalPaint {
             zone_placement: None,
             placed_artwork_cache: None,
             tattoo_overlay_cache: None,
-            mural_plan_cache: None,
+            preflight: preflight::Preflight::default(),
             aspect_lock: true,
             preview_rust_palette: false,
             overlay_opacity: 0.78,
@@ -481,7 +486,9 @@ impl ExternalPaint {
             delay: 0,
             hotkey_start_requested: false,
             swatches_dirty_for_palette: false,
-            saved_checkpoint: PaintCheckpoint::load(),
+            checkpoint_error: checkpoint.as_ref().err().cloned(),
+            saved_checkpoint: checkpoint.ok().flatten().map(Arc::new),
+            exports: TimelapseExports::default(),
             last_timelapse_path: None,
             rotate_rx: None,
             generation: 0,
@@ -612,6 +619,22 @@ impl ExternalPaint {
             self.last_expected_target = Some(target_img);
         }
 
+        while let Some(result) = self.exports.poll() {
+            match result {
+                Ok(path) => self.last_timelapse_path = Some(path),
+                Err(error) => {
+                    crate::state::log_error("gif");
+                    self.report(
+                        format!(
+                            "{}: {error}",
+                            tr(lang, "Ошибка сохранения GIF", "GIF export failed")
+                        ),
+                        true,
+                    );
+                }
+            }
+        }
+
         let mut finished_entry = None;
         if let Some(progress) = self.progress()
             && matches!(
@@ -621,14 +644,15 @@ impl ExternalPaint {
             && !self.job_logged
         {
             self.job_logged = true;
-            if progress.state == ExecutionState::Completed {
-                self.saved_checkpoint = None;
-            } else {
-                self.saved_checkpoint = PaintCheckpoint::load();
+            if progress.state == ExecutionState::Stopped {
+                crate::state::log_error("interrupted");
             }
-            if let Some(tl) = progress.timelapse_path.clone() {
-                self.last_timelapse_path = Some(tl);
-            }
+            self.preflight = preflight::Preflight::default();
+            let checkpoint = PaintCheckpoint::load();
+            self.checkpoint_error = progress
+                .checkpoint_error
+                .or_else(|| checkpoint.as_ref().err().cloned());
+            self.saved_checkpoint = checkpoint.ok().flatten().map(Arc::new);
             let suffix = if self.job_is_touchup {
                 tr(lang, " (Докрас)", " (Touch-up)")
             } else {
@@ -837,6 +861,9 @@ impl ExternalPaint {
     }
 
     pub(super) fn report(&mut self, text: impl Into<String>, error: bool) {
+        if error {
+            crate::state::log_error("paint");
+        }
         self.message = text.into();
         self.error = error;
     }
@@ -1431,18 +1458,14 @@ impl ExternalPaint {
             && !self.profile.swatches.is_empty()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn prepare(
-        &mut self,
-        ctx: &egui::Context,
+    fn make_config(
+        &self,
         artwork: Option<Arc<RgbaImage>>,
         quality: Quality,
         custom_radius: u8,
-        generation: u64,
         is_touchup: bool,
         lang: Lang,
-    ) -> Result<(), String> {
-        self.ensure_hotkeys(ctx);
+    ) -> Result<Config, String> {
         if !is_touchup && self.uses_body_mask() && self.body_mask.is_none() {
             return Err(no_body_message(lang).into());
         }
@@ -1621,6 +1644,29 @@ impl ExternalPaint {
             .brush_slot1
             .map(|p| [origin[0] + p.x as i32, origin[1] + p.y as i32]);
         let artwork_sig = artwork.as_deref().map_or(0, artwork_signature);
+        let mut view = DefaultHasher::new();
+        self.profile.brush_points.hash(&mut view);
+        hard_brush_tool.hash(&mut view);
+        self.profile.solid_hard_brush.hash(&mut view);
+        self.profile.mural_tile.hash(&mut view);
+        self.profile.mural_cols.hash(&mut view);
+        self.profile.mural_rows.hash(&mut view);
+        self.profile.tile_repeat.hash(&mut view);
+        self.uses_body_mask().hash(&mut view);
+        is_touchup.hash(&mut view);
+        let checkpoint_target = CheckpointTarget {
+            origin,
+            size: geometry.size,
+            dpi: geometry.dpi,
+            hwnd: target.hwnd() as i64,
+            target_label: target_label.clone(),
+            editor_mode: self
+                .detected_editor
+                .map_or("manual", EditorKind::label)
+                .into(),
+            brush_slider: self.profile.slider_track,
+            view_sig: Some(view.finish()),
+        };
         let checkpoint_label = if is_touchup {
             format!("{target_label} (Touch-up)")
         } else if self.profile.mural_cols > 1 || self.profile.mural_rows > 1 {
@@ -1634,7 +1680,7 @@ impl ExternalPaint {
             target_label.clone()
         };
 
-        let config = Config {
+        Ok(Config {
             target,
             geometry,
             canvas,
@@ -1671,129 +1717,99 @@ impl ExternalPaint {
             record_timelapse: !is_touchup && self.profile.record_timelapse,
             artwork_sig,
             checkpoint_label,
+            checkpoint_target: (!is_touchup && orbit.is_none()).then_some(checkpoint_target),
             checkpoint_resume: None,
+            prepared: None,
             orbit,
-        };
+        })
+    }
 
-        self.job_target_label = target_label;
+    fn launch(
+        &mut self,
+        ctx: &egui::Context,
+        config: Config,
+        generation: u64,
+        is_touchup: bool,
+    ) -> Result<(), String> {
+        self.ensure_hotkeys(ctx);
+        let placement = if config.orbit.is_none() {
+            Some((
+                config.canvas,
+                Mapping::new(config.canvas, config.brush).map_err(|e| e.to_string())?,
+            ))
+        } else {
+            None
+        };
+        let target = config.target.clone();
+        let recording = config.record_timelapse;
+        let job = Job::spawn(ctx, config, Arc::clone(&self.stop), &self.exports)?;
+        self.job_target_label = target.label().to_owned();
         self.job_is_touchup = is_touchup;
         self.job_logged = false;
         if !is_touchup {
             self.verification = None;
-            self.last_placement = orbit.is_none().then_some((canvas, mapping));
+            self.last_placement = placement;
             self.last_expected_target = None;
         }
-        self.job = Some(Job::spawn(ctx, config, Arc::clone(&self.stop))?);
+        if recording {
+            self.last_timelapse_path = None;
+        }
+        self.job = Some(job);
         self.armed = None;
         self.generation = generation;
+        self.preflight = preflight::Preflight::default();
         self.report("", false);
-        Ok(())
-    }
-
-    fn start_resume_checkpoint(
-        &mut self,
-        ctx: &egui::Context,
-        cp: &PaintCheckpoint,
-        generation: u64,
-        lang: Lang,
-    ) -> Result<bool, String> {
-        self.ensure_hotkeys(ctx);
-        let attached = self.attached.as_ref().ok_or_else(|| {
-            tr(
-                lang,
-                "Сначала захватите окно Rust.",
-                "Capture the Rust window first.",
-            )
-        })?;
-        let target = attached.target.clone();
-        let geometry = attached.geometry;
-        let canvas = Canvas {
-            first: cp.canvas_first,
-            last: cp.canvas_last,
-        };
-        let mapping = Mapping::new(canvas, cp.brush_diameter).map_err(|e| e.to_string())?;
-        let swatches: Vec<Swatch> = cp
-            .swatches
-            .iter()
-            .map(|s| Swatch {
-                point: s.point,
-                color: s.color,
-            })
-            .collect();
-        let brush_range = cp.brush_range.map(|[min_d, max_d]| BrushRange {
-            min_diameter_px: min_d,
-            max_diameter_px: max_d,
-        });
-        let plan = cp.to_plan()?;
-        let target_label = target.label().to_owned();
-        let config = Config {
-            target: target.clone(),
-            geometry,
-            canvas,
-            brush: cp.brush_diameter,
-            brush_slider: self.profile.slider_track,
-            verify_brush_slider: self.verify_brush_slider,
-            brush_points: self.profile.brush_points,
-            brush_range,
-            coarse_radius: self.profile.coarse_radius,
-            quality: Quality::Balanced,
-            dither: self.profile.dither,
-            alpha_threshold: self.profile.alpha_threshold,
-            body_mask: None,
-            artwork_fit: ArtworkFit::Contain,
-            swatches: swatches.clone(),
-            mode: Mode::Artwork,
-            artwork: None,
-            delay: Duration::from_millis(self.delay),
-            speed_preset: self.profile.speed.to_preset(),
-            verify_swatches: self.profile.verify_swatches,
-            bucket_prefill: false,
-            bucket_tool: None,
-            select_hard_brush: self.profile.solid_hard_brush && self.hard_brush_tool.is_some(),
-            hard_brush_tool: self.hard_brush_tool.map(|p| {
-                [
-                    geometry.origin[0] + p.x as i32,
-                    geometry.origin[1] + p.y as i32,
-                ]
-            }),
-            brush_slot1: None,
-            record_timelapse: self.profile.record_timelapse,
-            artwork_sig: cp.artwork_sig,
-            checkpoint_label: cp.label.clone(),
-            checkpoint_resume: Some(CheckpointResume {
-                plan,
-                mapping,
-                swatches,
-                brush_range,
-                cursor: cp.cursor,
-                elapsed_ms: cp.elapsed_ms,
-            }),
-            orbit: None,
-        };
-
-        self.job_target_label = target_label;
-        self.job_is_touchup = false;
-        self.job_logged = false;
-        self.last_placement = Some((canvas, mapping));
-        self.last_expected_target = None;
-        self.verification = None;
-        self.job = Some(Job::spawn(ctx, config, Arc::clone(&self.stop))?);
-        self.armed = None;
-        self.generation = generation;
-        self.report("", false);
-
-        let focused = target.focus_and_capture(None).is_ok();
-        if focused {
+        if target.focus_and_capture(None).is_ok() {
             self.command(Command::StartResume);
         } else {
             self.command(Command::ArmStartResume);
         }
-        Ok(true)
+        Ok(())
+    }
+
+    fn resume_checkpoint(
+        &mut self,
+        ctx: &egui::Context,
+        generation: u64,
+        lang: Lang,
+    ) -> Result<(), String> {
+        let Some(cp) = self.saved_checkpoint.as_ref() else {
+            return Err(tr(lang, "Нет чекпоинта.", "No checkpoint.").into());
+        };
+        let Some(Ok(preview)) = self.preflight.result.take() else {
+            return Err(tr(
+                lang,
+                "Дождитесь проверки плана.",
+                "Wait for plan validation.",
+            )
+            .into());
+        };
+        self.preflight = preflight::Preflight::default();
+        if !preview.compatible {
+            return Err(tr(
+                lang,
+                "Изменился эскиз или калибровка.",
+                "Artwork or calibration changed.",
+            )
+            .into());
+        }
+        let mut config = preview.config;
+        // Never dispatch coordinates loaded from disk: only use the current,
+        // independently reconstructed plan after exact equality was checked.
+        config.checkpoint_resume = Some(CheckpointResume {
+            writer: cp.writer.clone(),
+            cursor: cp.cursor,
+            elapsed_ms: cp.elapsed_ms,
+        });
+        config.verify_swatches = true;
+        self.launch(ctx, config, generation, false)
     }
 
     fn discard_checkpoint(&mut self, lang: Lang) {
         PaintCheckpoint::clear();
         self.saved_checkpoint = None;
+        self.checkpoint_error = None;
+        self.preflight = preflight::Preflight::default();
         self.report(tr(lang, "Чекпоинт удалён.", "Checkpoint discarded."), false);
     }
 
@@ -1892,48 +1908,6 @@ impl ExternalPaint {
             .ok();
     }
 
-    fn cached_mural_plan(
-        &mut self,
-        preview_art: Option<&RgbaImage>,
-        palette: &art::Palette,
-        quality: Quality,
-        custom_radius: u8,
-        generation: u64,
-    ) -> Option<Arc<Plan>> {
-        let art = preview_art?;
-        let mut hasher = DefaultHasher::new();
-        generation.hash(&mut hasher);
-        self.profile.tile_repeat.hash(&mut hasher);
-        self.profile.mural_cols.hash(&mut hasher);
-        self.profile.mural_rows.hash(&mut hasher);
-        self.profile.mural_tile.hash(&mut hasher);
-        self.profile.dither.hash(&mut hasher);
-        quality.label().hash(&mut hasher);
-        custom_radius.hash(&mut hasher);
-        palette.colors.len().hash(&mut hasher);
-        let key = hasher.finish();
-
-        if let Some((cached_key, plan)) = &self.mural_plan_cache
-            && *cached_key == key
-        {
-            return Some(Arc::clone(plan));
-        }
-
-        let sliced = apply_mural_and_tile(
-            art,
-            self.profile.tile_repeat,
-            self.profile.mural_cols,
-            self.profile.mural_rows,
-            self.profile.mural_tile,
-        );
-        let quantized = art::quantize(&sliced, palette, self.profile.dither);
-        let plan = plan::plan(&quantized, quality, custom_radius)
-            .ok()
-            .map(Arc::new)?;
-        self.mural_plan_cache = Some((key, Arc::clone(&plan)));
-        Some(plan)
-    }
-
     pub(super) fn verify_coverage(
         &mut self,
         ctx: &egui::Context,
@@ -1984,6 +1958,16 @@ impl ExternalPaint {
             None,
             self.verify_tolerance,
         );
+
+        if missed.target_pixels == 0 {
+            self.verification = None;
+            return Err(tr(
+                lang,
+                "Нет эталонных пикселей для проверки.",
+                "No reference pixels to verify.",
+            )
+            .into());
+        }
 
         let (mw, mh) = (missed.missed_mask.size[0], missed.missed_mask.size[1]);
         let mut preview = RgbaImage::new(mw, mh);
@@ -2106,6 +2090,9 @@ impl Studio {
             return;
         }
 
+        if !self.external_paint.solid {
+            ui.add_enabled_ui(!self.external_paint.busy(), |ui| self.source_selector(ui));
+        }
         let total_w = ui.available_width();
         let wide = total_w >= 880.0;
         let left_w = if wide {
@@ -2166,7 +2153,11 @@ impl Studio {
             self.external_paint.profile.save();
         }
         if let Some(is_touchup) = trigger_start {
-            self.start_external_painting(&ctx, is_touchup);
+            if is_touchup {
+                self.start_external_painting(&ctx, true);
+            } else if let Some(Ok(preview)) = self.external_paint.preflight.result.take() {
+                self.launch_paint_config(&ctx, Ok(preview.config), false);
+            }
         }
     }
 
@@ -2634,13 +2625,7 @@ impl Studio {
         save_profile: &mut bool,
     ) {
         let lang = self.prefs.lang;
-        let image_ready = !self.rendering
-            && self
-                .rendered
-                .as_ref()
-                .and_then(|r| r.high_res.as_ref())
-                .is_some();
-        let selected_layer = self.project.layers.get(self.selected);
+        let selected_layer = self.project.layers.get(self.project.selected);
         let show_bg_fix = !self.external_paint.solid
             && selected_layer.is_some_and(|l| {
                 let asset = &self.project.assets[l.asset];
@@ -2648,48 +2633,6 @@ impl Studio {
                     && !is_camo_name(&asset.name)
                     && has_opaque_background(&asset.image)
             });
-        let active_plan = if self.external_paint.solid {
-            None
-        } else if self.external_paint.profile.mural_cols > 1
-            || self.external_paint.profile.mural_rows > 1
-            || self.external_paint.profile.tile_repeat > 1
-        {
-            let preview_art = self
-                .rendered
-                .as_ref()
-                .and_then(|r| r.selected.as_ref().map(|s| &s.2));
-            self.external_paint.cached_mural_plan(
-                preview_art,
-                &self.project.palette,
-                self.project.quality,
-                self.project.custom_radius,
-                self.generation,
-            )
-        } else {
-            self.rendered
-                .as_ref()
-                .and_then(|r| r.plan.as_ref().ok())
-                .cloned()
-        };
-        let bucket_active =
-            self.external_paint.profile.bucket_prefill && self.external_paint.bucket_tool.is_some();
-        let speed_preset = self.external_paint.profile.speed.to_preset();
-        let stroke_hint = active_plan.as_ref().map(|p| {
-            let mut cols: Vec<[u8; 3]> = Vec::new();
-            for s in &p.strokes {
-                let rgb = [s.color[0], s.color[1], s.color[2]];
-                if !cols.contains(&rgb) {
-                    cols.push(rgb);
-                }
-            }
-            let eta_secs = estimate_eta_seconds(p, speed_preset, bucket_active);
-            (p.strokes.len(), cols.len(), eta_secs)
-        });
-        let art_sig = self
-            .rendered
-            .as_ref()
-            .and_then(|r| r.high_res.as_deref())
-            .map_or(0, artwork_signature);
 
         // BLOCK 1: Window & Vision
         widgets::card(ui, |ui| {
@@ -2956,7 +2899,7 @@ impl Studio {
                         .clicked()
                     {
                         self.checkpoint();
-                        self.project.layers[self.selected]
+                        self.project.layers[self.project.selected]
                             .settings
                             .remove_background = true;
                         self.changed();
@@ -3142,7 +3085,6 @@ impl Studio {
             if tile_repeat != self.external_paint.profile.tile_repeat {
                 self.external_paint.profile.tile_repeat = tile_repeat;
                 self.external_paint.tattoo_overlay_cache = None;
-                self.external_paint.mural_plan_cache = None;
                 *save_profile = true;
             }
             if mural_cols != self.external_paint.profile.mural_cols
@@ -3153,7 +3095,6 @@ impl Studio {
                 self.external_paint.profile.mural_rows = mural_rows;
                 self.external_paint.profile.mural_tile = mural_tile;
                 self.external_paint.tattoo_overlay_cache = None;
-                self.external_paint.mural_plan_cache = None;
                 *save_profile = true;
             }
             if solid_hard_brush != self.external_paint.profile.solid_hard_brush {
@@ -3270,6 +3211,19 @@ impl Studio {
         });
 
         // BLOCK 3: Start / Controls / Verify & Touch-up
+        let art = if self.external_paint.solid {
+            None
+        } else {
+            self.live_artwork()
+        };
+        self.external_paint.update_preflight(
+            ctx,
+            art,
+            self.project.quality,
+            self.project.custom_radius,
+            self.generation,
+            lang,
+        );
         widgets::card(ui, |ui| {
             widgets::eyebrow(ui, tr(lang, "3. ЗАПУСК", "3. PAINT"));
             let session = &mut self.external_paint;
@@ -3292,6 +3246,22 @@ impl Studio {
                     progress.total
                 )));
                 ui.small(&progress.detail);
+                if let Some(error) = &progress.checkpoint_error {
+                    ui.colored_label(
+                        ACCENT,
+                        format!(
+                            "{}: {error}",
+                            tr(lang, "Чекпоинт не сохранён", "Checkpoint not saved")
+                        ),
+                    );
+                }
+                if progress.orbit_fraction.is_some() && progress.state == ExecutionState::Running {
+                    ui.small(format!(
+                        "{}: {}",
+                        tr(lang, "До конца ракурса", "Current view ETA"),
+                        format_eta(progress.eta.as_secs_f64(), lang)
+                    ));
+                }
 
                 ui.horizontal_wrapped(|ui| {
                     match progress.state {
@@ -3328,71 +3298,79 @@ impl Studio {
                     }
                 });
             } else {
-                if let Some((strokes, colors, eta_secs)) = stroke_hint {
-                    let eta_text = format_eta(eta_secs, lang);
-                    ui.small(
-                        RichText::new(format!(
-                            "📊 {}: ~{strokes} · {}: {colors} · ⏱ {eta_text}",
-                            tr(lang, "Штрихов", "Strokes"),
-                            tr(lang, "Цветов", "Colors"),
-                        ))
-                        .color(MUTED),
+                let orbit = session.orbits_body();
+                let mut compatible = false;
+                let ready = match &session.preflight.result {
+                    Some(Ok(preview)) => {
+                        compatible = preview.compatible;
+                        if !orbit {
+                            ui.small(format!(
+                                "{}: {} · {}: {} · {}",
+                                tr(lang, "Штрихов", "Strokes"),
+                                preview.strokes,
+                                tr(lang, "Цветов", "Colors"),
+                                preview.colors,
+                                format_eta(preview.seconds, lang)
+                            ));
+                        }
+                        true
+                    }
+                    Some(Err(error)) => {
+                        ui.colored_label(ACCENT, error);
+                        false
+                    }
+                    None => {
+                        if session.preflight.pending() {
+                            ui.small(tr(lang, "Расчёт плана…", "Planning…"));
+                        }
+                        false
+                    }
+                };
+                if let Some(error) = &session.checkpoint_error {
+                    ui.colored_label(
+                        ACCENT,
+                        format!("{}: {error}", tr(lang, "Чекпоинт", "Checkpoint")),
                     );
                 }
-                if let Some(cp) = session.saved_checkpoint.clone() {
-                    let pct = cp.progress_percent();
-                    let matches_art = art_sig != 0 && cp.artwork_sig == art_sig;
-                    let mut do_resume = false;
-                    let mut do_discard = false;
+                if session.saved_checkpoint.is_some() || session.checkpoint_error.is_some() {
                     ui.horizontal_wrapped(|ui| {
-                        let resume_lbl = format!(
-                            "▶ {} ({pct}% · {}/{})",
-                            tr(lang, "Продолжить", "Resume"),
-                            cp.cursor,
-                            cp.total_strokes
-                        );
-                        let tip = if matches_art {
-                            format!(
-                                "{}: {}",
-                                tr(lang, "Чекпоинт текущего эскиза", "Matches current sketch"),
-                                cp.label
-                            )
-                        } else {
-                            format!(
-                                "{}: {}",
-                                tr(lang, "Сохранённый план", "Saved plan"),
-                                cp.label
-                            )
-                        };
-                        if ui
-                            .add_enabled(
-                                session.attached.is_some(),
-                                egui::Button::new(RichText::new(resume_lbl).strong()),
-                            )
-                            .on_hover_text(tip)
-                            .clicked()
-                        {
-                            do_resume = true;
+                        if let Some(cp) = &session.saved_checkpoint {
+                            let label = format!(
+                                "{} ({}% · {}/{})",
+                                tr(lang, "Продолжить", "Resume"),
+                                cp.progress_percent(),
+                                cp.cursor,
+                                cp.total_strokes
+                            );
+                            if ui
+                                .add_enabled(compatible, egui::Button::new(label))
+                                .on_hover_text(&cp.label)
+                                .clicked()
+                            {
+                                match session.resume_checkpoint(ctx, self.generation, lang) {
+                                    Ok(()) => self.monitor.open = true,
+                                    Err(error) => session.report(error, true),
+                                }
+                            }
                         }
-                        if ui.button(tr(lang, "✖ Сбросить", "✖ Discard")).clicked() {
-                            do_discard = true;
+                        if ui.button(tr(lang, "Сбросить", "Discard")).clicked() {
+                            session.discard_checkpoint(lang);
                         }
                     });
-                    if do_resume {
-                        match session.start_resume_checkpoint(ctx, &cp, self.generation, lang) {
-                            Ok(true) => {
-                                self.monitor.open = true;
-                            }
-                            Ok(false) => {}
-                            Err(err) => session.report(err, true),
-                        }
-                    } else if do_discard {
-                        session.discard_checkpoint(lang);
+                    if session.saved_checkpoint.is_some() {
+                        ui.small(if compatible {
+                            tr(lang, "Перед продолжением убедитесь, что вид и холст не изменились.", "Before resuming, confirm the view and canvas are unchanged.")
+                        } else {
+                            tr(lang, "Для продолжения восстановите тот же эскиз, окно, рамку, палитру и кисть.", "Restore the same artwork, window, box, palette and brush to resume.")
+                        });
                     }
                 }
-                let ready = (session.solid || image_ready) && session.is_prepared();
-                let orbit = session.orbits_body();
                 if orbit {
+                    ui.small(tr(
+                        lang,
+                        "Время рассчитывается отдельно для каждого ракурса.",
+                        "ETA is calculated per view, not for the entire orbit.",
+                    ));
                     ui.small(tr(
                         lang,
                         "Авторакурсы: Rust отдалится, повернёт модель и нанесёт рисунок на видимую кожу с каждой стороны. Сохранение — только вручную.",
@@ -3427,7 +3405,10 @@ impl Studio {
             }
 
             let session = &mut self.external_paint;
-            if let Some(gif_path) = session.last_timelapse_path.clone() {
+            if session.exports.pending() {
+                ui.small(tr(lang, "Сохраняем GIF…", "Saving GIF…"));
+            }
+            if let Some(gif_path) = session.last_timelapse_path.as_ref() {
                 let file_name = gif_path
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -3444,7 +3425,7 @@ impl Studio {
                         .small_button(tr(lang, "📂 Открыть папку", "📂 Open folder"))
                         .clicked()
                     {
-                        open_in_explorer(&gif_path);
+                        open_in_explorer(gif_path);
                     }
                 });
             }
@@ -3508,33 +3489,25 @@ impl Studio {
         } else {
             self.live_artwork()
         };
-        let result = self.external_paint.prepare(
-            ctx,
-            artwork,
-            self.project.quality,
-            self.project.custom_radius,
-            self.generation,
-            is_touchup,
-            self.prefs.lang,
-        );
-        match result {
-            Ok(()) => {
-                // Zero-friction start: bring Rust to foreground & start immediately;
-                // fallback to ArmStartResume if focusing fails.
-                let focused = self
-                    .external_paint
-                    .attached
-                    .as_ref()
-                    .is_some_and(|a| a.target.focus_and_capture(None).is_ok());
-                if focused {
-                    self.external_paint.command(Command::StartResume);
-                } else {
-                    self.external_paint.command(Command::ArmStartResume);
-                }
-                // A topmost monitor can obscure the viewport during a fresh pose capture.
-                self.monitor.open = !self.external_paint.orbits_body();
-            }
-            Err(error) => self.external_paint.report(error, true),
+        let session = &mut self.external_paint;
+        let quality = self.project.quality;
+        let radius = self.project.custom_radius;
+        let lang = self.prefs.lang;
+        let config = session.make_config(artwork, quality, radius, is_touchup, lang);
+        self.launch_paint_config(ctx, config, is_touchup);
+    }
+
+    fn launch_paint_config(
+        &mut self,
+        ctx: &egui::Context,
+        config: Result<Config, String>,
+        is_touchup: bool,
+    ) {
+        let session = &mut self.external_paint;
+        session.preflight = preflight::Preflight::default();
+        match config.and_then(|config| session.launch(ctx, config, self.generation, is_touchup)) {
+            Ok(()) => self.monitor.open = !session.orbits_body(),
+            Err(error) => session.report(error, true),
         }
     }
 
@@ -3552,7 +3525,7 @@ impl Studio {
             guidance: progress.detail.clone(),
             progress: fraction(&progress),
             elapsed: progress.elapsed,
-            eta: Some(progress.eta),
+            eta: progress.orbit_fraction.is_none().then_some(progress.eta),
             color: progress
                 .color
                 .map(|[r, g, b, a]| Color32::from_rgba_unmultiplied(r, g, b, a)),
@@ -3780,23 +3753,6 @@ pub(super) fn apply_mural_and_tile(
     creative::split_mural_tile(&tiled, cols, rows, tile_col, tile_row)
 }
 
-pub(super) fn estimate_eta_seconds(plan: &Plan, preset: SpeedPreset, bucket_enabled: bool) -> f64 {
-    let timing = preset.timing_ms();
-    let bucket_ms = if bucket_enabled {
-        timing.ui_click_ms * 4.0
-    } else {
-        0.0
-    };
-    execution::estimate_paint_seconds(
-        plan,
-        timing.stroke_step_ms,
-        timing.stroke_overhead_ms,
-        timing.ui_click_ms,
-        timing.slider_set_ms,
-        bucket_ms,
-    )
-}
-
 pub(super) fn format_eta(seconds: f64, lang: Lang) -> String {
     let total_secs = if seconds.is_finite() && seconds > 0.0 {
         seconds.round() as u64
@@ -3830,11 +3786,7 @@ pub(super) fn format_eta(seconds: f64, lang: Lang) -> String {
 fn artwork_signature(image: &RgbaImage) -> u64 {
     let mut hasher = DefaultHasher::new();
     image.dimensions().hash(&mut hasher);
-    let raw = image.as_raw();
-    let step = (raw.len() / 2048).max(1);
-    for b in raw.iter().step_by(step) {
-        b.hash(&mut hasher);
-    }
+    image.as_raw().hash(&mut hasher);
     hasher.finish()
 }
 
@@ -4418,11 +4370,14 @@ mod tests {
                 target.put_pixel(x, y, Rgba([200, 50, 40, 255]));
             }
         }
-        let p = plan::plan(&target, Quality::Balanced, 0).unwrap();
-        let turbo_secs = estimate_eta_seconds(&p, SpeedPreset::Turbo, false);
-        let safe_secs = estimate_eta_seconds(&p, SpeedPreset::Safe, false);
-        let with_bucket = estimate_eta_seconds(&p, SpeedPreset::Fast, true);
-        let without_bucket = estimate_eta_seconds(&p, SpeedPreset::Fast, false);
+        let p = wipeink_core::plan::plan(&target, Quality::Balanced, 0).unwrap();
+        let eta = |speed, bucket| {
+            execution::estimate_paint_seconds(&p, preflight::paint_timing(speed, 2, bucket))
+        };
+        let turbo_secs = eta(SpeedPreset::Turbo, false);
+        let safe_secs = eta(SpeedPreset::Safe, false);
+        let with_bucket = eta(SpeedPreset::Fast, true);
+        let without_bucket = eta(SpeedPreset::Fast, false);
 
         assert!(turbo_secs > 0.0);
         assert!(safe_secs > turbo_secs);

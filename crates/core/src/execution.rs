@@ -307,55 +307,51 @@ impl Execution {
     }
 }
 
-/// Estimates total external painting duration in seconds from stroke points,
-/// per-stroke travel/press overhead, swatch switches, brush slider updates, and
-/// an optional initial bucket fill.
-pub fn estimate_paint_seconds(
-    plan: &Plan,
-    stroke_point_ms: f64,
-    move_ms: f64,
-    swatch_click_ms: f64,
-    slider_set_ms: f64,
-    bucket_ms: f64,
-) -> f64 {
+/// Physical pointer timing for a planned grid. All costs are in milliseconds.
+#[derive(Clone, Copy, Debug)]
+pub struct PaintTiming {
+    pub pitch_px: u32,
+    pub step_px: u32,
+    pub step_ms: f64,
+    pub drag_ms: f64,
+    pub dot_ms: f64,
+    pub swatch_ms: f64,
+    pub brush_ms: f64,
+    pub brush_on_color_change: bool,
+    pub initial_ms: f64,
+    pub delay_ms: f64,
+}
+
+pub fn estimate_paint_seconds(plan: &Plan, timing: PaintTiming) -> f64 {
     if plan.strokes.is_empty() {
         return 0.0;
     }
-    let clean = |v: f64| if v.is_finite() && v > 0.0 { v } else { 0.0 };
-    let stroke_point_ms = clean(stroke_point_ms);
-    let move_ms = clean(move_ms);
-    let swatch_click_ms = clean(swatch_click_ms);
-    let slider_set_ms = clean(slider_set_ms);
-    let bucket_ms = clean(bucket_ms);
-
-    let mut point_count: usize = 0;
-    let mut swatch_switches: usize = 0;
-    let mut radius_changes: usize = 0;
-    let mut prev_color: Option<[u8; 4]> = None;
-    let mut prev_radius: Option<u8> = None;
-
-    for stroke in &plan.strokes {
-        if prev_color != Some(stroke.color) {
-            swatch_switches += 1;
-            prev_color = Some(stroke.color);
+    let mut total = timing.initial_ms + (plan.strokes.len() - 1) as f64 * timing.delay_ms;
+    let mut previous = None::<Stroke>;
+    for &stroke in &plan.strokes {
+        let color = previous.is_none_or(|last| last.color != stroke.color);
+        if color {
+            total += timing.swatch_ms;
         }
-        if prev_radius != Some(stroke.radius) {
-            radius_changes += 1;
-            prev_radius = Some(stroke.radius);
+        if previous.is_none_or(|last| last.radius != stroke.radius)
+            || (color && timing.brush_on_color_change)
+        {
+            total += timing.brush_ms;
         }
-        let dx = f64::from(stroke.end[0]) - f64::from(stroke.start[0]);
-        let dy = f64::from(stroke.end[1]) - f64::from(stroke.start[1]);
-        let dist = dx.hypot(dy);
-        let pts = (dist / 4.0).ceil().max(1.0) as usize;
-        point_count += pts;
+        let length = stroke.start[0]
+            .abs_diff(stroke.end[0])
+            .max(stroke.start[1].abs_diff(stroke.end[1]));
+        if length == 0 {
+            total += timing.dot_ms;
+        } else {
+            // The final movement is already covered by release dwell.
+            let steps = (u64::from(length) * u64::from(timing.pitch_px))
+                .div_ceil(u64::from(timing.step_px.max(1)));
+            total += timing.drag_ms + steps.saturating_sub(1) as f64 * timing.step_ms;
+        }
+        previous = Some(stroke);
     }
-
-    let total_ms = point_count as f64 * stroke_point_ms
-        + plan.strokes.len() as f64 * move_ms
-        + swatch_switches as f64 * swatch_click_ms
-        + radius_changes as f64 * slider_set_ms
-        + bucket_ms;
-    total_ms / 1000.0
+    total / 1000.0
 }
 
 #[cfg(test)]
@@ -683,10 +679,19 @@ mod tests {
     fn estimate_paint_seconds_accounts_for_points_switches_and_bucket() {
         let mut empty = plan(&RgbaImage::new(1, 1), Quality::Balanced, 0).unwrap();
         empty.strokes.clear();
-        assert_eq!(
-            estimate_paint_seconds(&empty, 5.0, 10.0, 100.0, 80.0, 200.0),
-            0.0
-        );
+        let mut timing = PaintTiming {
+            pitch_px: 2,
+            step_px: 8,
+            step_ms: 5.0,
+            drag_ms: 10.0,
+            dot_ms: 15.0,
+            swatch_ms: 100.0,
+            brush_ms: 80.0,
+            brush_on_color_change: false,
+            initial_ms: 250.0,
+            delay_ms: 7.0,
+        };
+        assert_eq!(estimate_paint_seconds(&empty, timing), 0.0);
 
         let mut p = empty;
         p.strokes = vec![
@@ -709,10 +714,14 @@ mod tests {
                 color: BLUE,
             },
         ];
-        // Points: 1 + 4 + 1 = 6; strokes = 3; swatch_switches = 2; radius_changes = 2.
-        let base = estimate_paint_seconds(&p, 5.0, 10.0, 100.0, 80.0, 0.0);
-        assert!((base - 0.420).abs() < 1e-6, "got {base}");
-        let with_bucket = estimate_paint_seconds(&p, 5.0, 10.0, 100.0, 80.0, 250.0);
-        assert!((with_bucket - 0.670).abs() < 1e-6, "got {with_bucket}");
+        // Two dots, one 32px drag with three intermediate steps, two waits.
+        assert_eq!(estimate_paint_seconds(&p, timing), 0.679);
+        timing.initial_ms = 0.0;
+        timing.pitch_px = 1;
+        assert_eq!(estimate_paint_seconds(&p, timing), 0.419);
+        p.strokes[2].radius = 1;
+        assert_eq!(estimate_paint_seconds(&p, timing), 0.339);
+        timing.brush_on_color_change = true;
+        assert_eq!(estimate_paint_seconds(&p, timing), 0.419);
     }
 }

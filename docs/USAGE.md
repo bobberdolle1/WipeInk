@@ -1,48 +1,53 @@
 # Using WipeInk / Руководство пользователя
 
-WipeInk is a native Windows tattoo design and live auto-painting studio for **Rust (Skin Deep)**, **MS Paint**, or any selected window.
+[Downloads and checksums / Загрузки и проверка SHA-256](../README.md#downloads) · [English](#english) · [Русский](#русский)
 
 ## English
 
-1. **Prepare your sketch (`🎨 Sketch`)**:
-   - Drop a PNG, JPEG, WebP, BMP, or SVG, paste from the clipboard (Ctrl+V), or select a built-in stencil such as Serpent, Raven, Traditional Dagger, or Eclipse.
-   - Click **`✂ Remove background`** if your image has an opaque border, or **`⬛ Black & Grey`** for high-contrast monochrome ink.
-   - Fine-tune rotation, flip, brightness, contrast, crop, or manual alpha mask.
-2. **Capture Rust & Auto-Calibrate (`🖌 Paint`)**:
-   - Open the tattoo chair editor in **Rust** so the 3D character, `РАЗМЕР` slider, and `4×8` color grid are visible.
-   - Select `RustClient` from the window list (selected automatically when open) and click **`📸 Capture Window & Vision`**.
-   - WipeInk automatically detects the `32` color swatches, the horizontal `РАЗМЕР` brush slider, and the character silhouette.
-   - To paint without artwork, select **Solid color** at the top of **Paint**, then click a captured swatch. The preview shows the selected color clipped to the body mask, if enabled.
-3. **Place & Preview**:
-   - Drag inside the box to move it. Drag a handle or edit the width and height in pixels to scale it. **Fit** preserves the entire image, **Fill** crops it to cover the box, and **Stretch** changes its proportions.
-   - **Full Body → Orbit & Paint** zooms out, turns the model and paints each new visible silhouette. It adds diagonal views of the hands, legs and soles, and seeks a less clipped view when needed. This works best with camo or solid color: each view receives its own projection, not a continuous UV wrap. For one placement, select a zone or drag the box manually. **Lock silhouette** retains the mask for recaptures of the same view.
-   - The quick camo bar includes original **MultiCam-style** and **EMR-style** patterns for the game.
-   - Toggle **Rust colors** and **Dithering** to preview the detected palette before drawing.
-4. **Paint & Verify**:
-   - Choose Speed (`Turbo`, `Fast`, `Balanced`, `Safe`), Detail (`Fast`, `Balanced`, `High`, `Ultra`), **`Body mask`**, and **`Smart multi-brush`**.
-   - Click **`▶ START (Ctrl+Shift+F9)`** or **`▶ ORBIT & PAINT`**. If Size readback does not match the requested value, WipeInk pauses before sending the next stroke.
-   - Stop with **`Ctrl+Shift+F10`** or **`Esc`**. Single-view runs support **`🔍 Verify & Touch-up`**. Inspect and save multi-view results yourself in Rust.
+**Version:** This guide covers [v0.4.1](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.4.1), including automatic orbit and Solid color from the 0.4.0 pre-releases.
 
----
+### Design and share
+
+1. In **Sketch**, import a PNG, JPEG, BMP, WebP or [restricted SVG](COMPATIBILITY.md#artwork-and-file-formats), paste an image (`Ctrl+V`) or pick a built-in stencil or camo pattern. Create a text sketch or add text as a layer to keep the existing art.
+2. Select the layer to edit. Adjust crop, rotation, contrast and transparency. `Ctrl+Z` and `Ctrl+Y` undo and redo edits.
+3. **0.4.1:** Choose what to paint or export as PNG. Use the **selected layer** for a single sketch, **all layers** for a flat design such as a logo with lettering, or the [mannequin composition](BODY-STUDIO.md) to clip layers to the current body view. The layer being edited is not necessarily the whole output.
+4. Save the editable `.wipeink` project (`Ctrl+S`). PNG is a flat image. **0.4.1:** Export a `.wipeinkpack` Tattoo Pack to share the editable composition. It can contain original artwork beyond what the PNG shows. Reopen it with **Open project** and check its contents and redistribution rights before sharing.
+
+### Paint and recovery
+
+**Paint controls the Windows mouse.** [Facepunch ToS §3.1(v)](https://facepunch.com/legal/tos) prohibits automation software that interacts with or affects Facepunch Services. Using it with Rust risks suspension or a ban. No approval or anti-cheat safety is claimed. Use only a target you are authorized to automate.
+
+- Check the target window, capture, palette, brush controls, mask and bounds before starting. [Detection can be wrong](VISION.md). **Fit** keeps the whole image, **Fill** crops it and **Stretch** changes its proportions. A mural splits the artwork into tiles for separate placements.
+- `Ctrl+Shift+F8` captures a point under the cursor. `Ctrl+Shift+F9` starts or resumes painting. **Stop with `Ctrl+Shift+F10` or `Esc`** if focus or placement changes.
+- **Single view:** Checkpoints and **Verify & Touch-up** apply to one view. **0.4.1:** Keep the saved plan and its separate progress file together. Reopen the same artwork, restore the same view and recapture the target. Resume checks the artwork and target against the saved plan. The preview is rebuilt from the strokes; it does not restore the external canvas. Check the actual canvas yourself. If the checkpoint is incompatible, start a new run instead. **Older checkpoints cannot resume.**
+- **Orbit & Paint** (0.4.0 pre-releases and later) projects the design separately on each view. Hidden areas can be missed; it is not a continuous wrap. **0.4.1:** ETA estimates the **current view only**. Timing depends on the target and system load.
+- Optional **Timelapse GIF** records the target area. Review recordings for private information. **0.4.1** reduces frames before storing them to limit memory use.
+
+### Troubleshooting
+
+In **Settings → Shortcuts & Diagnostics**, review local diagnostics before sharing. Include the release tag or source revision, Windows version, display scaling, output source and error text. Remove private details. Do not post game captures, raw checkpoint files or private paths. For vulnerabilities use [private reporting](../SECURITY.md).
 
 ## Русский
 
-1. **Подготовка эскиза (`🎨 Эскиз`)**:
-   - Перетащите PNG, JPEG, WebP, BMP или SVG, вставьте из буфера (Ctrl+V) или выберите трафарет: **Змей**, **Ворон**, **Олдскульный кинжал**, **Затмение** и другие.
-   - Если вокруг рисунка есть однотонный фон, нажмите **`✂ Убрать фон`**, для чёрно-белой тату используйте **`⬛ Ч/Б тату`**.
-   - Для надписей и тегов клана откройте **`Aa Текст / Тег клана`** прямо на вкладке эскиза.
-2. **Захват Rust и авто-калибровка (`🖌 Нанесение`)**:
-   - Откройте в Rust тату-редактор на персонаже или экран любой картины / деревянной / металлической / неоновой таблички.
-   - Выберите `RustClient` (выбирается автоматически) и нажмите **`📸 Захватить окно и Vision`**.
-   - WipeInk сам определит режим (**Тату-кресло 32 цвета** или **Картина/табличка 64 цвета**), найдёт ползунок **`РАЗМЕР`**, силуэт тела или прямоугольник холста.
-   - Чтобы рисовать без картинки, выберите **Заливка цветом** вверху вкладки **Нанесение**, затем нажмите нужный цвет в захваченной палитре. Если маска включена, фон и просветы остаются нетронутыми.
-3. **Размещение, поворот и муралы**:
-   - Перетащите рамку по скриншоту. Меняйте размер за края или задайте ширину и высоту в пикселях. **Вписать** показывает весь рисунок, **Заполнить** покрывает рамку с обрезкой, **Растянуть** меняет пропорции рисунка.
-   - **Фулл-бади → Обойти и нанести** отдаляет и поворачивает модель, заново находит силуэт на каждом ракурсе. Дополнительные диагональные проходы подбираются для кистей, ног и подошв. Лучше всего подходят камуфляж и заливка: рисунок проецируется на каждый вид отдельно, без сшивки по UV. Для одной тату выберите зону или задайте рамку вручную. **Фиксировать маску** сохраняет силуэт при повторном захвате того же ракурса.
-   - В панели быстрого выбора есть авторские игровые узоры в стиле **MultiCam** и **ЕМР**.
-   - Для ручного выбора ракурса: **Влево / Разворот / Вправо / Выровнять**.
-   - Для составных панно выберите сетку **Мурал** (`2x1`, `2x2`, `3x2`, `3x3`) и рисуйте по очереди каждый тайл.
-   - Включите **`👁 Цвета Rust`** и **`Дизеринг`**, чтобы проверить цвета перед нанесением.
-4. **Нанесение, чекпоинт и докраска**:
-   - Нажмите **`▶ СТАРТ (Ctrl+Shift+F9)`** или **`▶ ОБОЙТИ И НАНЕСТИ`**. Если ползунок **РАЗМЕР** не установился на нужное значение, прогон остановится на паузе до следующего штриха.
-   - Для остановки нажмите **`Ctrl+Shift+F10`** или **`Esc`**. Чекпоинт и **`🔍 Проверить и докрасить`** доступны для одного ракурса. Круговой результат проверьте и сохраните вручную в Rust.
+**Версия:** руководство для [v0.4.1](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.4.1). В неё также вошли автоматический обход и заливка цветом из предварительных версий 0.4.0.
+
+### Эскиз и обмен
+
+1. Во вкладке **Эскиз** откройте PNG, JPEG, BMP, WebP или [SVG с ограничениями](COMPATIBILITY.md#artwork-and-file-formats), вставьте изображение (`Ctrl+V`) или выберите трафарет либо камуфляж. Надпись можно сделать отдельным эскизом или добавить слоем поверх рисунка.
+2. Выберите слой для правки. Настройте обрезку, поворот, контраст и прозрачность. `Ctrl+Z` отменяет действие, `Ctrl+Y` повторяет его.
+3. **0.4.1:** Выберите источник для нанесения и экспорта PNG. **Выбранный слой** подходит для одного рисунка, **все слои** — для плоской композиции, например логотипа с надписью, а [манекен](BODY-STUDIO.md) обрезает слои по контурам участков тела на текущем виде. При редактировании одного слоя в результат могут входить и другие.
+4. Сохраните редактируемый проект `.wipeink` (`Ctrl+S`). В PNG слои объединены. **0.4.1:** Для обмена редактируемой композицией экспортируйте пакет `.wipeinkpack`. В него могут входить исходники, которых не видно в PNG. Перед отправкой откройте пакет как проект, проверьте содержимое и права на распространение материалов.
+
+### Нанесение и восстановление
+
+**Программа управляет мышью Windows.** [Правила Facepunch, §3.1(v)](https://facepunch.com/legal/tos) запрещают автоматизацию, которая взаимодействует с сервисами Facepunch или влияет на них. Использование с Rust грозит блокировкой. Одобрение Facepunch и безопасность для античита не подтверждены. Работайте только с теми приложениями, где автоматизация разрешена.
+
+- Проверьте выбранное окно, захваченный кадр, палитру, кисть, маску и границы рисунка. [Распознавание может ошибаться](VISION.md). **Вписать** сохраняет весь рисунок, **Заполнить** обрезает края, **Растянуть** меняет пропорции. Сетка мурала делит картинку на части для раздельного размещения.
+- `Ctrl+Shift+F8` захватывает точку под курсором. `Ctrl+Shift+F9` запускает или продолжает нанесение. При смене фокуса или смещении рисунка **остановите работу: `Ctrl+Shift+F10` или `Esc`**.
+- **Один ракурс:** доступны чекпоинт и **Проверить и докрасить**. **0.4.1:** Храните план и отдельный файл прогресса вместе. Откройте тот же рисунок, верните исходный ракурс и заново захватите окно. Перед продолжением программа сверяет рисунок и цель с сохранённым планом. Предпросмотр восстанавливается по штрихам, но содержимое внешнего холста не восстанавливается. Проверьте его самостоятельно. При несовместимости начните заново. **Старые чекпоинты не поддерживаются.**
+- **Обойти и нанести** (с предварительных версий 0.4.0) проецирует рисунок отдельно на каждый вид. Скрытые участки могут остаться незакрашенными, а края не всегда совпадают. **0.4.1:** время оценивается **только для текущего ракурса** и зависит от нагрузки на систему и работы целевого приложения.
+- **Таймлапс GIF** записывает область нанесения. Убедитесь, что в запись не попали личные данные. В **0.4.1** кадры уменьшаются до сохранения в памяти.
+
+### Если возникла ошибка
+
+В разделе **Настройки → Горячие клавиши и диагностика** просмотрите локальный отчёт. Для сообщения об ошибке укажите точную версию, версию Windows, масштаб экрана, источник рисунка и текст ошибки. Удалите личные данные. Не публикуйте игровые снимки, файлы чекпоинтов и приватные пути. Об уязвимостях сообщайте [непублично](../SECURITY.md).

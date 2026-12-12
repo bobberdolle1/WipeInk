@@ -1,12 +1,12 @@
-name: Studio feature or workflow
-description: Suggest a change to the standalone tattoo studio.
+name: WipeInk feature or workflow
+description: Suggest an improvement to the editor, reliability, accessibility or sharing.
 title: "[Idea] "
 body:
   - type: markdown
     attributes:
       value: >-
-        WipeInk does not interact with games or send input to other applications.
-        Please use original artwork or synthetic examples, not game captures.
+        Use original artwork or synthetic examples, not game captures.
+        Do not request anti-cheat bypasses or changes that evade platform rules.
   - type: textarea
     id: problem
     attributes:

@@ -1,19 +1,15 @@
-# Smart Vision
+# Window capture and vision
 
-Smart Vision analyzes one or two local, static reference images. Its palette finder looks for regular rows, columns, or complete rectangular grids of nearly solid swatches. It does not capture your desktop, watch a game, look up an application's controls, or use an online inference service. The finder gives a heuristic confidence score; that score is not a calibrated probability or a compatibility check.
+The Windows **Paint** tab can capture a selected window, analyze its pixels and send mouse input. This is separate from editing local artwork in **Sketch**. It is not a supported game import API. See [automation risks](RESEARCH.md#policy-boundary) before using any external input feature.
 
-## Inspect a reference
+## What the preview means
 
-1. Open **Smart Vision** and import an original synthetic scene or other non-game reference you have the right to use. A simple mock editor with flat swatches is ideal. Check the image dimensions before interpreting pixel coordinates.
-2. Inspect the proposed grid. If it is wrong, manually pick the centers of the first and last swatches and set the row and column counts. Do not select the outer edges of the whole palette. Drag a rectangle to mark the viewport; click to place guide endpoints or landmarks when needed. These are annotations in the loaded image, not coordinates for external input.
-3. Select a swatch to highlight similar colors and inspect the match. Apply the palette explicitly only after reviewing the sampled colors. Use corrected placement or manual colors if the auto result is incomplete or misleading.
+The detector looks for visual patterns such as a 4-column palette with 8 or 16 rows, a brush-size slider, a body silhouette or a rectangular canvas. It samples colors and estimates geometry. It cannot establish that the target application will accept a stroke or that the selected window still shows the same content.
 
-## Compare two frames
+Check the selected window, preview bounds, palette and mask. Small swatches, reflections, low contrast, cropped controls, overlays, scaling or layout changes can give ambiguous or incorrect results. A silhouette covers only visible areas. It is not a 3D surface or a promise of coverage in other views.
 
-Open and correct the reference, then open a comparison frame. Inspect differences in dimensions, annotations, viewport or grid geometry, and pixel or swatch colors. Comparisons are most useful on frames from the same authorized synthetic scene: changes in image scale, framing, viewport, or rendering can account for a large difference. The comparison is not automatic image registration; it does not align changed layouts or establish what caused a change.
+In 0.4.1, a restored single-view plan reconstructs its reference preview from saved strokes. Verification compares against that reference; it does not recover the target's previous pixels. A similarity score is not proof that every stroke landed correctly.
 
-## Limits and reporting
+## Evidence and reporting
 
-A complete and evenly spaced color grid is easier to detect than a sparse or irregular layout. Tiny cells, textured or shaded colors, lookalike controls, crop boundaries, and missing swatches can lead to ambiguous or incorrect suggestions. Use manual marks where needed, and do not assume marked endpoints will remain valid on a different image.
-
-Tests use synthetic fixtures with known answers. They do not measure PC Rust accuracy or generalize to game screenshots. Do not submit game screenshots, recordings, or derivatives for bugs, calibration, samples, benchmarks, or evaluation. Share an original synthetic reproducer and describe the grid or region you expected to see. See [research and the data boundary](RESEARCH.md#policy-boundary).
+Use [original synthetic fixtures](adr/0002-synthetic-vision-evidence.md) with known geometry and colors. Describe the expected and observed regions, dimensions, scaling and version. Do not submit game screenshots, recordings, player data or derivatives. Results on synthetic inputs do not establish accuracy on any game build or desktop layout.

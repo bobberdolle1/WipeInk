@@ -8,7 +8,7 @@ An image-processing feature needs fixtures with known ground truth. Blog visuals
 
 ## Decision
 
-Use original synthetic scenes with known geometry and colors. Use deterministic methods and compare reported regions or sample colors against the generator's ground truth. Keep data local. Do not ingest Facepunch material, player game screenshots, game recordings, or derivatives into vision fixtures, demos, benchmarks, calibration, training, or evaluation. No external model or online inference service is required. Document what the generated scenes vary and label all results with the evidence they actually cover.
+For development and evaluation, use original synthetic scenes with known geometry and colors. Compare detected regions or sample colors against the generator's ground truth. Do not submit Facepunch material, player game screenshots, recordings or derivatives as fixtures, demos, benchmarks, calibration data or training material. Document what generated scenes vary and what results actually cover. This evidence policy is distinct from [live window capture](../VISION.md) in the Windows app.
 
 Prefer a reviewable suggestion over a silent guess. No automatic detection is required to use the ordinary art and body preview workflow. Reject copying official UI assets, collecting screenshots from players, or treating visual plausibility as real-game accuracy.
 

@@ -45,11 +45,8 @@ impl Studio {
 
             if ui
                 .add(
-                    egui::Slider::new(&mut self.local.prefs.ui_scale, 0.85..=1.35).text(tr(
-                        lang,
-                        "Масштаб интерфейса",
-                        "UI scale",
-                    )),
+                    egui::Slider::new(&mut self.local.prefs.ui_scale, crate::state::UI_SCALE)
+                        .text(tr(lang, "Масштаб интерфейса", "UI scale")),
                 )
                 .changed()
             {
@@ -101,6 +98,12 @@ impl Studio {
                     }
                     if ui.button(tr(lang, "Экспорт PNG", "Export PNG")).clicked() {
                         self.export_png();
+                    }
+                    if ui
+                        .button(tr(lang, "Экспорт пакета", "Export pack"))
+                        .clicked()
+                    {
+                        self.export_pack();
                     }
                 });
                 if let Some(path) = self.local.recovery().filter(|p| p.is_file())
@@ -180,27 +183,8 @@ impl Studio {
                 "Дополнительно: манекен (Body Studio)",
                 "Advanced: Mannequin Layout (Body Studio)",
             ));
-            let mut mannequin = self.prefs.use_mannequin_layout;
-            if ui
-                .checkbox(
-                    &mut mannequin,
-                    tr(
-                        lang,
-                        "Использовать раскладку манекена Body Studio (360×480) вместо полного разрешения эскиза",
-                        "Use Body Studio mannequin layout (360×480) instead of full-resolution Designer artwork",
-                    ),
-                )
-                .changed()
-            {
-                self.prefs.use_mannequin_layout = mannequin;
-                self.prefs.save();
-                self.body_target = mannequin;
-                self.request_render();
-            }
-            if self.prefs.use_mannequin_layout {
-                ui.separator();
-                self.body_mannequin_section(ui);
-            }
+            self.source_selector(ui);
+            self.body_mannequin_section(ui);
         });
 
         // 6. Palette editor (collapsible so Settings stays crisp)
@@ -372,6 +356,30 @@ impl Studio {
                         )
                     );
                     ui.monospace(&report);
+                    if ui.button(tr(lang, "Копировать отчёт без личных данных", "Copy privacy-safe report")).clicked() {
+                        let mut report = format!(
+                            "{report}\nUI zoom={:.0}% | pixels/point={:.2}",
+                            ctx.zoom_factor() * 100.0, ctx.pixels_per_point()
+                        );
+                        #[cfg(windows)]
+                        if let Some(attached) = &self.external_paint.attached {
+                            let [w, h] = attached.geometry.size;
+                            report.push_str(&format!("\nCapture={w}x{h} dpi={} editor={:?} swatches={} slider={}",
+                                attached.geometry.dpi, self.external_paint.detected_editor,
+                                self.external_paint.profile.swatches.len(),
+                                self.external_paint.profile.slider_track.is_some()));
+                        }
+                        let events = crate::state::recent_errors();
+                        if !events.is_empty() {
+                            report.push_str("\nRecent events (Unix time):\n");
+                            report.push_str(&events);
+                        }
+                        ctx.copy_text(report);
+                        self.tell(tr(lang, "Отчёт скопирован", "Report copied"));
+                    }
+                    ui.small(tr(lang,
+                        "Локальный журнал errors.log: только время и категория ошибки. Отчёт не отправляется автоматически.",
+                        "Local errors.log contains time and category only. Reports are never sent automatically."));
                 },
             );
         });

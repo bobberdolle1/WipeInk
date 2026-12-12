@@ -76,7 +76,7 @@ struct Profile {
     loss_percent: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stroke {
     pub start: [u32; 2],
     pub end: [u32; 2],
@@ -129,6 +129,87 @@ impl Plan {
     pub fn preview(&self) -> &RgbaImage {
         &self.preview
     }
+
+    /// Restore the exact recorded order, including reversed runs and same-color
+    /// overlaps. The planner omits some reference pixels but never paints a
+    /// different color or spills, so only the original visible count is needed.
+    pub fn replay(
+        [width, height]: [u32; 2],
+        strokes: Vec<Stroke>,
+        reference_pixels: usize,
+    ) -> Result<Self, PlanError> {
+        let started = Instant::now();
+        let area = canvas_area(width, height)?;
+        if strokes.len() > MAX_STROKES {
+            return Err(PlanError::StrokeLimit);
+        }
+        if reference_pixels > area || strokes.is_empty() != (reference_pixels == 0) {
+            return Err(PlanError::InvalidReference);
+        }
+
+        // Bound repeated overdraw as well as file size. The planner has at most
+        // six coarse radii (spaced rows) and two axes of final detail.
+        let mut budget = area * 32;
+        for (index, stroke) in strokes.iter().enumerate() {
+            if stroke.radius > MAX_BRUSH_RADIUS {
+                return Err(PlanError::BrushRadius(stroke.radius));
+            }
+            let r = u32::from(stroke.radius);
+            let inside = |[x, y]: [u32; 2]| {
+                x >= r && x < width.saturating_sub(r) && y >= r && y < height.saturating_sub(r)
+            };
+            let dx = stroke.start[0].abs_diff(stroke.end[0]);
+            let dy = stroke.start[1].abs_diff(stroke.end[1]);
+            if !inside(stroke.start)
+                || !inside(stroke.end)
+                || (dx != 0 && dy != 0)
+                || dx.max(dy) >= MAX_STROKE_LENGTH as u32
+                || stroke.color[3] == 0
+            {
+                return Err(PlanError::InvalidStroke(index));
+            }
+            let diameter = 2 * r + 1;
+            let footprint = ((dx + diameter) * (dy + diameter)) as usize;
+            budget = budget
+                .checked_sub(footprint)
+                .ok_or(PlanError::InvalidStroke(index))?;
+        }
+
+        let mut preview = RgbaImage::new(width, height);
+        let rgba: &mut [u8] = preview.as_mut();
+        let mut matched_pixels = 0;
+        for (index, &stroke) in strokes.iter().enumerate() {
+            let mut conflict = false;
+            visit_spans(stroke, width as usize, height as usize, |start, end| {
+                for pixel in rgba[start * 4..end * 4].as_chunks_mut::<4>().0 {
+                    if pixel[3] == 0 {
+                        *pixel = stroke.color;
+                        matched_pixels += 1;
+                    } else if *pixel != stroke.color {
+                        conflict = true;
+                    }
+                }
+            });
+            if conflict {
+                return Err(PlanError::InvalidStroke(index));
+            }
+        }
+        let comparison = CanvasComparison {
+            matched_pixels,
+            missed_pixels: reference_pixels
+                .checked_sub(matched_pixels)
+                .ok_or(PlanError::InvalidReference)?,
+            ..CanvasComparison::default()
+        };
+        let route = route_metrics(&strokes);
+        Ok(finish_plan(
+            strokes,
+            preview,
+            comparison.with_totals(),
+            route,
+            started,
+        ))
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -144,6 +225,19 @@ pub enum PlanError {
         limit = MAX_STROKES
     )]
     StrokeLimit,
+    #[error("Invalid recorded stroke at index {0}.")]
+    InvalidStroke(usize),
+    #[error("The recorded reference pixel count is inconsistent with the canvas.")]
+    InvalidReference,
+}
+
+fn canvas_area(width: u32, height: u32) -> Result<usize, PlanError> {
+    let area = u64::from(width) * u64::from(height);
+    match area {
+        0 => Err(PlanError::EmptyCanvas),
+        1..=MAX_PLAN_PIXELS => Ok(area as usize),
+        _ => Err(PlanError::CanvasTooLarge(area)),
+    }
 }
 
 pub fn plan(target: &RgbaImage, quality: Quality, custom_radius: u8) -> Result<Plan, PlanError> {
@@ -158,13 +252,7 @@ pub(crate) fn plan_with_radius_limit(
 ) -> Result<Plan, PlanError> {
     let started = Instant::now();
     let (width, height) = target.dimensions();
-    let area = u64::from(width) * u64::from(height);
-    if area == 0 {
-        return Err(PlanError::EmptyCanvas);
-    }
-    if area > MAX_PLAN_PIXELS {
-        return Err(PlanError::CanvasTooLarge(area));
-    }
+    canvas_area(width, height)?;
     let profile = quality.profile(custom_radius)?;
     let radius = profile.radius.min(max_radius.unwrap_or(profile.radius));
     let reference_pixels = target.pixels().filter(|pixel| pixel[3] != 0).count();
@@ -186,8 +274,18 @@ pub(crate) fn plan_with_radius_limit(
             reference_pixels * profile.loss_percent / 100,
         )?;
     }
-    let (color_changes, travel_pixels) = batch_strokes(&mut strokes);
+    let route = batch_strokes(&mut strokes);
     let comparison = compare_same_size(target, &preview);
+    Ok(finish_plan(strokes, preview, comparison, route, started))
+}
+
+fn finish_plan(
+    strokes: Vec<Stroke>,
+    preview: RgbaImage,
+    comparison: CanvasComparison,
+    (color_changes, travel_pixels): (usize, f64),
+    started: Instant,
+) -> Plan {
     let estimated_time = measure_raster(&strokes);
     let metrics = PlanMetrics {
         reference_pixels: comparison.reference_pixels,
@@ -203,11 +301,11 @@ pub(crate) fn plan_with_radius_limit(
         planning_time: started.elapsed(),
         estimated_time,
     };
-    Ok(Plan {
+    Plan {
         strokes,
         metrics,
         preview,
-    })
+    }
 }
 
 /// Compares straight RGBA pixels; transparent RGB payloads are ignored.
@@ -227,21 +325,27 @@ fn compare_same_size(expected: &RgbaImage, actual: &RgbaImage) -> CanvasComparis
             (false, false) => (),
         }
     }
-    let touched = comparison.matched_pixels + comparison.mismatched_pixels;
-    comparison.reference_pixels = touched + comparison.missed_pixels;
-    comparison.painted_pixels = touched + comparison.spill_pixels;
-    let compared = comparison.reference_pixels + comparison.spill_pixels;
-    comparison.coverage = if comparison.reference_pixels == 0 {
-        1.0
-    } else {
-        touched as f32 / comparison.reference_pixels as f32
-    };
-    comparison.error = if compared == 0 {
-        0.0
-    } else {
-        (compared - comparison.matched_pixels) as f32 / compared as f32
-    };
-    comparison
+    comparison.with_totals()
+}
+
+impl CanvasComparison {
+    fn with_totals(mut self) -> Self {
+        let touched = self.matched_pixels + self.mismatched_pixels;
+        self.reference_pixels = touched + self.missed_pixels;
+        self.painted_pixels = touched + self.spill_pixels;
+        let compared = self.reference_pixels + self.spill_pixels;
+        self.coverage = if self.reference_pixels == 0 {
+            1.0
+        } else {
+            touched as f32 / self.reference_pixels as f32
+        };
+        self.error = if compared == 0 {
+            0.0
+        } else {
+            (compared - self.matched_pixels) as f32 / compared as f32
+        };
+        self
+    }
 }
 
 struct Planner<'a> {
@@ -439,15 +543,15 @@ fn batch_strokes(strokes: &mut [Stroke]) -> (usize, f64) {
         batch_start = batch_end;
     }
 
+    route_metrics(strokes)
+}
+
+fn route_metrics(strokes: &[Stroke]) -> (usize, f64) {
     let mut color_changes = 0;
     let mut travel = 0.0;
-    let mut previous: Option<Stroke> = None;
-    for stroke in strokes.iter() {
-        if let Some(last) = previous {
-            color_changes += usize::from(last.color != stroke.color);
-            travel += distance_squared(last.end, stroke.start).sqrt();
-        }
-        previous = Some(*stroke);
+    for [last, stroke] in strokes.array_windows() {
+        color_changes += usize::from(last.color != stroke.color);
+        travel += distance_squared(last.end, stroke.start).sqrt();
     }
     (color_changes, travel)
 }
@@ -1083,6 +1187,79 @@ mod tests {
             (43..=71, 3..=30) | (62..=68, 35) | (54, 37) => RED,
             _ => CLEAR,
         })
+    }
+
+    #[test]
+    fn replay_preserves_order_preview_and_loss_metrics() {
+        let target = separated_color_regions();
+        let original = plan(&target, Quality::Fast, 0).unwrap();
+        let restored = Plan::replay(
+            [target.width(), target.height()],
+            original.strokes.clone(),
+            original.metrics.reference_pixels,
+        )
+        .unwrap();
+        assert_eq!(restored.strokes, original.strokes);
+        assert_eq!(restored.preview(), original.preview());
+        let expected = compare_same_size(&target, original.preview());
+        assert!(expected.missed_pixels > 0);
+        assert_eq!(restored.metrics.painted_pixels, expected.painted_pixels);
+        assert_eq!(restored.metrics.missed_pixels, expected.missed_pixels);
+        assert_eq!(restored.metrics.coverage, expected.coverage);
+        assert_eq!(restored.metrics.error, expected.error);
+        assert_eq!(
+            restored.metrics.color_changes,
+            original.metrics.color_changes
+        );
+        assert_eq!(
+            restored.metrics.travel_pixels,
+            original.metrics.travel_pixels
+        );
+    }
+
+    #[test]
+    fn replay_rejects_unsafe_dimensions_strokes_and_overdraw() {
+        let dot = Stroke {
+            start: [2, 2],
+            end: [2, 2],
+            radius: 1,
+            color: BLACK.0,
+        };
+        assert_eq!(
+            Plan::replay([0, 3], vec![dot], 5).unwrap_err(),
+            PlanError::EmptyCanvas
+        );
+        assert!(matches!(
+            Plan::replay([u32::MAX; 2], vec![dot], 5),
+            Err(PlanError::CanvasTooLarge(_))
+        ));
+        for invalid in [
+            Stroke { end: [3, 3], ..dot },
+            Stroke { end: [9, 2], ..dot },
+            Stroke {
+                end: [u32::MAX, 2],
+                ..dot
+            },
+            Stroke {
+                radius: u8::MAX,
+                ..dot
+            },
+            Stroke {
+                color: CLEAR.0,
+                ..dot
+            },
+            Stroke {
+                color: RED.0,
+                ..dot
+            },
+        ] {
+            assert!(Plan::replay([10, 10], vec![dot, invalid], 10).is_err());
+        }
+        assert!(Plan::replay([5, 5], vec![dot; 100], 5).is_err());
+        assert_eq!(
+            Plan::replay([5, 5], vec![dot], 4).unwrap_err(),
+            PlanError::InvalidReference
+        );
     }
 
     #[test]

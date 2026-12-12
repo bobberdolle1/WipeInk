@@ -1,27 +1,33 @@
 use std::{
     fs::{self, File},
-    io::{Read, Write},
+    hash::{BuildHasher, RandomState},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use eframe::egui;
 use image::{
     Delay, Frame, RgbaImage,
     codecs::gif::{GifEncoder, Repeat},
-    imageops::FilterType,
 };
 use serde::{Deserialize, Serialize};
-use wipeink_core::plan::{self, Plan, Quality, Stroke};
+use wipeink_core::{
+    art::MAX_PALETTE_COLORS,
+    external::{BrushRange, Canvas, Mapping, Prepared},
+    plan::{Plan, Stroke},
+};
 
 use super::{Studio, i18n::tr};
 use crate::monitor::{RunState, Snapshot};
 
 const CHECKPOINT_FILE: &str = "wipeink_checkpoint.json";
+const CHECKPOINT_VERSION: u32 = 2;
+const MAX_PROGRESS_BYTES: u64 = 512;
 const MAX_CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_CHECKPOINT_STROKES: usize = 150_000;
-pub(super) const TIMELAPSE_MAX_WIDTH: u32 = 480;
+const TIMELAPSE_MAX_SIDE: u32 = 480;
 pub(super) const TIMELAPSE_MAX_FRAMES: usize = 80;
 
 pub(super) fn app_data_dir() -> Option<PathBuf> {
@@ -44,34 +50,16 @@ pub(super) fn checkpoint_path() -> Option<PathBuf> {
     app_data_dir().map(|dir| dir.join(CHECKPOINT_FILE))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct SavedStroke {
-    pub start: [u32; 2],
-    pub end: [u32; 2],
-    pub radius: u8,
-    pub color: [u8; 4],
-}
-
-impl From<Stroke> for SavedStroke {
-    fn from(s: Stroke) -> Self {
-        Self {
-            start: s.start,
-            end: s.end,
-            radius: s.radius,
-            color: s.color,
-        }
-    }
-}
-
-impl From<SavedStroke> for Stroke {
-    fn from(s: SavedStroke) -> Self {
-        Self {
-            start: s.start,
-            end: s.end,
-            radius: s.radius,
-            color: s.color,
-        }
-    }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct CheckpointTarget {
+    pub origin: [i32; 2],
+    pub size: [u32; 2],
+    pub dpi: u32,
+    pub hwnd: i64,
+    pub target_label: String,
+    pub editor_mode: String,
+    pub brush_slider: Option<[[i32; 2]; 2]>,
+    pub view_sig: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,9 +68,112 @@ pub(super) struct CheckpointSwatch {
     pub color: [u8; 3],
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+// Borrow the worker's recording for serialization; own it only on reload.
+#[derive(Serialize, Deserialize)]
+struct SavedPlan<S> {
+    version: u32,
+    run_nonce: u64,
+    target: CheckpointTarget,
+    artwork_sig: u64,
+    label: String,
+    canvas_first: [i32; 2],
+    canvas_last: [i32; 2],
+    brush_diameter: u32,
+    brush_range: Option<[f32; 2]>,
+    swatches: Vec<CheckpointSwatch>,
+    reference_pixels: usize,
+    strokes: S,
+}
+
+impl<S: AsRef<[Stroke]>> SavedPlan<S> {
+    fn validate(&self) -> Result<Mapping, String> {
+        let target = &self.target;
+        let strokes = self.strokes.as_ref();
+        if self.version != CHECKPOINT_VERSION {
+            return Err("Incompatible checkpoint version. Start a new run.".into());
+        }
+        if !(2..=MAX_CHECKPOINT_STROKES).contains(&strokes.len()) {
+            return Err("Invalid checkpoint stroke count.".into());
+        }
+        if target.hwnd == 0
+            || target.dpi == 0
+            || target.target_label.trim().is_empty()
+            || target.editor_mode.trim().is_empty()
+            || target.size.contains(&0)
+            || (0..2).any(|axis| {
+                target.origin[axis]
+                    .checked_add_unsigned(target.size[axis] - 1)
+                    .is_none()
+            })
+        {
+            return Err("Missing or invalid checkpoint target identity.".into());
+        }
+        let inside = |point: [i32; 2]| {
+            (0..2).all(|axis| {
+                point[axis] >= target.origin[axis]
+                    && point[axis].abs_diff(target.origin[axis]) < target.size[axis]
+            })
+        };
+        let canvas = Canvas {
+            first: self.canvas_first,
+            last: self.canvas_last,
+        };
+        if !inside(canvas.first) || !inside(canvas.last) {
+            return Err("Saved canvas lies outside the target window.".into());
+        }
+        let mapping = Mapping::new(canvas, self.brush_diameter).map_err(|e| e.to_string())?;
+        let valid_control = |point: [i32; 2]| {
+            inside(point)
+                && !(0..2)
+                    .all(|axis| (canvas.first[axis]..=canvas.last[axis]).contains(&point[axis]))
+        };
+        let range = match (target.brush_slider, self.brush_range) {
+            (None, None) => None,
+            (Some([a, b]), Some([min, max]))
+                if a != b
+                    && valid_control(a)
+                    && valid_control(b)
+                    && min == self.brush_diameter as f32
+                    && max.is_finite()
+                    && max >= min =>
+            {
+                Some(BrushRange {
+                    min_diameter_px: min,
+                    max_diameter_px: max,
+                })
+            }
+            _ => return Err("Invalid saved brush calibration.".into()),
+        };
+        if !(1..=MAX_PALETTE_COLORS).contains(&self.swatches.len()) {
+            return Err("Invalid checkpoint palette size.".into());
+        }
+        for (i, swatch) in self.swatches.iter().enumerate() {
+            if !valid_control(swatch.point)
+                || self.swatches[..i]
+                    .iter()
+                    .any(|s| s.point == swatch.point || s.color == swatch.color)
+            {
+                return Err("Invalid saved palette calibration.".into());
+            }
+        }
+        let max_radius = range.map(|r| r.max_coarse_radius(self.brush_diameter));
+        // Adjacent strokes generally share a palette entry and brush size.
+        for batch in strokes.chunk_by(|a, b| a.color == b.color && a.radius == b.radius) {
+            let stroke = batch[0];
+            if stroke.color[3] != 255
+                || !self.swatches.iter().any(|s| stroke.color[..3] == s.color)
+                || max_radius.is_some_and(|max| stroke.radius > max)
+            {
+                return Err("Saved strokes do not match the palette or brush.".into());
+            }
+        }
+        Ok(mapping)
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct PaintCheckpoint {
-    pub version: u32,
+    pub target: CheckpointTarget,
     pub artwork_sig: u64,
     pub label: String,
     pub cursor: usize,
@@ -92,112 +183,268 @@ pub(super) struct PaintCheckpoint {
     pub canvas_last: [i32; 2],
     pub brush_diameter: u32,
     pub brush_range: Option<[f32; 2]>,
-    pub swatches: Vec<CheckpointSwatch>,
-    pub mapping_size: [u32; 2],
-    pub estimated_time_ms: u64,
-    pub strokes: Vec<SavedStroke>,
+    pub swatches: Arc<[CheckpointSwatch]>,
+    pub plan: Arc<Plan>,
+    pub writer: CheckpointWriter,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct CheckpointWriter {
+    progress_path: PathBuf,
+    plan_id: u64,
+    total_strokes: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedProgress {
+    plan_id: u64,
+    cursor: usize,
+    elapsed_ms: u64,
+}
+
+impl CheckpointWriter {
+    fn new(path: &Path, plan_id: u64, total_strokes: usize) -> Self {
+        Self {
+            progress_path: path.with_extension("progress.json"),
+            plan_id,
+            total_strokes,
+        }
+    }
+
+    fn read_progress(&self) -> Result<SavedProgress, String> {
+        let bytes = read_bounded(&self.progress_path, MAX_PROGRESS_BYTES)
+            .map_err(|e| format!("Cannot read checkpoint progress: {e}"))?;
+        let progress: SavedProgress = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("Invalid checkpoint progress: {e}"))?;
+        if progress.plan_id != self.plan_id {
+            return Err("Checkpoint progress belongs to a different plan.".into());
+        }
+        Ok(progress)
+    }
+
+    fn write_progress(&self, cursor: usize, elapsed_ms: u64) -> Result<(), String> {
+        let bytes = serde_json::to_vec(&SavedProgress {
+            plan_id: self.plan_id,
+            cursor,
+            elapsed_ms,
+        })
+        .map_err(|e| e.to_string())?;
+        write_atomic(&self.progress_path, &bytes)
+    }
+
+    pub(super) fn save_progress(&self, cursor: usize, elapsed_ms: u64) -> Result<(), String> {
+        if cursor == 0 || cursor >= self.total_strokes {
+            return Err("Checkpoint cursor is not resumable.".into());
+        }
+        let current = self.read_progress()?;
+        if cursor < current.cursor || elapsed_ms < current.elapsed_ms {
+            return Err("Checkpoint progress cannot move backwards.".into());
+        }
+        if cursor == current.cursor && elapsed_ms == current.elapsed_ms {
+            return Ok(());
+        }
+        self.write_progress(cursor, elapsed_ms)
+    }
+}
+
+// Stable FNV-1a over the exact immutable file, including a fresh nonce even for
+// repeated runs of the same artwork. Detects mismatched saves, not authenticity.
+fn plan_id(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    })
+}
+
+fn read_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let len = file.metadata()?.len();
+    if len > limit {
+        return Err(io::Error::other("Checkpoint exceeds the size limit."));
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::other("Checkpoint exceeds the size limit."));
+    }
+    Ok(bytes)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let dir = path.parent().ok_or("Invalid checkpoint path.")?;
+    let save = || -> io::Result<()> {
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        tmp.write_all(bytes)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(path)?;
+        Ok(())
+    };
+    save().map_err(|e| format!("Cannot save checkpoint: {e}"))
 }
 
 impl PaintCheckpoint {
-    pub(super) fn is_resumable(&self) -> bool {
-        self.version == 1
-            && self.cursor > 0
-            && self.cursor < self.total_strokes
-            && self.strokes.len() == self.total_strokes
-            && !self.swatches.is_empty()
-            && self.brush_diameter > 0
-    }
-
     pub(super) fn progress_percent(&self) -> u8 {
-        if self.total_strokes == 0 {
-            return 0;
-        }
         ((self.cursor * 100) / self.total_strokes).clamp(1, 99) as u8
     }
 
-    pub(super) fn to_plan(&self) -> Result<Arc<Plan>, String> {
-        let w = self.mapping_size[0].max(1);
-        let h = self.mapping_size[1].max(1);
-        let blank = RgbaImage::new(w, h);
-        let mut plan = plan::plan(&blank, Quality::Turbo, 0).map_err(|e| e.to_string())?;
-        plan.strokes = self.strokes.iter().copied().map(Stroke::from).collect();
-        plan.metrics.estimated_time = Duration::from_millis(self.estimated_time_ms);
-        Ok(Arc::new(plan))
+    pub(super) fn begin(
+        target: CheckpointTarget,
+        artwork_sig: u64,
+        label: String,
+        canvas: Canvas,
+        prepared: &Prepared,
+    ) -> Result<CheckpointWriter, String> {
+        let path = checkpoint_path().ok_or("Checkpoint directory unavailable.")?;
+        Self::begin_at(&path, target, artwork_sig, label, canvas, prepared)
     }
 
-    pub(super) fn load() -> Option<Self> {
-        let path = checkpoint_path()?;
+    pub(super) fn begin_at(
+        path: &Path,
+        target: CheckpointTarget,
+        artwork_sig: u64,
+        label: String,
+        canvas: Canvas,
+        prepared: &Prepared,
+    ) -> Result<CheckpointWriter, String> {
+        let saved = SavedPlan {
+            version: CHECKPOINT_VERSION,
+            run_nonce: RandomState::new().hash_one(()),
+            target,
+            artwork_sig,
+            label,
+            canvas_first: canvas.first,
+            canvas_last: canvas.last,
+            brush_diameter: prepared.mapping.pitch(),
+            brush_range: prepared
+                .brush_range
+                .map(|r| [r.min_diameter_px, r.max_diameter_px]),
+            swatches: prepared
+                .swatches
+                .iter()
+                .map(|s| CheckpointSwatch {
+                    point: s.point,
+                    color: s.color,
+                })
+                .collect(),
+            reference_pixels: prepared.plan.metrics.reference_pixels,
+            strokes: prepared.plan.strokes.as_slice(),
+        };
+        if saved.validate()? != prepared.mapping {
+            return Err("Checkpoint canvas does not match the prepared grid.".into());
+        }
+        let bytes = serde_json::to_vec(&saved).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > MAX_CHECKPOINT_BYTES {
+            return Err("Checkpoint exceeds the size limit.".into());
+        }
+        let writer = CheckpointWriter::new(path, plan_id(&bytes), saved.strokes.len());
+        fs::create_dir_all(path.parent().ok_or("Invalid checkpoint path.")?)
+            .map_err(|e| format!("Cannot create checkpoint directory: {e}"))?;
+        write_atomic(path, &bytes)?;
+        // Claim the progress slot for this run. Until the first partial cursor
+        // is committed, neither an old writer nor a reader can use it.
+        writer.write_progress(0, 0)?;
+        Ok(writer)
+    }
+
+    pub(super) fn load() -> Result<Option<Self>, String> {
+        let path = checkpoint_path().ok_or("Checkpoint directory unavailable.")?;
         Self::load_from(&path)
     }
 
-    pub(super) fn load_from(path: &Path) -> Option<Self> {
-        let file = File::open(path).ok()?;
-        let mut bytes = Vec::new();
-        if file
-            .take(MAX_CHECKPOINT_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .is_err()
-            || bytes.len() as u64 > MAX_CHECKPOINT_BYTES
-        {
-            return None;
-        }
-        let cp: Self = serde_json::from_slice(&bytes).ok()?;
-        cp.is_resumable().then_some(cp)
-    }
-
-    pub(super) fn save(&self) -> bool {
-        let Some(path) = checkpoint_path() else {
-            return false;
+    pub(super) fn load_from(path: &Path) -> Result<Option<Self>, String> {
+        let bytes = match read_bounded(path, MAX_CHECKPOINT_BYTES) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if path
+                    .with_extension("progress.json")
+                    .try_exists()
+                    .map_err(|e| e.to_string())?
+                {
+                    return Err("Checkpoint plan is missing.".into());
+                }
+                return Ok(None);
+            }
+            Err(e) => return Err(format!("Cannot read checkpoint: {e}")),
         };
-        self.save_to(&path)
-    }
-
-    pub(super) fn save_to(&self, path: &Path) -> bool {
-        if !self.is_resumable() || self.strokes.len() > MAX_CHECKPOINT_STROKES {
-            return false;
+        let saved: SavedPlan<Vec<Stroke>> = serde_json::from_slice(&bytes).map_err(|e| {
+            format!("Incompatible or damaged checkpoint. Older plans lack target identity: {e}")
+        })?;
+        let total_strokes = saved.strokes.len();
+        let writer = CheckpointWriter::new(path, plan_id(&bytes), total_strokes);
+        drop(bytes);
+        let mapping = saved.validate()?;
+        let progress = writer.read_progress()?;
+        if progress.cursor == 0 || progress.cursor >= total_strokes {
+            return Err("Checkpoint cursor is not resumable.".into());
         }
-        let Some(dir) = path.parent() else {
-            return false;
-        };
-        if fs::create_dir_all(dir).is_err() {
-            return false;
-        }
-        let Ok(bytes) = serde_json::to_vec(self) else {
-            return false;
-        };
-        if bytes.len() as u64 > MAX_CHECKPOINT_BYTES {
-            return false;
-        }
-        if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir)
-            && tmp.write_all(&bytes).is_ok()
-            && tmp.as_file().sync_all().is_ok()
-        {
-            return tmp.persist(path).is_ok();
-        }
-        false
+        let plan = Plan::replay(mapping.size(), saved.strokes, saved.reference_pixels)
+            .map_err(|e| format!("Invalid checkpoint plan: {e}"))?;
+        Ok(Some(Self {
+            target: saved.target,
+            artwork_sig: saved.artwork_sig,
+            label: saved.label,
+            cursor: progress.cursor,
+            total_strokes,
+            elapsed_ms: progress.elapsed_ms,
+            canvas_first: saved.canvas_first,
+            canvas_last: saved.canvas_last,
+            brush_diameter: saved.brush_diameter,
+            brush_range: saved.brush_range,
+            swatches: saved.swatches.into(),
+            plan: Arc::new(plan),
+            writer,
+        }))
     }
 
     pub(super) fn clear() {
         if let Some(path) = checkpoint_path() {
+            let _ = fs::remove_file(path.with_extension("progress.json"));
             let _ = fs::remove_file(path);
         }
     }
 }
 
-pub(super) fn resize_for_timelapse(image: &RgbaImage, max_width: u32) -> RgbaImage {
-    let (w, h) = image.dimensions();
-    if w == 0 || h == 0 || w <= max_width {
-        return image.clone();
+#[derive(Default)]
+pub(super) struct TimelapseFrames(Vec<RgbaImage>);
+
+impl TimelapseFrames {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
-    let target_w = max_width.max(1);
-    let target_h = ((u64::from(h) * u64::from(target_w)) / u64::from(w)).max(1) as u32;
-    image::imageops::resize(image, target_w, target_h, FilterType::Triangle)
+
+    pub(super) fn push(&mut self, image: RgbaImage) -> Result<(), String> {
+        let (w, h) = image.dimensions();
+        if w == 0 || h == 0 {
+            return Err("Timelapse frame has zero size.".into());
+        }
+        let (tw, th) = self.0.first().map_or_else(
+            || {
+                let longest = w.max(h).max(TIMELAPSE_MAX_SIDE);
+                let scale = |side| {
+                    (u64::from(side) * u64::from(TIMELAPSE_MAX_SIDE) / u64::from(longest)).max(1)
+                        as u32
+                };
+                (scale(w), scale(h))
+            },
+            RgbaImage::dimensions,
+        );
+        let frame = if (w, h) == (tw, th) {
+            image
+        } else {
+            // Box averaging writes straight to the small output, without a full-size scratch image.
+            image::imageops::thumbnail(&image, tw, th)
+        };
+        if self.0.len() == TIMELAPSE_MAX_FRAMES {
+            self.0.pop();
+        }
+        self.0.push(frame);
+        Ok(())
+    }
 }
 
-pub(super) fn timelapse_output_path() -> Option<PathBuf> {
+pub(super) fn timelapse_output_path() -> Result<PathBuf, String> {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+        .map_or(0, |d| d.as_nanos());
     let file_name = format!("wipeink_timelapse_{ts}.gif");
 
     let pictures_dir = if cfg!(windows) {
@@ -213,19 +460,15 @@ pub(super) fn timelapse_output_path() -> Option<PathBuf> {
     if let Some(dir) = pictures_dir
         && fs::create_dir_all(&dir).is_ok()
     {
-        return Some(dir.join(file_name));
+        return Ok(dir.join(file_name));
     }
 
-    let fallback = app_data_dir()?.join("timelapses");
-    if fs::create_dir_all(&fallback).is_ok() {
-        Some(fallback.join(file_name))
-    } else {
-        None
-    }
+    let fallback = app_data_dir().ok_or("Cannot locate a timelapse output directory.")?;
+    Ok(fallback.join("timelapses").join(file_name))
 }
 
 pub(super) fn encode_timelapse_gif(
-    frames: &[RgbaImage],
+    frames: TimelapseFrames,
     frame_delay_ms: u32,
     path: &Path,
 ) -> Result<(), String> {
@@ -237,12 +480,6 @@ pub(super) fn encode_timelapse_gif(
     };
     fs::create_dir_all(dir).map_err(|e| format!("Cannot create timelapse directory: {e}"))?;
 
-    let base = resize_for_timelapse(&frames[0], TIMELAPSE_MAX_WIDTH);
-    let (target_w, target_h) = base.dimensions();
-    if target_w == 0 || target_h == 0 {
-        return Err("Timelapse frame has zero size.".into());
-    }
-
     let mut tmp = tempfile::NamedTempFile::new_in(dir)
         .map_err(|e| format!("Cannot create temporary GIF file: {e}"))?;
     {
@@ -250,34 +487,15 @@ pub(super) fn encode_timelapse_gif(
         encoder
             .set_repeat(Repeat::Infinite)
             .map_err(|e| format!("GIF repeat configuration failed: {e}"))?;
-        let last_idx = frames.len().saturating_sub(1);
-        let gif_frames = frames
-            .iter()
-            .take(TIMELAPSE_MAX_FRAMES)
-            .enumerate()
-            .map(|(i, raw)| {
-                let resized = if i == 0 {
-                    base.clone()
-                } else {
-                    let candidate = resize_for_timelapse(raw, TIMELAPSE_MAX_WIDTH);
-                    if candidate.dimensions() == (target_w, target_h) {
-                        candidate
-                    } else {
-                        image::imageops::resize(
-                            &candidate,
-                            target_w,
-                            target_h,
-                            FilterType::Triangle,
-                        )
-                    }
-                };
-                let delay_ms = if i == last_idx {
-                    frame_delay_ms.max(700)
-                } else {
-                    frame_delay_ms.max(40)
-                };
-                Frame::from_parts(resized, 0, 0, Delay::from_numer_denom_ms(delay_ms, 1))
-            });
+        let last_idx = frames.0.len() - 1;
+        let gif_frames = frames.0.into_iter().enumerate().map(|(i, image)| {
+            let delay_ms = if i == last_idx {
+                frame_delay_ms.max(700)
+            } else {
+                frame_delay_ms.max(40)
+            };
+            Frame::from_parts(image, 0, 0, Delay::from_numer_denom_ms(delay_ms, 1))
+        });
         encoder
             .encode_frames(gif_frames)
             .map_err(|e| format!("GIF encoding failed: {e}"))?;
@@ -316,100 +534,244 @@ impl Studio {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use image::Rgba;
-    use wipeink_core::execution::Execution;
+    use wipeink_core::{
+        execution::Execution,
+        external::{self, Mode, Swatch},
+    };
+
+    fn fixture() -> (CheckpointTarget, Canvas, Prepared) {
+        let target = CheckpointTarget {
+            origin: [-100, 0],
+            size: [900, 600],
+            dpi: 120,
+            hwnd: 123,
+            target_label: "Test window".into(),
+            editor_mode: "Tattoo".into(),
+            brush_slider: Some([[500, 250], [620, 250]]),
+            view_sig: Some(456),
+        };
+        let canvas = Canvas {
+            first: [-50, 100],
+            last: [50, 200],
+        };
+        let swatches = [
+            Swatch {
+                point: [500, 300],
+                color: [220, 40, 40],
+            },
+            Swatch {
+                point: [520, 300],
+                color: [40, 200, 80],
+            },
+        ];
+        let image = RgbaImage::from_fn(50, 50, |x, y| match (x, y) {
+            (10..=20, 10..=20) => Rgba([0; 4]),
+            (0..=23, _) => Rgba([220, 40, 40, 255]),
+            _ => Rgba([40, 200, 80, 255]),
+        });
+        let mut options = external::PrepareOptions::new(canvas, 2, &swatches, Mode::Artwork, 3);
+        options.brush_range = Some(BrushRange {
+            min_diameter_px: 2.0,
+            max_diameter_px: 24.0,
+        });
+        let prepared = external::prepare_with_options(Some(&image), &options).unwrap();
+        (target, canvas, prepared)
+    }
+
+    fn begin_fixture(path: &Path) -> CheckpointWriter {
+        let (target, canvas, prepared) = fixture();
+        PaintCheckpoint::begin_at(path, target, 123, "Test".into(), canvas, &prepared).unwrap()
+    }
 
     #[test]
     fn checkpoint_roundtrip_and_execution_resume_state() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("wipeink_checkpoint.json");
-        let strokes = vec![
-            SavedStroke {
-                start: [1, 2],
-                end: [10, 2],
-                radius: 0,
-                color: [220, 40, 40, 255],
-            },
-            SavedStroke {
-                start: [1, 4],
-                end: [10, 4],
-                radius: 1,
-                color: [40, 200, 80, 255],
-            },
-            SavedStroke {
-                start: [1, 6],
-                end: [10, 6],
-                radius: 1,
-                color: [40, 200, 80, 255],
-            },
-        ];
-        let cp = PaintCheckpoint {
-            version: 1,
-            artwork_sig: 0x1234_5678,
-            label: "Test Tattoo".into(),
-            cursor: 1,
-            total_strokes: 3,
-            elapsed_ms: 1450,
-            canvas_first: [100, 100],
-            canvas_last: [200, 200],
-            brush_diameter: 2,
-            brush_range: Some([2.0, 24.0]),
-            swatches: vec![
-                CheckpointSwatch {
-                    point: [500, 300],
-                    color: [220, 40, 40],
-                },
-                CheckpointSwatch {
-                    point: [520, 300],
-                    color: [40, 200, 80],
-                },
-            ],
-            mapping_size: [50, 50],
-            estimated_time_ms: 4200,
-            strokes,
-        };
-        assert!(cp.is_resumable());
-        assert_eq!(cp.progress_percent(), 33);
-        assert!(cp.save_to(&path));
-
-        let loaded = PaintCheckpoint::load_from(&path).expect("checkpoint should reload");
-        assert_eq!(loaded, cp);
-        let plan = loaded.to_plan().expect("plan should reconstruct");
-        assert_eq!(plan.strokes.len(), 3);
-        assert_eq!(plan.metrics.estimated_time, Duration::from_millis(4200));
-
-        let exec = Execution::from_checkpoint(plan, loaded.cursor, loaded.elapsed_ms);
+        let path = dir.path().join(CHECKPOINT_FILE);
+        let (target, canvas, prepared) = fixture();
+        let writer =
+            PaintCheckpoint::begin_at(&path, target.clone(), 123, "Test".into(), canvas, &prepared)
+                .unwrap();
+        writer.save_progress(1, 1450).unwrap();
+        let loaded = PaintCheckpoint::load_from(&path).unwrap().unwrap();
+        assert_eq!(loaded.target, target);
+        assert_eq!(loaded.plan.preview(), prepared.plan.preview());
+        assert_eq!(loaded.plan.strokes, prepared.plan.strokes);
+        assert_eq!(loaded.plan.preview().get_pixel(15, 15)[3], 0);
+        assert_eq!(loaded.plan.preview().get_pixel(35, 15)[3], 255);
+        assert_eq!(loaded.plan.metrics.painted_pixels, 2500 - 121);
+        let exec = Execution::from_checkpoint(loaded.plan, loaded.cursor, loaded.elapsed_ms);
         assert_eq!(exec.cursor(), 1);
-        assert_eq!(exec.total_strokes(), 3);
+        assert_eq!(exec.total_strokes(), prepared.plan.strokes.len());
         assert_eq!(exec.status().elapsed, Duration::from_millis(1450));
-
-        let mut completed = cp.clone();
-        completed.cursor = 3;
-        assert!(!completed.is_resumable());
     }
 
     #[test]
-    fn timelapse_gif_helper_resizes_caps_and_encodes_valid_gif() {
+    fn checkpoint_progress_reuses_immutable_plan_and_rejects_torn_pairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CHECKPOINT_FILE);
+        let writer = begin_fixture(&path);
+        let original = fs::read(&path).unwrap();
+        assert!(PaintCheckpoint::load_from(&path).is_err());
+        writer.save_progress(1, 100).unwrap();
+        let loaded = PaintCheckpoint::load_from(&path).unwrap().unwrap();
+        loaded.writer.save_progress(2, 220).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let progress = fs::read(&writer.progress_path).unwrap();
+        assert!(progress.len() < 128);
+        assert!(writer.save_progress(1, 230).is_err());
+        assert!(writer.save_progress(writer.total_strokes, 500).is_err());
+        let latest = PaintCheckpoint::load_from(&path).unwrap().unwrap();
+        assert_eq!((latest.cursor, latest.elapsed_ms), (2, 220));
+
+        // Even another run of the identical plan must not inherit the cursor.
+        let replacement = begin_fixture(&path);
+        replacement.save_progress(1, 80).unwrap();
+        assert!(loaded.writer.save_progress(3, 300).is_err());
+        fs::write(&writer.progress_path, progress).unwrap();
+        assert!(PaintCheckpoint::load_from(&path).is_err());
+    }
+
+    #[test]
+    fn checkpoint_rejects_missing_identity_and_misplaced_controls() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CHECKPOINT_FILE);
+        let (target, canvas, prepared) = fixture();
+        let save = |target| {
+            PaintCheckpoint::begin_at(&path, target, 123, "Test".into(), canvas, &prepared)
+        };
+        let writer = save(target.clone()).unwrap();
+        writer.save_progress(1, 100).unwrap();
+        for invalid in [
+            CheckpointTarget {
+                editor_mode: String::new(),
+                ..target.clone()
+            },
+            CheckpointTarget {
+                size: [0, 100],
+                ..target.clone()
+            },
+            CheckpointTarget {
+                brush_slider: Some([[0, 150], [620, 250]]),
+                ..target.clone()
+            },
+            CheckpointTarget {
+                size: [550, 600],
+                ..target.clone()
+            },
+        ] {
+            assert!(save(invalid).is_err());
+        }
+        let loaded = PaintCheckpoint::load_from(&path).unwrap().unwrap();
+        assert_eq!(loaded.target, target);
+        assert_eq!(loaded.cursor, 1);
+    }
+
+    #[test]
+    fn checkpoint_rejects_legacy_missing_oversized_and_corrupt_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CHECKPOINT_FILE);
+        assert!(PaintCheckpoint::load_from(&path).unwrap().is_none());
+        fs::write(&path, br#"{"version":1,"cursor":1,"total_strokes":2}"#).unwrap();
+        assert!(
+            PaintCheckpoint::load_from(&path)
+                .unwrap_err()
+                .contains("identity")
+        );
+        File::create(&path)
+            .unwrap()
+            .set_len(MAX_CHECKPOINT_BYTES + 1)
+            .unwrap();
+        assert!(PaintCheckpoint::load_from(&path).is_err());
+
+        let writer = begin_fixture(&path);
+        writer.save_progress(1, 10).unwrap();
+        let mut saved: SavedPlan<Vec<Stroke>> =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        saved.strokes[0].end = [u32::MAX, 0];
+        let invalid = serde_json::to_vec(&saved).unwrap();
+        fs::write(&path, &invalid).unwrap();
+        // Re-key the progress so the invalid coordinates must fail replay.
+        let invalid_writer = CheckpointWriter::new(&path, plan_id(&invalid), saved.strokes.len());
+        invalid_writer.write_progress(1, 10).unwrap();
+        assert!(
+            PaintCheckpoint::load_from(&path)
+                .unwrap_err()
+                .contains("stroke")
+        );
+        fs::remove_file(&path).unwrap();
+        assert!(PaintCheckpoint::load_from(&path).is_err());
+        let writer = begin_fixture(&path);
+        writer.write_progress(writer.total_strokes, 10).unwrap();
+        assert!(PaintCheckpoint::load_from(&path).is_err());
+        fs::write(&writer.progress_path, b"{").unwrap();
+        assert!(PaintCheckpoint::load_from(&path).is_err());
+        fs::remove_file(&writer.progress_path).unwrap();
+        assert!(PaintCheckpoint::load_from(&path).is_err());
+    }
+
+    #[test]
+    fn timelapse_bounds_landscape_portrait_and_thin_frames_at_capture() {
+        for (w, h, expected) in [
+            (960, 540, (480, 270)),
+            (270, 960, (135, 480)),
+            (1, 2000, (1, 480)),
+            (2000, 1, (480, 1)),
+            (75, 120, (75, 120)),
+        ] {
+            let mut frames = TimelapseFrames::default();
+            frames.push(RgbaImage::new(w, h)).unwrap();
+            assert_eq!(frames.0[0].dimensions(), expected);
+        }
+    }
+
+    #[test]
+    fn timelapse_gif_keeps_the_final_frame_and_hold_at_capacity() {
+        use image::{AnimationDecoder, codecs::gif::GifDecoder};
+
         let dir = tempfile::tempdir().unwrap();
         let gif_path = dir.path().join("timelapse.gif");
-        let frames: Vec<RgbaImage> = (0..4)
-            .map(|i| {
-                RgbaImage::from_fn(960, 540, |x, _| {
-                    if x < (i + 1) * 200 {
-                        Rgba([220, 90, 50, 255])
-                    } else {
-                        Rgba([30, 30, 35, 255])
-                    }
-                })
-            })
-            .collect();
+        let mut frames = TimelapseFrames::default();
+        for _ in 0..TIMELAPSE_MAX_FRAMES {
+            frames
+                .push(RgbaImage::from_pixel(8, 4, Rgba([20, 20, 20, 255])))
+                .unwrap();
+        }
+        let final_color = Rgba([225, 15, 50, 255]);
+        frames
+            .push(RgbaImage::from_pixel(16, 8, final_color))
+            .unwrap();
+        encode_timelapse_gif(frames, 120, &gif_path).unwrap();
+        let reader = std::io::BufReader::new(fs::File::open(gif_path).unwrap());
+        let decoded = GifDecoder::new(reader)
+            .unwrap()
+            .into_frames()
+            .collect_frames()
+            .unwrap();
+        assert_eq!(decoded.len(), TIMELAPSE_MAX_FRAMES);
+        assert_eq!(decoded[0].delay().numer_denom_ms(), (120, 1));
+        let last = decoded.last().unwrap();
+        assert_eq!(last.delay().numer_denom_ms(), (700, 1));
+        assert_eq!(last.buffer().dimensions(), (8, 4));
+        assert!(last.buffer().pixels().all(|pixel| *pixel == final_color));
+    }
 
-        let resized = resize_for_timelapse(&frames[0], TIMELAPSE_MAX_WIDTH);
-        assert_eq!(resized.dimensions(), (480, 270));
+    #[test]
+    fn timelapse_invalid_frames_or_output_do_not_publish_a_gif() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("empty.gif");
+        let mut frames = TimelapseFrames::default();
+        assert!(frames.push(RgbaImage::new(0, 4)).is_err());
+        assert!(encode_timelapse_gif(frames, 120, &path).is_err());
+        assert!(!path.exists());
 
-        encode_timelapse_gif(&frames, 120, &gif_path).expect("GIF should encode");
-        let bytes = fs::read(&gif_path).unwrap();
-        assert!(bytes.starts_with(b"GIF89a"));
+        fs::write(&path, b"existing file").unwrap();
+        let mut frames = TimelapseFrames::default();
+        frames.push(RgbaImage::new(4, 4)).unwrap();
+        assert!(encode_timelapse_gif(frames, 120, &path.join("out.gif")).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"existing file");
     }
 }

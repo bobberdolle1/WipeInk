@@ -1,32 +1,20 @@
 # Roadmap
 
-WipeInk's priority is a reliable standalone tattoo studio. This document describes intended outcomes and release gates, not shipped status or dates.
+See the [download table](../README.md#downloads) for published builds and the [changelog](../CHANGELOG.md) for changes by version. This is a review plan, not a release announcement.
 
-## Private review
+## 0.4.1 — regression checklist
 
-- Confirm the local workflow from original art import through processing, body placement, manual guidance, simulation, save/reopen, PNG export, and Tattoo Pack sharing. Review visible clipping and whether difficulty and progress labels make sense to a user.
-- Review synthetic vision against fixtures with known geometry and colors. Include difficult but supported layouts and verify the ambiguity or manual-correction path. Report the fixture family, platform, and actual measurements; do not infer game accuracy or add game screenshots.
-- Test local persistence boundaries: recovery and overwrites, reopening without the original source files, unsupported versions, large or damaged inputs, and sharing a pack that contains only the intended design.
-- Check the Windows x64 build and native launch, then verify the exact ZIP and its checksum, notices, SBOM, build metadata, and launch after extraction once license terms are approved. Document confirmed OS, architecture, scaling, and graphics caveats; do not extend results to untested environments.
+- Check single-view recovery with a matching plan and progress file, a changed target, damaged data and a legacy checkpoint. Compare the restored preview with the original planned strokes. Older checkpoints cannot resume.
+- Check that the selected sketch, flat composition and clipped mannequin view produce the intended painting source and PNG. Reopen a Tattoo Pack without the source files and review exactly what is shared.
+- Check timelapse memory use and frame selection with wide and tall inputs. Review the current-view ETA label, error messages and local diagnostic information.
+- Use [automated and manual checks](VERIFICATION.md) to distinguish verified behavior from assumptions. Record Windows version, scaling, monitor layout and any limitations.
 
-## Before public distribution
+## Before distributing another build
 
-- Owners approve license terms for WipeInk code and original assets, confirm contributor and dependency provenance, and approve notices. For a simple permissive code release, **MIT is a recommendation**, not a license grant or permission to redistribute any third-party material.
-- Complete a more thorough review of the WipeInk name; the [initial query](RESEARCH.md#name-review) is not clearance. Use only original branding and reviewed examples. Set up a private reporting channel and verify it is reachable before directing users to it.
-- Maintain clear release notes and SHA-256 checksums for every public Windows portable release.
+WipeInk includes Windows capture and external mouse input. [Facepunch ToS §3.1(v)](RESEARCH.md#policy-boundary) restricts creating, using and distributing automation. Resolve authorization questions with Facepunch before distributing or promoting Rust automation. The [MIT license](../LICENSE) is not authorization from Facepunch.
+
+Check artifact provenance, license notices, the SPDX inventory, checksums and startup from a fresh ZIP extraction. Keep the stable and pre-release channels distinct and document upgrade limits. Do not infer platform support, game compatibility or anti-cheat safety from a build or launch.
 
 ## After feedback
 
-Prioritize shortcuts and accessibility, clearer clipping and palette feedback, confidence and manual correction in synthetic vision, project portability, and stability across desktop and monitor layouts. Consider an installer or more supported platforms only when there is a concrete benefit and a way to test each one.
-
-## Possible future creative studios
-
-- **Canvas Studio:** review sign, painting, and frame workflows; reuse artwork, palette, and surface-planning components where they fit.
-- **Music Studio:** consider local MIDI management and arranging after evaluating supported game interfaces and permissions.
-- **Community Hub:** consider opt-in sharing once there is a clear moderation, licensing, and privacy model.
-
-None of these is part of the Tattoo Studio release. Do not add a plugin system or empty UI for them.
-
-## Out of scope
-
-No game-input dispatch, automation script export, game hooks, anti-cheat interaction, or game screenshot dataset, training, or evaluation. No automatic artwork transfer, exact body mesh or palette claims, or game compatibility promises. Any future discussion of a Facepunch-supported integration or game-derived material would need a new review, the appropriate written authorization, and independently documented evidence. It is not on the standalone release path.
+Prioritize reproducible issues with editing, recovery, file portability, accessibility and display scaling. Use original artwork and synthetic fixtures. Do not collect game screenshots or add hooks, anti-cheat bypasses or input-script export.

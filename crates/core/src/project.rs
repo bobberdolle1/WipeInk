@@ -36,11 +36,22 @@ pub const MAX_MASK_STROKES: usize = 32_768;
 pub const MAX_PALETTE_COLORS: usize = 256;
 pub const MAX_NAME_BYTES: usize = 512;
 
+/// Artwork used for painting, planning and image export.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub enum Source {
+    #[default]
+    Selected,
+    Flat,
+    Mannequin,
+}
+
 #[derive(Clone, Debug)]
 pub struct Project {
     pub title: String,
     pub assets: Vec<Asset>,
     pub layers: Vec<Layer>,
+    pub selected: usize,
+    pub source: Source,
     pub view: View,
     pub palette: Palette,
     pub quality: Quality,
@@ -54,6 +65,8 @@ impl Default for Project {
             title: "Untitled design".to_owned(),
             assets: Vec::new(),
             layers: Vec::new(),
+            selected: 0,
+            source: Source::default(),
             view: View::default(),
             palette: Palette::default(),
             quality: Quality::default(),
@@ -157,6 +170,10 @@ struct Manifest<'a> {
     title: Cow<'a, str>,
     assets: Vec<Cow<'a, str>>,
     layers: Cow<'a, [Layer]>,
+    #[serde(default)]
+    selected: usize,
+    #[serde(default)]
+    source: Source,
     view: View,
     palette: Cow<'a, Palette>,
     quality: Quality,
@@ -174,6 +191,8 @@ impl<'a> From<&'a Project> for Manifest<'a> {
                 .map(|asset| Cow::Borrowed(asset.name.as_str()))
                 .collect(),
             layers: Cow::Borrowed(&project.layers),
+            selected: project.selected,
+            source: project.source,
             view: project.view,
             palette: Cow::Borrowed(&project.palette),
             quality: project.quality,
@@ -190,6 +209,9 @@ impl Manifest<'_> {
         }
         if self.layers.len() > MAX_LAYERS {
             return Err(ProjectError::Limit("more than 256 layers"));
+        }
+        if self.selected > self.layers.len().saturating_sub(1) {
+            return Err(ProjectError::Invalid("selected layer does not exist"));
         }
         if self.title.len() > MAX_NAME_BYTES
             || self.palette.name.len() > MAX_NAME_BYTES
@@ -318,6 +340,8 @@ fn read_file(path: &Path, magic: [u8; 8]) -> Result<Project, ProjectError> {
         title: manifest.title.into_owned(),
         assets,
         layers: manifest.layers.into_owned(),
+        selected: manifest.selected,
+        source: manifest.source,
         view: manifest.view,
         palette: manifest.palette.into_owned(),
         quality: manifest.quality,
@@ -673,6 +697,8 @@ mod tests {
                     placement: Placement::default(),
                 },
             ],
+            selected: 1,
+            source: Source::Flat,
             view: View::Left,
             palette: Palette {
                 name: "Contrast".to_owned(),
@@ -713,12 +739,28 @@ mod tests {
                 assert_eq!(saved.image, original.image);
             }
             assert_eq!(reopened.layers, design.layers);
+            assert_eq!(reopened.selected, design.selected);
+            assert_eq!(reopened.source, design.source);
             assert_eq!(reopened.view, design.view);
             assert_eq!(reopened.palette, design.palette);
             assert_eq!(reopened.quality, design.quality);
             assert_eq!(reopened.custom_radius, design.custom_radius);
             assert_eq!(reopened.dither, design.dither);
         }
+    }
+
+    #[test]
+    fn legacy_manifest_defaults_to_first_sketch_and_rejects_missing_selection() {
+        let design = example();
+        let mut metadata = serde_json::to_value(Manifest::from(&design)).unwrap();
+        let fields = metadata.as_object_mut().unwrap();
+        fields.remove("source");
+        fields.remove("selected");
+        let mut legacy: Manifest<'_> = serde_json::from_value(metadata).unwrap();
+        assert_eq!(legacy.source, Source::Selected);
+        assert_eq!(legacy.selected, 0);
+        legacy.selected = legacy.layers.len();
+        assert!(matches!(legacy.validate(), Err(ProjectError::Invalid(_))));
     }
 
     #[test]

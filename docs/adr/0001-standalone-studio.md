@@ -1,12 +1,12 @@
 # ADR 0001: Keep WipeInk a standalone tattoo studio
 
-**Status:** Accepted
+**Status:** Superseded. This records the original local-only design, not the current Windows application. Since 0.2.0 the app can capture other windows and dispatch pointer input. The [current compatibility notes](../COMPATIBILITY.md) describe that behavior and its policy risks. A change in the software is not evidence of authorization.
 
 ## Context
 
 Tattoo art can be prepared, previewed, and shared without a game connection. The reference prototype sent global pointer input and had no verified compatibility or permission. Software that interacts with or affects Facepunch Services raises a separate policy question under [Facepunch ToS §3.1(v)](https://facepunch.com/legal/tos), even when it uses ordinary input rather than process hooks. See the [research notes](../RESEARCH.md).
 
-## Decision
+## Original decision (historical)
 
 WipeInk works on local art and its own canvases. It does not discover or control game windows, send pointer or keyboard events to other applications, read or modify game memory or files, automate a game client, or interact with anti-cheat. It does not export a script, macro, or desktop-input sequence. Studio interactions are confined to its own UI, and outputs are for people to inspect or reuse as ordinary local documents and images.
 

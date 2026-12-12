@@ -5,6 +5,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use wipeink_core::project::Source;
 
 const STUDIO_PREFS_FILE: &str = "wipeink_studio_prefs.json";
 
@@ -56,7 +57,22 @@ pub(crate) const fn tr(lang: Lang, ru: &'static str, en: &'static str) -> &'stat
 #[serde(default)]
 pub(crate) struct StudioPrefs {
     pub lang: Lang,
-    pub use_mannequin_layout: bool,
+    #[serde(alias = "use_mannequin_layout", deserialize_with = "read_source")]
+    pub source: Source,
+}
+
+fn read_source<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Source, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Preference {
+        Source(Source),
+        Legacy(bool),
+    }
+    Ok(match Preference::deserialize(input)? {
+        Preference::Source(source) => source,
+        Preference::Legacy(true) => Source::Mannequin,
+        Preference::Legacy(false) => Source::Selected,
+    })
 }
 
 impl StudioPrefs {
@@ -98,4 +114,21 @@ impl StudioPrefs {
 
 fn prefs_path() -> Option<PathBuf> {
     super::session::app_data_dir().map(|dir| dir.join(STUDIO_PREFS_FILE))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_mannequin_preference_keeps_its_meaning() {
+        for (old, expected) in [(true, Source::Mannequin), (false, Source::Selected)] {
+            let prefs: StudioPrefs = serde_json::from_value(serde_json::json!({
+                "lang": "En",
+                "use_mannequin_layout": old,
+            }))
+            .unwrap();
+            assert_eq!(prefs.source, expected);
+        }
+    }
 }
