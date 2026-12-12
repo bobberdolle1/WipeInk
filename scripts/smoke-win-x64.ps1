@@ -49,10 +49,16 @@ try {
     [void] (New-Item -ItemType Directory -Path $env:LOCALAPPDATA, $env:APPDATA)
     # Do not let an SDK, Cargo, or a previous install on PATH mask missing DLLs.
     $previousPath = $env:PATH
+    $previousDataDirectory = $env:WIPEINK_DATA_DIR
     try {
+        # Force the normal app-data lookup inside this test's temporary profile.
+        $env:WIPEINK_DATA_DIR = $null
         $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
         $process = Start-Process -FilePath $exe -WorkingDirectory $unpacked -PassThru
-    } finally { $env:PATH = $previousPath }
+    } finally {
+        $env:PATH = $previousPath
+        $env:WIPEINK_DATA_DIR = $previousDataDirectory
+    }
     $timer = [Diagnostics.Stopwatch]::StartNew()
     do {
         $process.Refresh()
