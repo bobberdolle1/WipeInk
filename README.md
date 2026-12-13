@@ -16,6 +16,7 @@ Free open-source RU/EN studio on Windows x64 for Rust tattoos, wooden and metal 
 
 <p align="center">
   <a href="#downloads">Downloads / Скачать</a> ·
+  <a href="https://github.com/bobberdolle1/WipeInk/releases/download/v0.7.1/WipeInk-0.7.1-demo.mp4">Video Demo / Видео (35s)</a> ·
   <a href="#screenshots">Screenshots / Скриншоты</a> ·
   <a href="#community-catalog">Community / Каталог</a> ·
   <a href="#english">English</a> ·
@@ -44,7 +45,7 @@ Free open-source RU/EN studio on Windows x64 for Rust tattoos, wooden and metal 
 | **Mannequin Kits & Design Library** | **Editor Live Symmetry & Layer Controls** |
 | ![WipeInk 0.7.0 Design Library and Kits](assets/library-kits-070.png) | ![WipeInk Editor Live Symmetry](assets/symmetry-050.png) |
 
-Older captures and video demo (`v0.4.2` / `v0.5.0`): [Sign Paint](assets/sign-050.png) · [Tattoo Paint](assets/tattoo-050.png) · [v0.4.2 Video Demo (48s)](https://github.com/bobberdolle1/WipeInk/releases/download/v0.4.2/WipeInk-0.4.2-demo.mp4)
+Video demo and in-game captures: [Video Demo (35s, 1080p60)](https://github.com/bobberdolle1/WipeInk/releases/download/v0.7.1/WipeInk-0.7.1-demo.mp4) · [Sign Paint](assets/sign-050.png) · [Tattoo Paint](assets/tattoo-050.png) · [v0.4.2 Demo](https://github.com/bobberdolle1/WipeInk/releases/download/v0.4.2/WipeInk-0.4.2-demo.mp4)
 
 ## Community Catalog
 
