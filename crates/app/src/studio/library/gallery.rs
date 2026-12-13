@@ -2,22 +2,27 @@ use eframe::egui::{self, Color32, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
 use image::RgbaImage;
 use wipeink_core::art;
 
-use super::{Category, Design, KITS, Lang, Preset, PresetKit, Studio, store, tr};
+use super::{
+    Category, Design, KITS, Lang, Preset, PresetKit, Studio, community::custom_catalog_snippet,
+    store, tr,
+};
 use crate::{
     studio::Replace,
     widgets::{self, ACCENT, BASE, Icon, MUTED, WARN},
 };
 
-const PAPER: Color32 = Color32::from_rgb(222, 215, 201);
+pub(super) const PAPER: Color32 = Color32::from_rgb(222, 215, 201);
 
 enum Action {
     Preview(Design),
     Favorite(Design),
     Use(Design),
+    ExportPack(usize),
+    CopySnippet(usize),
     Close,
 }
 
-fn cached_thumbnail(
+pub(super) fn cached_thumbnail(
     ctx: &egui::Context,
     key: &str,
     load: impl FnOnce() -> Option<RgbaImage>,
@@ -31,7 +36,12 @@ fn cached_thumbnail(
     texture
 }
 
-fn paint_image(ui: &Ui, frame: Rect, texture: &egui::TextureHandle, background: Color32) {
+pub(super) fn paint_image(
+    ui: &Ui,
+    frame: Rect,
+    texture: &egui::TextureHandle,
+    background: Color32,
+) {
     let painter = ui.painter_at(frame);
     painter.rect_filled(frame, 9, background);
     let native = texture.resolution_vec2();
@@ -244,10 +254,10 @@ impl Studio {
             if library.refresh {
                 library.results();
             }
-            let found_count = if library.category == Category::Kits {
-                matching_kits(&library.query).len()
-            } else {
-                library.results.len()
+            let found_count = match library.category {
+                Category::Kits => matching_kits(&library.query).len(),
+                Category::Community => library.community.matching_count(&library.query),
+                _ => library.results.len(),
             };
             ui.small(
                 RichText::new(format!("{}: {}", tr(lang, "Найдено", "Found"), found_count))
@@ -365,6 +375,32 @@ impl Studio {
                     action = Some(toggle);
                 }
             });
+            if let Design::Custom(index) = design {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .small_button(tr(lang, "Экспорт пака", "Export pack"))
+                        .on_hover_text(tr(
+                            lang,
+                            "Сохранить дизайн как файл .wipeinkpack для публикации",
+                            "Save design as a .wipeinkpack file to share",
+                        ))
+                        .clicked()
+                    {
+                        action = Some(Action::ExportPack(index));
+                    }
+                    if ui
+                        .small_button(tr(lang, "Копировать JSON", "Copy JSON"))
+                        .on_hover_text(tr(
+                            lang,
+                            "Скопировать JSON-фрагмент для community/catalog.json",
+                            "Copy catalog JSON snippet for community/catalog.json",
+                        ))
+                        .clicked()
+                    {
+                        action = Some(Action::CopySnippet(index));
+                    }
+                });
+            }
         });
         action
     }
@@ -448,6 +484,30 @@ impl Studio {
                 if let Some(toggle) = star(ui, design, self.favorite(design), lang) {
                     action = Some(toggle);
                 }
+                if let Design::Custom(index) = design {
+                    if ui
+                        .button(tr(lang, "Экспорт пака", "Export pack"))
+                        .on_hover_text(tr(
+                            lang,
+                            "Сохранить дизайн как файл .wipeinkpack для публикации",
+                            "Save design as a .wipeinkpack file to share",
+                        ))
+                        .clicked()
+                    {
+                        action = Some(Action::ExportPack(index));
+                    }
+                    if ui
+                        .button(tr(lang, "Копировать JSON", "Copy JSON"))
+                        .on_hover_text(tr(
+                            lang,
+                            "Скопировать JSON-фрагмент для community/catalog.json",
+                            "Copy catalog JSON snippet for community/catalog.json",
+                        ))
+                        .clicked()
+                    {
+                        action = Some(Action::CopySnippet(index));
+                    }
+                }
                 ui.checkbox(&mut dark, tr(lang, "Тёмный фон", "Dark background"))
                     .on_hover_text(tr(
                         lang,
@@ -495,6 +555,11 @@ impl Studio {
             ui.add_space(4.0);
         }
         self.show_camo_studio(ui);
+
+        if self.library.category == Category::Community {
+            self.show_community_catalog(ui);
+            return;
+        }
 
         if self.library.category == Category::Kits {
             let kits = matching_kits(&self.library.query);
@@ -592,6 +657,18 @@ impl Studio {
                     ));
                 }
                 self.library.refresh = true;
+            }
+            Action::ExportPack(index) => {
+                self.export_custom_pack(index);
+            }
+            Action::CopySnippet(index) => {
+                let snippet = custom_catalog_snippet(&self.library.store.items.custom[index].title);
+                ui.ctx().copy_text(snippet);
+                self.tell(tr(
+                    lang,
+                    "JSON для каталога скопирован в буфер обмена.",
+                    "Catalog JSON snippet copied to clipboard.",
+                ));
             }
             Action::Use(_) | Action::Close => {
                 self.library.preview = None;

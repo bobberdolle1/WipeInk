@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 256">
+  <rect x="0" y="0" width="512" height="256" rx="18" fill="#23252A"/>
+  <rect x="14" y="14" width="484" height="228" rx="12" fill="none" stroke="#E09432" stroke-width="10"/>
+  <g stroke="#181A1E" stroke-width="6" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M46,92 L152,92 L162,126 L162,192 L36,192 L36,126 Z" fill="#C97629"/>
+    <path d="M46,92 L152,92 L158,124 L40,124 Z" fill="#E39D42"/>
+    <rect x="83" y="114" width="32" height="30" rx="4" fill="#E8D27A"/>
+    <rect x="93" y="124" width="12" height="14" fill="#23252A"/>
+  </g>
+  <g fill="#F4EDE2" stroke="#181A1E" stroke-width="5" stroke-linejoin="round">
+    <path d="M188,76 L212,76 L212,162 L248,162 L248,188 L188,188 Z"/>
+    <path d="M262,76 L322,76 L322,188 L262,188 Z M284,102 L284,162 L300,162 L300,102 Z" fill-rule="evenodd"/>
+    <path d="M336,76 L396,76 L396,188 L336,188 Z M358,102 L358,162 L374,162 L374,102 Z" fill-rule="evenodd"/>
+    <polygon points="410,76 476,76 476,102 455,102 455,188 431,188 431,102 410,102"/>
+  </g>
+</svg>

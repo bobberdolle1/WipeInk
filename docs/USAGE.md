@@ -4,7 +4,12 @@
 
 ## English
 
-**Version:** [Download v0.5.0 for Windows x64](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.5.0).
+**Version:** [Download v0.7.0 for Windows x64](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.7.0).
+
+### 0.7.0: Community Catalog & Pack Sharing
+
+- **Community Catalog:** Open **Library → Community** to browse starter designs or click **Refresh from GitHub** to fetch the latest community catalog from `community/catalog.json`. Filter by `Tattoos`, `Sleeves`, `Signs`, `Camo`, `Logos`, or `Packs`, and click **Install to Custom** to save any entry into your local **Custom** library.
+- **Share Your Designs:** In **Library → Custom** (or any custom design preview), click **Export pack** to save a `.wipeinkpack` file and **Copy JSON** to copy a pre-formatted `community/catalog.json` entry snippet, then submit a Pull Request following `community/README.md`.
 
 ### 0.6.0: All-Biome Rust Camo, Live Symmetry & Auto T-Pose
 
@@ -55,7 +60,12 @@ In **Settings**, review local diagnostics before sharing. Include the release ta
 
 ## Русский
 
-**Версия:** [Скачать v0.5.0 для Windows x64](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.5.0).
+**Версия:** [Скачать v0.7.0 для Windows x64](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.7.0).
+
+### 0.7.0: Каталог сообщества и обмен наборами
+
+- **Каталог сообщества:** Откройте **Библиотека → Сообщество**, чтобы просмотреть стартовую подборку дизайнов или нажать **Обновить с GitHub** и загрузить свежий `community/catalog.json`. Фильтруйте работы по категориям и нажимайте **Установить в «Мои»** для сохранения дизайна в локальную коллекцию.
+- **Публикация своих дизайнов:** На карточке или превью дизайна в **Мои дизайны** доступны кнопки **Экспорт пака** (сохранение `.wipeinkpack`) и **Копировать JSON** (готовый фрагмент для `community/catalog.json`), а инструкция по оформлению Pull Request находится в `community/README.md`.
 
 ### 0.6.0: Единый камуфляж Rust, синхронная симметрия и авто Т-поза
 

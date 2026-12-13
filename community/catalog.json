@@ -1,0 +1,101 @@
+{
+  "version": 1,
+  "items": [
+    {
+      "id": "sign-loot-room",
+      "title_ru": "Табличка «Лут»",
+      "title_en": "Loot Room Sign",
+      "description_ru": "Яркая оранжевая вывеска с сундуком для лутовой комнаты.",
+      "description_en": "Bold amber chest sign for base loot rooms.",
+      "author": "WipeInk Community",
+      "category": "signs",
+      "tags": ["sign", "loot", "base"],
+      "format": "svg",
+      "path": "designs/sign-loot-room.svg"
+    },
+    {
+      "id": "sign-shop-open",
+      "title_ru": "Вывеска магазина",
+      "title_en": "Shop Open Sign",
+      "description_ru": "Неоновая зелёная табличка для торговых автоматов.",
+      "description_en": "Emerald vending machine shopfront sign.",
+      "author": "WipeInk Community",
+      "category": "signs",
+      "tags": ["sign", "shop", "vending"],
+      "format": "svg",
+      "path": "designs/sign-shop-open.svg"
+    },
+    {
+      "id": "sign-danger-turret",
+      "title_ru": "Осторожно: турель",
+      "title_en": "Auto-Turret Warning",
+      "description_ru": "Предупреждающий жёлто-чёрный знак зоны авто-турелей.",
+      "description_en": "High-contrast triangle warning sign for auto-turret zones.",
+      "author": "WipeInk Community",
+      "category": "signs",
+      "tags": ["sign", "turret", "warning"],
+      "format": "svg",
+      "path": "designs/sign-danger-turret.svg"
+    },
+    {
+      "id": "tattoo-biomech-heart",
+      "title_ru": "Кибер-сердце",
+      "title_en": "Biomech Heart",
+      "description_ru": "Алое сердце в стальной броне с линией пульса.",
+      "description_en": "Crimson heart fused with cyber armor and pulse line.",
+      "author": "WipeInk Community",
+      "category": "tattoos",
+      "tags": ["tattoo", "chest", "biomech"],
+      "format": "svg",
+      "path": "designs/tattoo-biomech-heart.svg"
+    },
+    {
+      "id": "tattoo-rust-ak-crest",
+      "title_ru": "Герб рейдера",
+      "title_en": "Raider Crest",
+      "description_ru": "Щит с силуэтом штурмовой винтовки и короной.",
+      "description_en": "Steel-and-rust shield emblem with rifle silhouette.",
+      "author": "WipeInk Community",
+      "category": "tattoos",
+      "tags": ["tattoo", "crest", "raid"],
+      "format": "svg",
+      "path": "designs/tattoo-rust-AK-crest.svg"
+    },
+    {
+      "id": "sleeve-lightning-storm",
+      "title_ru": "Рукав «Гроза»",
+      "title_en": "Lightning Storm Sleeve",
+      "description_ru": "Штормовые облака и яркая голубая молния по всей руке.",
+      "description_en": "Storm clouds sliced by electric cyan lightning.",
+      "author": "WipeInk Community",
+      "category": "sleeves",
+      "tags": ["sleeve", "lightning", "arm"],
+      "format": "svg",
+      "path": "designs/sleeve-lightning-storm.svg"
+    },
+    {
+      "id": "camo-arctic-slate",
+      "title_ru": "Арктический сланец",
+      "title_en": "Arctic Slate Camo",
+      "description_ru": "Светло-серый и графитовый осколочный камуфляж для зимнего биома.",
+      "description_en": "Snow-white and slate angular camo for winter terrain.",
+      "author": "WipeInk Community",
+      "category": "camo",
+      "tags": ["camo", "snow", "winter"],
+      "format": "svg",
+      "path": "designs/camo-arctic-slate.svg"
+    },
+    {
+      "id": "logo-clan-wolfpack",
+      "title_ru": "Клан «Волчья стая»",
+      "title_en": "Wolfpack Clan Emblem",
+      "description_ru": "Эмблема с геометрическим волком в тёмно-стальной палитре.",
+      "description_en": "Geometric wolf clan emblem with fiery orange eyes.",
+      "author": "WipeInk Community",
+      "category": "logos",
+      "tags": ["logo", "clan", "wolf"],
+      "format": "svg",
+      "path": "designs/logo-clan-wolfpack.svg"
+    }
+  ]
+}

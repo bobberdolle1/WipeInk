@@ -1,4 +1,5 @@
 mod camo_studio;
+mod community;
 mod gallery;
 mod store;
 
@@ -16,6 +17,7 @@ use super::{
     i18n::{Lang, tr},
 };
 use camo_studio::CamoStudio;
+use community::CommunityCatalog;
 use store::Store;
 
 type Text = (&'static str, &'static str);
@@ -24,6 +26,7 @@ type Text = (&'static str, &'static str);
 pub(super) enum Category {
     #[default]
     All,
+    Community,
     Tattoos,
     Sleeves,
     Kits,
@@ -37,8 +40,9 @@ pub(super) enum Category {
 }
 
 impl Category {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::All,
+        Self::Community,
         Self::Tattoos,
         Self::Sleeves,
         Self::Kits,
@@ -54,6 +58,7 @@ impl Category {
     fn label(self, lang: Lang) -> &'static str {
         match self {
             Self::All => tr(lang, "Все", "All"),
+            Self::Community => tr(lang, "Сообщество", "Community"),
             Self::Tattoos => tr(lang, "Татуировки", "Tattoos"),
             Self::Sleeves => tr(lang, "Рукава", "Sleeves"),
             Self::Kits => tr(lang, "Комплекты", "Kits"),
@@ -944,6 +949,7 @@ pub(super) struct Library {
     dark_preview: bool,
     pending: Option<store::Job>,
     camo: CamoStudio,
+    community: CommunityCatalog,
 }
 
 impl Default for Library {
@@ -965,6 +971,7 @@ impl Library {
             dark_preview: false,
             pending: None,
             camo: CamoStudio::default(),
+            community: CommunityCatalog::default(),
         }
     }
 

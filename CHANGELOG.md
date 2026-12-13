@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.0 (Community Update)
+
+- **Community Catalog in Library:** Added the **Community** tab in **Library** with a bundled starter pack of 8 SVG designs (signs, tattoos, sleeves, Arctic Slate camo, Wolfpack clan emblem), category filters (`All`, `Tattoos`, `Sleeves`, `Signs`, `Camo`, `Logos`, `Packs`), search support, and optional one-click **Refresh from GitHub** (`community/catalog.json`).
+- **One-Click Install to Custom:** Installing any community design downloads or loads its validated asset (`.svg`, raster image, or `.wipeinkpack`) directly into your local **Custom** library without touching the active project until you open it.
+- **Pack Sharing & Contribution Tools:** Added **Export pack** (`.wipeinkpack`) and **Copy JSON** (`community/catalog.json` entry snippet) actions directly on **Custom** cards and large previews, plus `community/README.md` with step-by-step Pull Request instructions.
+- **Strict Network & Path Safety:** Catalog refreshes and downloads connect strictly to `raw.githubusercontent.com/bobberdolle1/WipeInk/main/community/` over TLS via WinHTTP with redirects/cookies/auth disabled, path traversal checks, and file-size bounds.
+
 ## 0.6.0 (Body Customization, Universal Rust Camo & Auto T-Pose)
 
 - **Universal All-Biome Rust Camo:** Added `Rust Disruptive` pattern (`camo_rust_disruptive`) and `All-Biome Rust` palette matched directly to Rust's 32-swatch Tattoo Chair tones (`#222226`, `#1C492A`, `#6A6E70`, `#C08A4F`), plus a handcrafted `Rust All-Biome Camo` SVG preset and `All-Biome Ghost` full-body kit.

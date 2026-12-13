@@ -55,6 +55,47 @@ enum Error {
     InvalidResponse,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::studio) enum FetchError {
+    InvalidPath,
+    Network,
+    Http(u32),
+    TooLarge,
+}
+
+pub(in crate::studio) fn valid_community_rel_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.len() > 128
+        || path.starts_with('/')
+        || path.contains("..")
+        || !path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+    {
+        return false;
+    }
+    path == "catalog.json" || (path.starts_with("designs/") && path.len() > "designs/".len())
+}
+
+#[cfg(windows)]
+pub(in crate::studio) fn fetch_community_file(
+    relative_path: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, FetchError> {
+    winhttp::fetch_community(relative_path, max_bytes)
+}
+
+#[cfg(not(windows))]
+pub(in crate::studio) fn fetch_community_file(
+    relative_path: &str,
+    _max_bytes: usize,
+) -> Result<Vec<u8>, FetchError> {
+    if !valid_community_rel_path(relative_path) {
+        return Err(FetchError::InvalidPath);
+    }
+    Err(FetchError::Network)
+}
+
 #[derive(Default)]
 pub(super) struct Updates {
     #[cfg(windows)]
@@ -229,6 +270,25 @@ mod tests {
             r#"{"message":"rate limited"}"#,
         ] {
             assert_eq!(release_version(body.as_bytes()), None);
+        }
+    }
+
+    #[test]
+    fn community_relative_path_rejects_traversal_and_external_urls() {
+        assert!(valid_community_rel_path("catalog.json"));
+        assert!(valid_community_rel_path("designs/sign-loot-room.svg"));
+        assert!(valid_community_rel_path("designs/sub/my_pack.wipeinkpack"));
+        for bad in [
+            "",
+            "/catalog.json",
+            "designs/../secret.txt",
+            "https://evil.example/foo.svg",
+            "designs/",
+            "other/file.svg",
+            "designs/bad\\slash.svg",
+            "designs/bad?query=1",
+        ] {
+            assert!(!valid_community_rel_path(bad), "should reject {bad:?}");
         }
     }
 }

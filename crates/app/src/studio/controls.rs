@@ -1,5 +1,5 @@
 mod bindings;
-mod update;
+pub(in crate::studio) mod update;
 
 use std::{
     fs::{self, File},

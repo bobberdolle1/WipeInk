@@ -209,6 +209,35 @@ pub(super) struct Job(mpsc::Receiver<io::Result<Prepared>>);
 enum Input {
     Save(Project, Option<Arc<RgbaImage>>),
     Import(PathBuf),
+    ImportBytes {
+        title: String,
+        bytes: Vec<u8>,
+        is_pack: bool,
+    },
+}
+
+fn import_bytes_project(title: String, bytes: &[u8], is_pack: bool) -> io::Result<Project> {
+    if is_pack {
+        let mut tmp = tempfile::NamedTempFile::new()?;
+        tmp.write_all(bytes)?;
+        tmp.as_file().sync_all()?;
+        return project::pack_load(tmp.path()).map_err(io::Error::other);
+    }
+    let image = art::decode(bytes).map_err(io::Error::other)?;
+    let title = if title.trim().is_empty() {
+        "Community design".to_owned()
+    } else {
+        title
+    };
+    Ok(Project {
+        assets: vec![Asset {
+            name: title.clone(),
+            image: Arc::new(image),
+        }],
+        title,
+        layers: vec![Layer::default()],
+        ..Project::default()
+    })
 }
 
 fn import(path: &Path) -> io::Result<Project> {
@@ -245,6 +274,11 @@ pub(super) fn thumbnail(image: &RgbaImage, side: u32) -> RgbaImage {
 fn prepare(root: &Path, input: Input) -> io::Result<Prepared> {
     let (project, rendered) = match input {
         Input::Import(path) => (import(&path)?, None),
+        Input::ImportBytes {
+            title,
+            bytes,
+            is_pack,
+        } => (import_bytes_project(title, &bytes, is_pack)?, None),
         Input::Save(project, preview) => (project, preview),
     };
     if project.layers.is_empty() {
@@ -351,6 +385,50 @@ impl Studio {
             .pick_file()
         {
             self.start_library_job(Input::Import(path));
+        }
+    }
+
+    pub(super) fn import_design_bytes(&mut self, title: String, bytes: Vec<u8>, is_pack: bool) {
+        self.start_library_job(Input::ImportBytes {
+            title,
+            bytes,
+            is_pack,
+        });
+    }
+
+    pub(super) fn export_custom_pack(&mut self, index: usize) {
+        let lang = self.prefs.lang;
+        let Ok(src) = self.library.store.pack_path(index) else {
+            self.fail(tr(lang, "Пак дизайна не найден.", "Design pack not found."));
+            return;
+        };
+        let suggested = format!(
+            "{}.wipeinkpack",
+            self.library.store.items.custom[index].title
+        );
+        if let Some(dest) = self
+            .dialog
+            .clone()
+            .set_title(tr(lang, "Экспорт пака .wipeinkpack", "Export .wipeinkpack"))
+            .set_file_name(&suggested)
+            .add_filter("WipeInk Pack", &["wipeinkpack"])
+            .save_file()
+        {
+            match fs::copy(&src, &dest) {
+                Ok(_) => self.tell(tr(
+                    lang,
+                    "Пак экспортирован для обмена.",
+                    "Pack exported for sharing.",
+                )),
+                Err(error) => self.fail(format!(
+                    "{}: {error}",
+                    tr(
+                        lang,
+                        "Не удалось экспортировать пак",
+                        "Could not export pack"
+                    )
+                )),
+            }
         }
     }
 
