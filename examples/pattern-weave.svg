@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 240 240">
+  <rect width="240" height="240" fill="#171f2b"/>
+  <g fill="none" stroke-linejoin="round">
+    <path stroke="#c56b42" stroke-width="26" d="M-30 30 30-30M-30 150 150-30M-30 270 270-30M90 270 270 90M210 270 270 210"/>
+    <path stroke="#f2ae64" stroke-width="5" d="M-30 30 30-30M-30 150 150-30M-30 270 270-30M90 270 270 90M210 270 270 210"/>
+    <path stroke="#171f2b" stroke-width="41" d="M-30 210 30 270M-30 90 150 270M-30-30 270 270M90-30 270 150M210-30 270 30"/>
+    <path stroke="#95bbb4" stroke-width="26" d="M-30 210 30 270M-30 90 150 270M-30-30 270 270M90-30 270 150M210-30 270 30"/>
+    <path stroke="#3b777c" stroke-width="5" d="M-30 210 30 270M-30 90 150 270M-30-30 270 270M90-30 270 150M210-30 270 30"/>
+    <path stroke="#171f2b" stroke-width="41" d="M90 30l60-60M-30 150l60-60M210 150l60-60M90 270l60-60"/>
+    <path stroke="#c56b42" stroke-width="26" d="M90 30l60-60M-30 150l60-60M210 150l60-60M90 270l60-60"/>
+    <path stroke="#f2ae64" stroke-width="5" d="M90 30l60-60M-30 150l60-60M210 150l60-60M90 270l60-60"/>
+  </g>
+</svg>

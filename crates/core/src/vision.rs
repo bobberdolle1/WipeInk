@@ -4,6 +4,8 @@
 //! textured, perspective-warped, or incomplete grids may require manual sampling.
 //! No application-specific semantics, live capture, or image registration are assumed.
 
+pub mod marks;
+
 use std::collections::VecDeque;
 use std::path::Path;
 
@@ -111,7 +113,11 @@ pub struct EditorLayoutDetection {
     pub sign_canvas: Option<PixelRect>,
     pub bucket_tool: Option<PixelPoint>,
     pub hard_brush_tool: Option<PixelPoint>,
+    /// Measured center-to-center spacing of the same seven brush presets, in pixels.
+    pub brush_pitch: Option<f32>,
     pub rotate_controls: Option<ViewportControls>,
+    /// Top-bar Undo (`↩`) button center, when present.
+    pub undo_tool: Option<PixelPoint>,
 }
 
 /// Half-open screenshot rectangle, in pixels.
@@ -586,16 +592,19 @@ pub fn detect_editor_layout(image: &RgbaImage) -> Option<EditorLayoutDetection> 
     } else {
         None
     };
-    let hard_brush_tool = detect_hard_brush_tool(image, tool_search_x, slider_top);
+    let brushes = detect_brush_row(image, tool_search_x, slider_top);
     let rotate_controls = detect_rotate_controls(image, sidebar_x);
+    let undo_tool = detect_undo_tool(image, sidebar_x, editor_kind);
     Some(EditorLayoutDetection {
         editor_kind,
         palette,
         slider,
         sign_canvas,
         bucket_tool,
-        hard_brush_tool,
+        hard_brush_tool: brushes.map(|(center, _)| center),
+        brush_pitch: brushes.map(|(_, pitch)| pitch),
         rotate_controls,
+        undo_tool,
     })
 }
 
@@ -1776,14 +1785,15 @@ impl Mask {
         {
             return false;
         }
-        let w = self.bounds.width();
-        let h = self.bounds.height();
-        if w == 0 || h == 0 {
-            return false;
-        }
-        let u = (px - self.bounds.left) as f32 / w as f32;
-        let v = (py - self.bounds.top) as f32 / h as f32;
-        self.at_normalized(u, v)
+        // Map half-open pixel bounds exactly. A normalized f32 round-trip
+        // can shift a narrow silhouette edge one cell to the left or up.
+        let [mw, mh] = self.size.map(u64::from);
+        let x = u64::from(px - self.bounds.left) * mw / u64::from(self.bounds.width());
+        let y = u64::from(py - self.bounds.top) * mh / u64::from(self.bounds.height());
+        self.marked
+            .get((y * mw + x) as usize)
+            .copied()
+            .unwrap_or(false)
     }
 }
 
@@ -2737,6 +2747,14 @@ pub fn detect_hard_brush_tool(
     sidebar_x: u32,
     slider_top: Option<u32>,
 ) -> Option<PixelPoint> {
+    detect_brush_row(image, sidebar_x, slider_top).map(|(center, _)| center)
+}
+
+fn detect_brush_row(
+    image: &RgbaImage,
+    sidebar_x: u32,
+    slider_top: Option<u32>,
+) -> Option<(PixelPoint, f32)> {
     let (w, h) = image.dimensions();
     let region_left = sidebar_x.min(w);
     let slider_top = slider_top?;
@@ -2749,6 +2767,7 @@ pub fn detect_hard_brush_tool(
         return None;
     }
     let region = PixelRect::new(region_left, band_top, w, band_bottom);
+    let bg = estimate_region_bg(image, region);
     let mut mask = Mask {
         bounds: region,
         size: [region.width(), region.height()],
@@ -2757,14 +2776,15 @@ pub fn detect_hard_brush_tool(
     for y in 0..region.height() {
         for x in 0..region.width() {
             let p = image.get_pixel(region.left + x, region.top + y).0;
-            if p[3] >= MIN_ALPHA && p[0].max(p[1]).max(p[2]) >= 145 {
+            // Slot #1 (soft airbrush) is dimmer (~96) than slots #2..#7, so check contrast against sidebar bg.
+            if p[3] >= MIN_ALPHA && p[0].max(p[1]).max(p[2]) >= 75 && rgb_delta(rgb(p), bg) >= 35 {
                 mask.marked[(y * region.width() + x) as usize] = true;
             }
         }
     }
     let min_side = (h / 110).max(6);
     let max_side = (h / 12).max(64);
-    let icons: Vec<PixelRect> = collect_mask_components(&mask)
+    let mut icons: Vec<PixelRect> = collect_mask_components(&mask)
         .into_iter()
         .filter_map(|comp| {
             let rect = mask_cells_to_screen_rect(
@@ -2784,36 +2804,150 @@ pub fn detect_hard_brush_tool(
         })
         .collect();
 
-    icons
-        .iter()
-        .filter_map(|anchor| {
-            let ay = anchor.center().y;
-            let y_tolerance = (anchor.height() as f32 * 0.35).max(3.0);
-            let mut centers = icons
-                .iter()
-                .copied()
-                .map(PixelRect::center)
-                .filter(|center| (center.y - ay).abs() <= y_tolerance);
-            let mut row = [Point::default(); 7];
-            for center in &mut row {
-                *center = centers.next()?;
+    // A thick selection outline and its enclosed glyph are two components
+    // but just one preset. Keep the glyph, whose center doesn't move on selection.
+    icons.sort_unstable_by_key(|r| (r.left, r.top));
+    let mut found = None;
+    'rows: for anchor in &icons {
+        let ay = anchor.center().y;
+        let y_tolerance = (anchor.height() as f32 * 0.45).max(5.0);
+        let mut slots = [PixelRect::default(); 7];
+        let mut count = 0;
+        for &icon in &icons {
+            if (icon.center().y - ay).abs() > y_tolerance {
+                continue;
             }
-            if centers.next().is_some() {
+            if count > 0 && icon.intersection(slots[count - 1]) == icon {
+                slots[count - 1] = icon;
+                continue;
+            }
+            if count == slots.len() {
+                continue 'rows;
+            }
+            slots[count] = icon;
+            count += 1;
+        }
+        if count != slots.len() {
+            continue;
+        }
+        let row = slots.map(PixelRect::center);
+        let pitch = (row[6].x - row[0].x) / 6.0;
+        let min_pitch = (w / 100).max(min_side) as f32;
+        if pitch < min_pitch
+            || row
+                .windows(2)
+                .any(|pair| ((pair[1].x - pair[0].x) - pitch).abs() > pitch * 0.20)
+        {
+            continue;
+        }
+        // PixelRect centers are measured from pixel edges, not pixel indices.
+        let center = PixelPoint::new(row[2].x as u32, row[2].y as u32);
+        if !mask.at_screen(center.as_i32()) {
+            continue; // An empty selection outline isn't the solid brush.
+        }
+        if found.is_some_and(|previous| previous != (center, pitch)) {
+            return None; // Competing complete rows: no unambiguous tool.
+        }
+        found = Some((center, pitch));
+    }
+    found
+}
+
+/// Detects the top-bar Undo (`↩`) square button in either Rust editor.
+/// Sign Editor begins the 8-button toolbar with a red Trash button (Undo is index 3);
+/// Tattoo Chair omits Trash (Undo is index 2).
+pub fn detect_undo_tool(
+    image: &RgbaImage,
+    sidebar_x: u32,
+    editor_kind: EditorKind,
+) -> Option<PixelPoint> {
+    let (w, h) = image.dimensions();
+    let max_x = sidebar_x.min(w * 65 / 100);
+    let max_y = (h * 15 / 100).max(48).min(h);
+    if max_x < 120 || max_y < 16 {
+        return None;
+    }
+    let region = PixelRect::new(0, 0, max_x, max_y);
+    let bg = estimate_region_bg(image, region);
+    let mut mask = Mask {
+        bounds: region,
+        size: [region.width(), region.height()],
+        marked: vec![false; (region.width() * region.height()) as usize],
+    };
+    for y in 0..region.height() {
+        for x in 0..region.width() {
+            let p = image.get_pixel(x, y).0;
+            if p[3] >= MIN_ALPHA && rgb_delta(rgb(p), bg) >= 20 {
+                mask.marked[(y * region.width() + x) as usize] = true;
+            }
+        }
+    }
+    let min_side = (h / 32).max(12);
+    let max_side = (h / 6).max(64);
+    let mut buttons: Vec<PixelRect> = collect_mask_components(&mask)
+        .into_iter()
+        .filter_map(|comp| {
+            let rect = mask_cells_to_screen_rect(
+                region,
+                mask.size,
+                [comp.x_min, comp.y_min, comp.x_max, comp.y_max],
+            );
+            let rw = rect.width();
+            let rh = rect.height();
+            if !(min_side..=max_side).contains(&rw) || !(min_side..=max_side).contains(&rh) {
                 return None;
             }
-            row.sort_by(|a, b| a.x.total_cmp(&b.x));
-            let pitch = (row[6].x - row[0].x) / 6.0;
-            if pitch < min_side as f32
-                || row
-                    .windows(2)
-                    .any(|pair| ((pair[1].x - pair[0].x) - pitch).abs() > pitch * 0.20)
-            {
-                return None;
-            }
-            Some(row[2])
+            let aspect = rw as f32 / rh as f32;
+            let bbox_cells = (comp.x_max - comp.x_min + 1) * (comp.y_max - comp.y_min + 1);
+            let fill = comp.cells.len() as f32 / bbox_cells.max(1) as f32;
+            ((0.75..=1.35).contains(&aspect) && fill >= 0.70).then_some(rect)
         })
-        .max_by(|a, b| a.y.total_cmp(&b.y))
-        .map(|slot| PixelPoint::new(slot.x.round() as u32, slot.y.round() as u32))
+        .collect();
+    buttons.sort_by_key(|r| (r.top, r.left));
+
+    let undo_idx = match editor_kind {
+        EditorKind::SignEditor => 3,
+        EditorKind::TattooChair => 2,
+    };
+    let mut best: Option<(u32, usize, PixelPoint)> = None;
+    for anchor in &buttons {
+        let ay = anchor.center().y;
+        let aw = anchor.width() as f32;
+        let ah = anchor.height() as f32;
+        let mut row: Vec<PixelRect> = buttons
+            .iter()
+            .copied()
+            .filter(|c| {
+                (c.center().y - ay).abs() <= ah * 0.30
+                    && (c.width() as f32 - aw).abs() <= aw * 0.25
+                    && (c.height() as f32 - ah).abs() <= ah * 0.25
+            })
+            .collect();
+        row.sort_by_key(|r| r.left);
+        row.dedup_by(|a, b| (a.center().x - b.center().x).abs() < aw * 0.5);
+        if row.len() < 6 {
+            continue;
+        }
+        let pitch = (row.last()?.center().x - row[0].center().x) / (row.len() - 1) as f32;
+        if pitch < aw * 1.05
+            || pitch > aw * 2.5
+            || row.windows(2).any(|pair| {
+                ((pair[1].center().x - pair[0].center().x) - pitch).abs() > (pitch * 0.20).max(4.0)
+            })
+        {
+            continue;
+        }
+        let Some(&target) = row.get(undo_idx) else {
+            continue;
+        };
+        let center = target.center();
+        let pt = PixelPoint::new(center.x.round() as u32, center.y.round() as u32);
+        let key = (target.height(), row.len(), pt);
+        if best.is_none_or(|b| (key.0, key.1) > (b.0, b.1)) {
+            best = Some(key);
+        }
+    }
+    best.map(|(_, _, pt)| pt)
 }
 
 /// Detects the 3 top-left blue viewport rotation/reset controls (`↺ ✛ ↻`) when present.
@@ -2880,6 +3014,28 @@ pub fn detect_rotate_controls(image: &RgbaImage, sidebar_x: u32) -> Option<Viewp
     None
 }
 
+// A thin recording outline can connect a cropped torso to every side of
+// the frame. Only trim a distinct, uniform ring around the entire client.
+fn capture_inset(image: &RgbaImage) -> u32 {
+    let (w, h) = image.dimensions();
+    let limit = (w.min(h) / 40).min(8);
+    let color = rgb(image.get_pixel(w / 2, 0).0);
+    for i in 0..=limit {
+        let right = w - i - 1;
+        let bottom = h - i - 1;
+        let matches = |x, y| rgb_delta(rgb(image.get_pixel(x, y).0), color) <= 3;
+        let ring = (1..=7).all(|n| {
+            let x = w / 8 * n;
+            let y = h / 8 * n;
+            matches(x, i) && matches(x, bottom) && matches(i, y) && matches(right, y)
+        });
+        if !ring {
+            return i;
+        }
+    }
+    0
+}
+
 /// Detects the character in the viewport left of the editor sidebar. Returns no mask
 /// when the backdrop and UI do not contain a plausible foreground silhouette.
 ///
@@ -2891,7 +3047,8 @@ pub fn detect_body_silhouette(image: &RgbaImage, sidebar_x: Option<u32>) -> Opti
     if vp_right < 16 || h < 16 {
         return None;
     }
-    let bounds = PixelRect::new(0, 0, vp_right, h);
+    let inset = capture_inset(image);
+    let bounds = PixelRect::new(inset, inset, vp_right.min(w - inset), h - inset);
     let backdrop = estimate_region_bg(image, bounds);
     let viewport_flat = flat_body_backdrop(image, bounds, backdrop);
 
@@ -2925,20 +3082,116 @@ pub fn detect_body_silhouette(image: &RgbaImage, sidebar_x: Option<u32>) -> Opti
 }
 
 fn retain_body_component(image: &RgbaImage, mut mask: Mask, cropped_only: bool) -> Option<Mask> {
-    let components = collect_mask_components(&mask);
+    let mut components = collect_mask_components(&mask);
     let (body, _) = components
         .iter()
         .enumerate()
         .filter(|(_, comp)| looks_like_body(image, &mask, comp, cropped_only))
         .max_by_key(|(_, comp)| comp.cells.len())?;
-    for (i, comp) in components.into_iter().enumerate() {
-        if i != body {
-            for idx in comp.cells {
-                mask.marked[idx] = false;
+    let body = components.swap_remove(body);
+    for comp in &components {
+        for &idx in &comp.cells {
+            mask.marked[idx] = false;
+        }
+    }
+    if !components.is_empty() && !cropped_only {
+        retain_arm_fragments(image, &mut mask, &body, &components);
+    }
+    Some(mask)
+}
+
+fn retain_arm_fragments(
+    image: &RgbaImage,
+    mask: &mut Mask,
+    body: &MaskComponent,
+    fragments: &[MaskComponent],
+) {
+    let [mw, mh] = mask.size.map(|n| n as usize);
+    let height = body.y_max - body.y_min + 1;
+    if height < mh / 3 {
+        return; // A small exposed patch doesn't establish body proportions.
+    }
+    let axis = body.cells.iter().map(|idx| idx % mw).sum::<usize>() / body.cells.len();
+    let gap = (height / 24).max(3) + 1;
+    let min_side = (height / 80).max(3);
+    let sample = |idx: usize| {
+        let at = [(idx % mw) as u32, (idx / mw) as u32];
+        rgb(at_fraction(image, mask.bounds, at, mask.size))
+    };
+
+    // A dark seam can split an arm at the shoulder and again at the wrist.
+    // Admit at most one arm, then one hand per side. Never paint the seam.
+    for hand in [false, true] {
+        let mut best: [Option<&MaskComponent>; 2] = [None; 2];
+        for part in fragments {
+            let w = part.x_max - part.x_min + 1;
+            let h = part.y_max - part.y_min + 1;
+            let right = part.x_min > axis;
+            let side = usize::from(right);
+            if (w.max(h) <= height / 7) != hand
+                || w.min(h) < min_side
+                || w.max(h) > height / 2
+                || part.cells.len() < min_side * min_side
+                || part.cells.len() > w.max(h) * height / 7
+                || part.y_min < (body.y_min + height / 10).max(mh / 10)
+                || part.y_max > body.y_min + height * 3 / 4
+                || (part.x_min..=part.x_max).contains(&axis)
+                || axis.abs_diff(part.x_min).max(axis.abs_diff(part.x_max)) > height * 2 / 3
+                || best[side].is_some_and(|prev| prev.cells.len() >= part.cells.len())
+            {
+                continue;
+            }
+
+            // Require actual nearby foreground across a narrow lateral or
+            // vertical gap, not just overlapping bounding boxes. Compare the
+            // facing colors so nearby HUD glyphs don't extend the outline.
+            let mut support = 0;
+            for &idx in &part.cells {
+                let (x, y) = (idx % mw, idx / mw);
+                let inward = (1..=gap.min(axis.abs_diff(x)))
+                    .map(|d| if right { idx - d } else { idx + d })
+                    .find(|&at| mask.marked[at]);
+                let above = (1..=gap.min(y))
+                    .map(|d| idx - d * mw)
+                    .find(|&at| mask.marked[at]);
+                let matches = |neighbor: usize| {
+                    if rgb_delta(sample(idx), sample(neighbor)) > 32 {
+                        return false;
+                    }
+                    // A hand must extend a narrow wrist, not a broad torso
+                    // edge alongside which a compact widget might sit.
+                    if !hand {
+                        return true;
+                    }
+                    let (step, pos, len) = if neighbor / mw == y {
+                        (mw, y, mh)
+                    } else {
+                        (1, x, mw)
+                    };
+                    let limit = height / 6;
+                    let before = (1..=pos.min(limit))
+                        .take_while(|d| mask.marked[neighbor - d * step])
+                        .count();
+                    let after = (1..=(len - 1 - pos).min(limit))
+                        .take_while(|d| mask.marked[neighbor + d * step])
+                        .count();
+                    before + after < limit
+                };
+                if inward.is_some_and(matches) || above.is_some_and(matches) {
+                    support += 1;
+                    if support >= min_side {
+                        best[side] = Some(part);
+                        break;
+                    }
+                }
+            }
+        }
+        for part in best.into_iter().flatten() {
+            for &idx in &part.cells {
+                mask.marked[idx] = true;
             }
         }
     }
-    Some(mask)
 }
 
 fn flat_body_backdrop(image: &RgbaImage, bounds: PixelRect, reference: [u8; 3]) -> bool {
@@ -2996,22 +3249,35 @@ fn segment_body_foreground(image: &RgbaImage, bounds: PixelRect, reference: [u8;
     let size = reduced_size(bounds, 1024);
     let [w, h] = size;
     let mut marked = Vec::with_capacity(w as usize * h as usize);
-    let left_xs: [u32; 9] = std::array::from_fn(|i| (w - 1) * (4 + 2 * i as u32) / 100);
-    let right_xs = left_xs.map(|x| w - 1 - x);
-    let anchor = left_xs[4] as f32;
-    let inv_span = 1.0 / (right_xs[4] - left_xs[4]) as f32;
+    let left_band: [u32; 9] = std::array::from_fn(|i| (w - 1) * (4 + 2 * i as u32) / 100);
+    let right_band = left_band.map(|x| w - 1 - x);
+    let margin: [u32; 9] = std::array::from_fn(|i| (w - 1) * (i as u32 + 1) / 250);
+    let opposite = margin.map(|x| w - 1 - x);
     for y in 0..h {
         let sample = |x| at_fraction(image, bounds, [x, y], size);
-        let left_samples = left_xs.map(sample);
-        let right_samples = right_xs.map(sample);
-        let median = |samples: [[u8; 4]; 9]| -> [u8; 4] {
-            std::array::from_fn(|channel| {
+        let probe = |xs: [u32; 9]| {
+            let samples = xs.map(sample);
+            let median: [u8; 4] = std::array::from_fn(|channel| {
                 let mut values = samples.map(|p| p[channel]);
                 *values.select_nth_unstable(4).1
-            })
+            });
+            (xs, samples, median)
         };
-        let left = median(left_samples);
-        let right = median(right_samples);
+        let (mut left_xs, mut left_samples, mut left) = probe(left_band);
+        let (mut right_xs, mut right_samples, mut right) = probe(right_band);
+        // Outstretched arms may occupy *both* probe bands. On a shaded
+        // backdrop, prefer the exposed margins if they agree with the studio.
+        let off_backdrop = |p| rgb_delta(rgb(p), reference) > 24;
+        if off_backdrop(left) && off_backdrop(right) {
+            let (xs, a, l) = probe(margin);
+            let (ys, b, r) = probe(opposite);
+            if !off_backdrop(l) && !off_backdrop(r) && l[3] >= 128 && r[3] >= 128 {
+                (left_xs, left_samples, left) = (xs, a, l);
+                (right_xs, right_samples, right) = (ys, b, r);
+            }
+        }
+        let anchor = left_xs[4] as f32;
+        let inv_span = 1.0 / (right_xs[4] - left_xs[4]) as f32;
         let (use_left, use_right) = match (left[3] >= 128, right[3] >= 128) {
             (true, true) if rgb_delta(rgb(left), rgb(right)) > 24 => {
                 // A panel or clothing can cover one probe band. Trust the side
@@ -3156,11 +3422,12 @@ fn looks_like_body(
     if cropped_only {
         return false;
     }
-    if wide {
+    if wide || (tall && width >= height * 3 / 4 && comp.cells.len() * 4 < width * height) {
         if !tall {
             return false;
         }
-        let broad = |row: &BodySpan| row.width() * 4 >= mw * 3;
+        // A T-pose may also have a sparse bounding box in a wide viewport.
+        let broad = |row: &BodySpan| row.width() * 4 >= (if wide { mw } else { width }) * 3;
         // A wide, horizontal arm band needs narrower rows above and below it.
         // If no row is this wide, the component may still be a diagonal pose.
         if let Some(first) = spans.iter().position(broad) {
@@ -4304,6 +4571,104 @@ mod tests {
             shoulder.top >= 106 && shoulder.bottom <= 165,
             "{shoulder:?}"
         );
+
+        // The visible torso and arms touch the recorder's frame. It must not
+        // join those parts into a full-window component, or become paintable.
+        for (x, y, pixel) in image.enumerate_pixels_mut() {
+            if !(3..377).contains(&x) || !(3..237).contains(&y) {
+                *pixel = Rgba([252, 205, 24, 255]);
+            }
+        }
+        let recorded = detect_body_silhouette(&image, Some(312)).expect("recorded T-pose");
+        for point in [[151, 60], [3, 125], [299, 125], [150, 236]] {
+            assert!(recorded.at_screen(point), "lost body at {point:?}");
+        }
+        for point in [[2, 125], [150, 237], [151, 1], [302, 126], [30, 45]] {
+            assert!(!recorded.at_screen(point), "included frame at {point:?}");
+        }
+    }
+
+    #[test]
+    fn full_body_clips_to_exact_screen_cells_after_rescaling() {
+        let mask = Mask {
+            bounds: PixelRect::new(15, 20, 215, 120),
+            size: [100, 50],
+            marked: (0..5000).map(|i| i % 100 == 53 && i / 100 == 26).collect(),
+        };
+        assert_eq!(
+            suggest_mask_zone_placement(&mask, BodyZone::FullBody),
+            Some(PixelRect::new(121, 72, 123, 74))
+        );
+        assert!(mask.at_screen([121, 72]) && mask.at_screen([122, 73]));
+        assert!(!mask.at_screen([120, 72]) && !mask.at_screen([123, 72]));
+    }
+
+    #[test]
+    fn full_body_keeps_separate_arms_and_hands_but_not_gaps_or_nearby_ui() {
+        let mut image = RgbaImage::from_pixel(360, 240, Rgba([54, 51, 47, 255]));
+        let skin = [185, 140, 110, 255];
+        fill(&mut image, PixelRect::new(137, 20, 163, 60), skin);
+        fill(&mut image, PixelRect::new(122, 60, 178, 139), skin);
+        fill(&mut image, PixelRect::new(128, 139, 145, 220), skin);
+        fill(&mut image, PixelRect::new(155, 139, 172, 220), skin);
+        // One outstretched arm, one hanging down, with separate hands.
+        fill(&mut image, PixelRect::new(67, 65, 118, 79), skin);
+        fill(&mut image, PixelRect::new(47, 66, 63, 81), skin);
+        fill(&mut image, PixelRect::new(181, 65, 196, 128), skin);
+        fill(&mut image, PixelRect::new(182, 133, 198, 152), skin);
+        // A bright widget by the wrist, a distant skin-colored tile and HUD.
+        fill(&mut image, PixelRect::new(94, 98, 119, 119), skin);
+        fill(
+            &mut image,
+            PixelRect::new(199, 98, 220, 121),
+            [55, 121, 201, 255],
+        );
+        fill(&mut image, PixelRect::new(232, 68, 254, 86), skin);
+        fill(&mut image, PixelRect::new(110, 190, 125, 210), skin);
+        fill(&mut image, PixelRect::new(300, 0, 360, 240), skin);
+
+        let mask = detect_body_silhouette(&image, Some(300)).expect("visible subject");
+        for point in [[47, 72], [70, 72], [190, 98], [197, 151]] {
+            assert!(mask.at_screen(point), "missing limb at {point:?}");
+        }
+        for point in [
+            [65, 70],
+            [120, 70],
+            [190, 130],
+            [205, 105],
+            [245, 70],
+            [115, 200],
+            [315, 80],
+            [110, 108],
+        ] {
+            assert!(!mask.at_screen(point), "gap or widget at {point:?}");
+        }
+        assert_eq!(
+            suggest_mask_zone_placement(&mask, BodyZone::FullBody),
+            Some(PixelRect::new(47, 20, 198, 220))
+        );
+    }
+
+    #[test]
+    fn full_body_recovers_slim_arms_crossing_both_gradient_probes() {
+        let mut image = RgbaImage::from_fn(320, 240, |x, y| {
+            let shade = (x / 80 + y / 16) as u8;
+            Rgba([45 + shade, 43 + shade, 40 + shade, 255])
+        });
+        let skin = [185, 140, 110, 255];
+        fill(&mut image, PixelRect::new(146, 20, 174, 60), skin);
+        fill(&mut image, PixelRect::new(136, 60, 184, 137), skin);
+        fill(&mut image, PixelRect::new(35, 68, 285, 82), skin);
+        fill(&mut image, PixelRect::new(140, 137, 154, 220), skin);
+        fill(&mut image, PixelRect::new(166, 137, 180, 220), skin);
+
+        let mask = detect_body_silhouette(&image, Some(320)).expect("slim T-pose");
+        assert!(mask.at_screen([35, 74]) && mask.at_screen([284, 74]));
+        assert!(!mask.at_screen([34, 74]) && !mask.at_screen([285, 74]));
+        assert_eq!(
+            suggest_mask_zone_placement(&mask, BodyZone::FullBody),
+            Some(PixelRect::new(35, 20, 285, 220))
+        );
     }
 
     #[test]
@@ -4442,7 +4807,7 @@ mod tests {
         }
         assert_eq!(
             detect_hard_brush_tool(&image, 575, Some(174)),
-            Some(PixelPoint::new(644, 143))
+            Some(PixelPoint::new(643, 142))
         );
         assert_eq!(detect_hard_brush_tool(&image, 575, None), None);
 
@@ -4458,6 +4823,33 @@ mod tests {
             [200, 200, 200, 255],
         );
         assert_eq!(detect_hard_brush_tool(&image, 575, Some(174)), None);
+    }
+
+    #[test]
+    fn brush_row_ignores_nested_selection_and_rejects_an_empty_third_slot() {
+        let background = [50, 50, 50, 255];
+        let bright = [201, 201, 201, 255];
+        for selected in [1, 2] {
+            let mut image = RgbaImage::from_pixel(800, 600, Rgba(background));
+            let x = 593 + 25 * selected;
+            fill(&mut image, PixelRect::new(x - 10, 132, x + 11, 153), bright);
+            fill(
+                &mut image,
+                PixelRect::new(x - 7, 135, x + 8, 150),
+                background,
+            );
+            // A lone circle closer to the slider cannot identify a brush.
+            fill_circle(&mut image, 665, 163, 5, bright);
+            for slot in 0..7 {
+                fill_circle(&mut image, 593 + 25 * slot, 142, 5, bright);
+            }
+            assert_eq!(
+                detect_brush_row(&image, 575, Some(174)),
+                Some((PixelPoint::new(643, 142), 25.0))
+            );
+            fill_circle(&mut image, 643, 142, 5, background);
+            assert_eq!(detect_hard_brush_tool(&image, 575, Some(174)), None);
+        }
     }
 
     #[test]
@@ -4499,6 +4891,15 @@ mod tests {
         // Sign Editor has 3 circular tool icons (no Bucket).
         for i in 0..3 {
             fill_circle(&mut sign_img, 1570 + i * 110, 88, 28, [190, 190, 185, 255]);
+        }
+        for slot in 0..7 {
+            fill_circle(
+                &mut sign_img,
+                1570 + slot * 44,
+                155,
+                12,
+                [200, 200, 200, 255],
+            );
         }
         // Stacked green sliders above the palette (RAZMER at y=220..236).
         for (y, fw) in [(220_u32, 120_u32), (275, 80), (330, 240)] {
@@ -4574,6 +4975,8 @@ mod tests {
         assert!(sign_rect.left >= 258 && sign_rect.right <= 1222);
         assert!(sign_rect.top >= 218 && sign_rect.bottom <= 862);
         assert!(layout.bucket_tool.is_none());
+        assert_eq!(layout.hard_brush_tool, Some(PixelPoint::new(1658, 155)));
+        assert_eq!(layout.brush_pitch, Some(44.0));
 
         // 2. Tattoo Chair layout with 4x8 palette, 5 tool icons (bucket #5), and top-left blue rotate controls.
         let mut tattoo_img = RgbaImage::from_pixel(w, h, Rgba([59, 56, 49, 255]));
@@ -4667,5 +5070,176 @@ mod tests {
         {
             assert_eq!(got, want, "bordered swatch mismatch at index {idx}");
         }
+    }
+
+    #[test]
+    fn detect_editor_layout_finds_real_rust_undo_and_faint_brush_row() {
+        let (w, h) = (1920, 1080);
+
+        // 1. Real 1920x1080 Sign Editor: 8 top-bar 72x72 buttons (Trash #0, Undo #3),
+        // 4 48x48 viewport icons, faint brush #1 [96,96,95], green circular halo on #3,
+        // slider [71,83,53] with readout [64,75,50], and 4x16 palette with 2px gaps.
+        let mut sign = RgbaImage::from_pixel(w, h, Rgba([56, 49, 41, 255]));
+        fill(&mut sign, PixelRect::new(1450, 0, w, h), [21, 21, 12, 255]);
+        for i in 0..8_u32 {
+            let x = 24 + i * 96;
+            let bg = match i {
+                0 => [175, 55, 38, 255],
+                4 => [81, 90, 65, 255],
+                _ => [113, 138, 67, 255],
+            };
+            fill(&mut sign, PixelRect::new(x, 24, x + 72, 96), bg);
+        }
+        fill(
+            &mut sign,
+            PixelRect::new(792, 24, 840, 72),
+            [78, 76, 74, 255],
+        );
+        for i in 0..3_u32 {
+            let x = 852 + i * 60;
+            fill(
+                &mut sign,
+                PixelRect::new(x, 24, x + 48, 72),
+                [38, 119, 178, 255],
+            );
+        }
+        fill(
+            &mut sign,
+            PixelRect::new(422, 372, 1070, 704),
+            [187, 156, 127, 255],
+        );
+
+        // 7 brush slots: slot #1 faint grey [96,96,95], slot #3 with 42x42 green halo [115,166,69].
+        let brush_xs = [1560_i32, 1607, 1656, 1703, 1750, 1801, 1848];
+        fill_circle(&mut sign, brush_xs[2], 232, 21, [115, 166, 69, 255]);
+        for (idx, &cx) in brush_xs.iter().enumerate() {
+            let color = if idx == 0 {
+                [96, 96, 95, 255]
+            } else {
+                [255, 255, 255, 255]
+            };
+            fill_circle(&mut sign, cx, 232, if idx == 0 { 8 } else { 11 }, color);
+        }
+
+        // Stacked sliders: track x=1648..1836, readout x=1836..1895.
+        for y in [270_u32, 306, 342] {
+            fill(
+                &mut sign,
+                PixelRect::new(1648, y, 1836, y + 28),
+                [71, 83, 53, 255],
+            );
+            fill(
+                &mut sign,
+                PixelRect::new(1836, y, 1895, y + 28),
+                [64, 75, 50, 255],
+            );
+            fill(
+                &mut sign,
+                PixelRect::new(1648, y, 1667, y + 28),
+                [114, 140, 68, 255],
+            );
+        }
+
+        for r in 0..16_u32 {
+            for c in 0..4_u32 {
+                let color = if r == 0 {
+                    [[0, 0, 0], [115, 115, 115], [191, 191, 191], [255, 255, 255]][c as usize]
+                } else {
+                    let base = COLORS[((r * 4 + c) as usize) % COLORS.len()];
+                    [
+                        base[0].saturating_sub((r as u8 * 7) % 60),
+                        base[1].saturating_sub((c as u8 * 9) % 50),
+                        base[2].saturating_add((r as u8 * 3) % 40),
+                    ]
+                };
+                let sx = 1512 + c * 96;
+                let sy = 470 + r * 27;
+                fill(
+                    &mut sign,
+                    PixelRect::new(sx, sy, sx + 93, sy + 25),
+                    [color[0], color[1], color[2], 255],
+                );
+            }
+        }
+
+        let sign_layout = detect_editor_layout(&sign).expect("real-signature Sign layout");
+        assert_eq!(sign_layout.editor_kind, EditorKind::SignEditor);
+        assert_eq!(sign_layout.undo_tool, Some(PixelPoint::new(348, 60)));
+        let hb = sign_layout
+            .hard_brush_tool
+            .expect("slot #3 must detect even with faint slot #1");
+        assert!((hb.x as i32 - 1656).abs() <= 2);
+        assert!((hb.y as i32 - 232).abs() <= 2);
+        assert!((sign_layout.brush_pitch.unwrap() - 48.0).abs() <= 1.5);
+        let sl = sign_layout.slider.expect("RAZMER slider must detect");
+        assert!(sl.track_end.x <= 1836.0);
+
+        // 2. Real 1920x1080 Tattoo Chair: no Trash button -> Undo is #2 (252, 60),
+        // single brush icon with green halo, 4x8 palette with 3px white frame.
+        let mut tattoo = RgbaImage::from_pixel(w, h, Rgba([56, 49, 41, 255]));
+        fill(
+            &mut tattoo,
+            PixelRect::new(1450, 0, w, h),
+            [21, 21, 12, 255],
+        );
+        for i in 0..8_u32 {
+            let x = 24 + i * 96;
+            let bg = if i == 2 || i == 3 {
+                [81, 90, 65, 255]
+            } else {
+                [113, 138, 67, 255]
+            };
+            fill(&mut tattoo, PixelRect::new(x, 24, x + 72, 96), bg);
+        }
+        for i in 0..3_u32 {
+            let x = 792 + i * 60;
+            fill(
+                &mut tattoo,
+                PixelRect::new(x, 24, x + 48, 72),
+                [38, 119, 178, 255],
+            );
+        }
+        fill_circle(&mut tattoo, 1703, 232, 21, [115, 166, 69, 255]);
+        fill_circle(&mut tattoo, 1703, 232, 11, [255, 255, 255, 255]);
+        for y in [270_u32, 306, 342] {
+            fill(
+                &mut tattoo,
+                PixelRect::new(1648, y, 1836, y + 28),
+                [71, 83, 53, 255],
+            );
+            fill(
+                &mut tattoo,
+                PixelRect::new(1836, y, 1895, y + 28),
+                [64, 75, 50, 255],
+            );
+            fill(
+                &mut tattoo,
+                PixelRect::new(1648, y, 1667, y + 28),
+                [114, 140, 68, 255],
+            );
+        }
+        for r in 0..8_u32 {
+            for c in 0..4_u32 {
+                let color = COLORS[((r * 4 + c) as usize) % COLORS.len()];
+                let sx = 1514 + c * 96;
+                let sy = 471 + r * 48;
+                if r == 0 && c == 0 {
+                    fill(
+                        &mut tattoo,
+                        PixelRect::new(sx - 3, sy - 3, sx + 96, sy + 48),
+                        [255, 255, 255, 255],
+                    );
+                }
+                fill(
+                    &mut tattoo,
+                    PixelRect::new(sx, sy, sx + 93, sy + 45),
+                    [color[0], color[1], color[2], 255],
+                );
+            }
+        }
+        let tat_layout = detect_editor_layout(&tattoo).expect("real-signature Tattoo layout");
+        assert_eq!(tat_layout.editor_kind, EditorKind::TattooChair);
+        assert_eq!(tat_layout.undo_tool, Some(PixelPoint::new(252, 60)));
+        assert!(tat_layout.hard_brush_tool.is_none());
     }
 }

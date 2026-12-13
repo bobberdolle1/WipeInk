@@ -1,12 +1,16 @@
 use eframe::egui::{self, Color32, RichText, Stroke, Ui, Vec2};
 use image::RgbaImage;
 
+mod icons;
+pub(crate) use icons::{Icon, draw_icon, icon_button};
+
 pub(crate) const INK: Color32 = Color32::from_rgb(241, 238, 230);
 pub(crate) const MUTED: Color32 = Color32::from_rgb(167, 168, 172);
-pub(crate) const ACCENT: Color32 = Color32::from_rgb(222, 130, 81);
-pub(crate) const LINE: Color32 = Color32::from_rgb(62, 62, 68);
-pub(crate) const BASE: Color32 = Color32::from_rgb(21, 21, 25);
-pub(crate) const SURFACE: Color32 = Color32::from_rgb(31, 31, 37);
+pub(crate) const ACCENT: Color32 = Color32::from_rgb(245, 139, 86);
+pub(crate) const LINE: Color32 = Color32::from_rgb(59, 59, 66);
+pub(crate) const BASE: Color32 = Color32::from_rgb(21, 21, 24);
+pub(crate) const SURFACE: Color32 = Color32::from_rgb(31, 31, 36);
+pub(crate) const ERROR: Color32 = Color32::from_rgb(253, 127, 114);
 pub(crate) const SUCCESS: Color32 = Color32::from_rgb(141, 196, 158);
 pub(crate) const WARN: Color32 = Color32::from_rgb(245, 186, 86);
 
@@ -35,9 +39,13 @@ pub(crate) fn theme(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
     ctx.set_visuals(visuals);
     ctx.global_style_mut(|style| {
-        style.spacing.item_spacing = egui::vec2(10.0, 9.0);
-        style.spacing.button_padding = egui::vec2(11.0, 7.0);
-        style.spacing.interact_size.y = 31.0;
+        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        style.spacing.button_padding = egui::vec2(11.0, 6.0);
+        style.spacing.interact_size.y = 32.0;
+        style.animation_time = 0.14;
+        style
+            .text_styles
+            .insert(egui::TextStyle::Heading, egui::FontId::proportional(20.0));
         style
             .text_styles
             .insert(egui::TextStyle::Body, egui::FontId::proportional(14.5));
@@ -53,7 +61,15 @@ pub(crate) fn eyebrow(ui: &mut Ui, label: &str) {
 
 pub(crate) fn heading(ui: &mut Ui, kicker: &str, title: &str, note: &str) {
     eyebrow(ui, kicker);
-    ui.label(RichText::new(title).size(34.0).strong());
+    ui.label(
+        RichText::new(title)
+            .size(if ui.available_width() < 580.0 {
+                24.0
+            } else {
+                30.0
+            })
+            .strong(),
+    );
     ui.label(RichText::new(note).size(15.0).color(MUTED));
     ui.add_space(12.0);
 }
@@ -158,14 +174,20 @@ pub(crate) fn badge(ui: &mut Ui, label: &str, ok: bool) {
             WARN,
         )
     };
-    egui::Frame::new()
-        .fill(bg)
-        .stroke(Stroke::new(1.0, border))
-        .corner_radius(6)
-        .inner_margin(egui::Margin::symmetric(8, 4))
-        .show(ui, |ui| {
-            ui.label(RichText::new(label).size(12.5).strong().color(fg));
-        });
+    // Reserve the entire chip before painting so horizontal_wrapped moves it
+    // to the next row rather than wrapping its text in the leftover space.
+    let text = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), egui::FontId::proportional(12.5), fg);
+    let (rect, _) = ui.allocate_exact_size(text.size() + Vec2::new(18., 10.), egui::Sense::hover());
+    ui.painter().rect(
+        rect,
+        6,
+        bg,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(rect.min + Vec2::new(9., 5.), text, fg);
 }
 
 fn install_cyrillic_font(ctx: &egui::Context) {
@@ -179,15 +201,6 @@ fn install_cyrillic_font(ctx: &egui::Context) {
             );
             if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
                 family.insert(0, "segoe_ui".to_owned());
-            }
-            if let Ok(emoji_bytes) = std::fs::read(r"C:\Windows\Fonts\seguiemj.ttf") {
-                fonts.font_data.insert(
-                    "segoe_emoji".to_owned(),
-                    std::sync::Arc::new(egui::FontData::from_owned(emoji_bytes)),
-                );
-                if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-                    family.insert(1, "segoe_emoji".to_owned());
-                }
             }
             ctx.set_fonts(fonts);
             return;

@@ -1,6 +1,6 @@
 # Candidate verification
 
-This is a checklist, not a record of passing checks. Record the revision, commands, platform and actual results for each candidate. See the [0.4.1 release notes](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.4.1) for the published build. [Historical measurements](BENCHMARKS.md) are not current performance or compatibility evidence.
+This is a checklist, not a record of passing checks. Record the revision, commands, platform and actual results for each candidate. See the [0.4.2 release notes](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.4.2) for the published build. [Historical measurements](BENCHMARKS.md) are not current performance or compatibility evidence.
 
 ## Automated checks
 

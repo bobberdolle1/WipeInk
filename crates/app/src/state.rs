@@ -1,7 +1,9 @@
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
@@ -19,22 +21,31 @@ pub(crate) struct Entry {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct RecentInfo {
+    pub layers: usize,
+    pub last_used: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Preferences {
-    pub seen_intro: bool,
+    pub reopen_last: bool,
     pub autosave: bool,
     pub ui_scale: f32,
     pub recent: Vec<PathBuf>,
+    // Keep `recent` readable by previous releases, without opening project files on Home.
+    pub recent_info: BTreeMap<PathBuf, RecentInfo>,
     pub history: Vec<Entry>,
 }
 
 impl Default for Preferences {
     fn default() -> Self {
         Self {
-            seen_intro: false,
+            reopen_last: false,
             autosave: true,
             ui_scale: 1.0,
             recent: Vec::new(),
+            recent_info: BTreeMap::new(),
             history: Vec::new(),
         }
     }
@@ -70,6 +81,17 @@ impl LocalState {
         }
     }
 
+    pub(crate) fn startup_project(&self) -> Option<PathBuf> {
+        if !self.prefs.reopen_last || self.recovery().is_some_and(|path| path.is_file()) {
+            return None;
+        }
+        self.prefs
+            .recent
+            .first()
+            .filter(|path| path.is_file())
+            .cloned()
+    }
+
     pub(crate) fn recovery(&self) -> Option<PathBuf> {
         let dir = self.dir.as_ref()?;
         fs::create_dir_all(dir).ok()?;
@@ -82,10 +104,21 @@ impl LocalState {
         }
     }
 
-    pub(crate) fn remember(&mut self, path: &Path) -> io::Result<()> {
-        self.prefs.recent.retain(|entry| entry != path);
-        self.prefs.recent.insert(0, path.to_owned());
-        self.prefs.recent.truncate(MAX_RECENTS);
+    pub(crate) fn remember(&mut self, path: &Path, layers: usize) -> io::Result<()> {
+        let prefs = &mut self.prefs;
+        prefs.recent.retain(|entry| entry != path);
+        prefs.recent.insert(0, path.to_owned());
+        prefs.recent.truncate(MAX_RECENTS);
+        prefs
+            .recent_info
+            .retain(|path, _| prefs.recent.contains(path));
+        let last_used = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        prefs
+            .recent_info
+            .insert(path.to_owned(), RecentInfo { layers, last_used });
         self.persist()
     }
 
@@ -189,6 +222,29 @@ fn state_root() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn startup_respects_opt_in_missing_files_and_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("art.wipeink");
+        let mut local = super::LocalState {
+            dir: Some(dir.path().into()),
+            prefs: super::Preferences::default(),
+        };
+        std::fs::write(&path, []).unwrap();
+        local.remember(&path, 3).unwrap();
+        local.remember(&path, 4).unwrap();
+        assert_eq!(local.prefs.recent.len(), 1);
+        assert_eq!(local.prefs.recent_info[&path].layers, 4);
+        assert_eq!(local.startup_project(), None);
+        local.prefs.reopen_last = true;
+        assert_eq!(local.startup_project().as_ref(), Some(&path));
+        std::fs::write(local.recovery().unwrap(), []).unwrap();
+        assert_eq!(local.startup_project(), None);
+        local.clear_recovery();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(local.startup_project(), None);
+    }
+
     #[test]
     fn diagnostics_exclude_untrusted_or_private_text() {
         let events = "100 studio\n101 paint C:/Users/example\n102 secret\n103 checkpoint\n";

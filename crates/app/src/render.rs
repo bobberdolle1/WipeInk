@@ -98,48 +98,79 @@ impl Drop for Worker {
     }
 }
 
-fn render(project: &Project) -> Rendered {
-    let started = std::time::Instant::now();
+fn process_layer(project: &Project, index: usize) -> RgbaImage {
+    let layer = &project.layers[index];
     let limit = match project.source {
         Source::Selected => art::MAX_PROCESS_SIDE,
         Source::Flat | Source::Mannequin => body::WIDTH.max(body::HEIGHT),
     };
-    let process = |index: usize| {
-        let layer = &project.layers[index];
-        art::process(&project.assets[layer.asset].image, &layer.settings, limit)
-    };
-    let selected = project
-        .layers
-        .get(project.selected)
-        .map(|layer| (layer.asset, Arc::new(process(project.selected))));
-    let high_res = selected.as_ref().map(|(_, sketch)| {
-        if project.source == Source::Selected {
-            return Arc::clone(sketch);
+    let mut image = art::process(&project.assets[layer.asset].image, &layer.settings, limit);
+    if layer.opacity < 1.0 {
+        for pixel in image.pixels_mut() {
+            pixel[3] = (f32::from(pixel[3]) * layer.opacity).round() as u8;
         }
-        let mannequin = project.source == Source::Mannequin;
-        let processed: Vec<_> = project
-            .layers
-            .iter()
-            .enumerate()
-            .filter(|(_, layer)| !mannequin || layer.placement.region.visible_in(project.view))
-            .map(|(index, layer)| {
-                let image = if index == project.selected {
-                    Cow::Borrowed(sketch.as_ref())
-                } else {
-                    Cow::Owned(process(index))
-                };
-                (image, &layer.placement)
-            })
-            .collect();
-        let layers = processed
-            .iter()
-            .map(|(art, placement)| (art.as_ref(), *placement));
-        Arc::new(if mannequin {
-            body::compose(project.view, layers)
-        } else {
-            body::compose_flat(layers)
+    }
+    image
+}
+
+fn selected_sketch(project: &Project) -> Option<(usize, Arc<RgbaImage>)> {
+    let layer = project.layers.get(project.selected)?;
+    (layer.visible && layer.opacity > 0.0).then(|| {
+        (
+            layer.asset,
+            Arc::new(process_layer(project, project.selected)),
+        )
+    })
+}
+
+fn composition(project: &Project, selected: Option<&RgbaImage>) -> Option<Arc<RgbaImage>> {
+    if project.layers.is_empty() {
+        return None;
+    }
+    let mannequin = project.source == Source::Mannequin;
+    let processed: Vec<_> = project
+        .layers
+        .iter()
+        .enumerate()
+        .filter(|(_, layer)| {
+            layer.visible
+                && layer.opacity > 0.0
+                && (!mannequin || layer.placement.region.visible_in(project.view))
         })
-    });
+        .map(|(index, layer)| {
+            let image = match selected {
+                Some(sketch) if index == project.selected => Cow::Borrowed(sketch),
+                _ => Cow::Owned(process_layer(project, index)),
+            };
+            (image, &layer.placement)
+        })
+        .collect();
+    let layers = processed
+        .iter()
+        .map(|(art, placement)| (art.as_ref(), *placement));
+    Some(Arc::new(if mannequin {
+        body::compose(project.view, layers)
+    } else {
+        body::compose_flat(layers)
+    }))
+}
+
+/// Unquantized output for library previews, without preparing a paint plan.
+pub(crate) fn preview(project: &Project) -> Option<Arc<RgbaImage>> {
+    match project.source {
+        Source::Selected => selected_sketch(project).map(|(_, image)| image),
+        Source::Flat | Source::Mannequin => composition(project, None),
+    }
+}
+
+fn render(project: &Project) -> Rendered {
+    let started = std::time::Instant::now();
+    let selected = selected_sketch(project);
+    let sketch = selected.as_ref().map(|(_, sketch)| sketch);
+    let high_res = match project.source {
+        Source::Selected => sketch.cloned(),
+        Source::Flat | Source::Mannequin => composition(project, sketch.map(Arc::as_ref)),
+    };
     let target = high_res
         .as_deref()
         .map_or_else(RgbaImage::default, |image| {
@@ -182,12 +213,12 @@ mod tests {
             });
             project.layers.push(Layer {
                 asset,
-                settings: art::Adjustments::default(),
                 placement: body::Placement {
                     region,
                     mode: body::Mode::Fill,
                     ..body::Placement::default()
                 },
+                ..Layer::default()
             });
         }
         project
@@ -229,6 +260,41 @@ mod tests {
         let (_, sketch) = output.selected.as_ref().unwrap();
         assert_eq!(sketch[(0, 0)], project.assets[1].image[(0, 0)]);
         assert_plan_matches(&output, &reopened);
+    }
+
+    #[test]
+    fn hidden_selection_never_leaks_into_output_or_suppresses_other_layers() {
+        let mut project = layers();
+        project.layers[1].visible = false;
+        let output = render(&project);
+        assert!(output.high_res.is_none());
+        assert!(output.plan.is_err());
+        project.layers[0].locked = true;
+        project.layers[0].opacity = 0.5;
+        for source in [Source::Flat, Source::Mannequin] {
+            project.source = source;
+            let output = render(&project);
+            let ink = output.high_res.as_deref().unwrap();
+            assert_eq!(ink[(180, 139)].0, [240, 16, 16, 128]);
+            assert_eq!(preview(&project).as_deref(), Some(ink));
+            assert_plan_matches(&output, &project);
+        }
+    }
+
+    #[test]
+    fn opacity_multiplies_existing_alpha_before_compositing() {
+        let mut project = layers();
+        Arc::make_mut(&mut project.assets[1].image)
+            .pixels_mut()
+            .for_each(|pixel| pixel[3] = 128);
+        project.layers[1].opacity = 0.5;
+        let selected = preview(&project).unwrap();
+        assert_eq!(selected[(0, 0)][3], 64);
+        project.source = Source::Flat;
+        let flat = preview(&project).unwrap();
+        assert_eq!(flat[(180, 240)].0, [180, 22, 76, 255]);
+        project.layers[1].opacity = 0.0;
+        assert_eq!(preview(&project).unwrap()[(180, 240)].0, [240, 16, 16, 255]);
     }
 
     #[test]

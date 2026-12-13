@@ -36,9 +36,10 @@ use windows_sys::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetActiveWindow, GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, IsWindowEnabled,
-    MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_MOVE_NOCOALESCE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    GetActiveWindow, GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
+    IsWindowEnabled, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSE_EVENT_FLAGS,
+    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
+    MOUSEEVENTF_MOVE_NOCOALESCE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
     MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_LWIN,
     VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RWIN, VK_SHIFT, VK_XBUTTON1, VK_XBUTTON2,
 };
@@ -61,6 +62,15 @@ unsafe extern "system" {
 }
 
 pub type Point = [i32; 2];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TattooView {
+    Front,
+    Right,
+    Back,
+    Left,
+    Reset,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Geometry {
@@ -625,7 +635,12 @@ impl DesktopTarget {
         validate_capture_size(geometry.size)?;
         let root = self.0.root.hwnd();
         let fg_match = root_ancestor(foreground()) == root;
-        let overlapped = own_window_overlaps(root, geometry.origin, geometry.size);
+        let overlapped = own_window_overlaps(
+            root,
+            geometry.origin,
+            geometry.size,
+            self.0.kind == TargetKind::Rust,
+        );
         if self.0.kind == TargetKind::Rust {
             if !fg_match || overlapped {
                 return Err(
@@ -714,7 +729,7 @@ impl DesktopTarget {
         }
         let root = self.0.root.hwnd();
         let fg_match = root_ancestor(foreground()) == root;
-        let overlapped = own_window_overlaps(root, origin, size);
+        let overlapped = own_window_overlaps(root, origin, size, false);
         if self.0.kind == TargetKind::Rust {
             if !fg_match || overlapped {
                 return Err(
@@ -912,15 +927,52 @@ impl DesktopTarget {
         wait_precise(UI_POST_CLICK_SETTLE, || pacing.check_near(to, to, false))
     }
 
-    /// Rust orbits on relative mouse events. Absolute pointer moves only move the
-    /// cursor, and left-dragging can put ink on the model.
-    pub fn orbit_viewport(
+    /// Num1/Num3 select absolute axes. Ctrl+Q/E roll the canvas instead.
+    pub fn tattoo_view(
+        &self,
+        geometry: Geometry,
+        view: TattooView,
+        stop: &AtomicBool,
+    ) -> Result<(), String> {
+        let _dpi = DpiScope::physical()?;
+        self.check_ready(geometry, false)?;
+        let pacing = Pacing {
+            root: self.0.root.hwnd(),
+            stop,
+        };
+        pacing.check(false)?;
+        let scan = match view {
+            TattooView::Front | TattooView::Back => 0x4f,
+            TattooView::Right | TattooView::Left => 0x51,
+            TattooView::Reset => 0x13,
+        };
+        let ctrl = matches!(
+            view,
+            TattooView::Back | TattooView::Left | TattooView::Reset
+        );
+        let modifier = ctrl.then(|| KeyHold::press(0x1d)).transpose()?;
+        let check = || pacing.check_except(HeldButton::None, ctrl.then_some(VK_CONTROL));
+        wait_precise(UI_POST_CLICK_SETTLE, check)?;
+        let key = KeyHold::press(scan)?;
+        wait_precise(UI_CLICK_HOLD, check)?;
+        key.release()?;
+        wait_precise(UI_POST_CLICK_SETTLE, check)?;
+        if let Some(key) = modifier {
+            key.release()?;
+        }
+        thread::sleep(INPUT_CHECK_INTERVAL);
+        wait_precise(Duration::from_millis(350), || pacing.check(false))
+    }
+
+    /// Shift + right drag pans vertically without changing the selected axis.
+    pub fn pan_tattoo(
         &self,
         geometry: Geometry,
         viewport_right: u32,
-        delta: Point,
+        counts: i32,
         stop: &AtomicBool,
     ) -> Result<(), String> {
+        let delta = [0, -counts];
         let _dpi = DpiScope::physical()?;
         self.check_ready(geometry, false)?;
         let viewport_right = viewport_right.min(geometry.size[0]);
@@ -946,13 +998,16 @@ impl DesktopTarget {
             previous = next;
             pacing.move_and_settle(desktop, center, false, INITIAL_SETTLE_WAIT)?;
             wait_precise(UI_HOVER_SETTLE, || pacing.check_near(center, center, false))?;
+            let shift = KeyHold::press(0x2a)?;
+            let check = |held| pacing.check_except(held, Some(VK_SHIFT));
+            wait_precise(UI_POST_CLICK_SETTLE, || check(HeldButton::None))?;
             let button = MouseHold::press(true)?;
             let steps = orbit_magnitude(chunk).div_ceil(ORBIT_PACKET_COUNTS);
             let orbit = (|| {
                 let mut last = center;
                 let mut sent = [0; 2];
                 for step in 1..=steps {
-                    wait_precise(ORBIT_MOVE_DWELL, || pacing.check_with(HeldButton::Right))?;
+                    wait_precise(ORBIT_MOVE_DWELL, || check(HeldButton::Right))?;
                     let cursor = physical_cursor()?;
                     let client = [
                         cursor[0] - geometry.origin[0],
@@ -974,7 +1029,7 @@ impl DesktopTarget {
                     )?;
                     sent = next;
                 }
-                wait_precise(ORBIT_MOVE_DWELL, || pacing.check_with(HeldButton::Right))
+                wait_precise(ORBIT_MOVE_DWELL, || check(HeldButton::Right))
             })();
             release_mouse_hold(orbit, button)?;
             // SendInput queues the release. Do not start the next batch
@@ -982,12 +1037,14 @@ impl DesktopTarget {
             // can be mistaken for a competing user press.
             let release_deadline = Instant::now() + UI_POST_CLICK_SETTLE;
             while key_down(VK_RBUTTON) {
-                pacing.check_with(HeldButton::Right)?;
+                check(HeldButton::Right)?;
                 if Instant::now() >= release_deadline {
                     return Err("Release the right mouse button before rotating.".into());
                 }
                 thread::sleep(Duration::from_millis(1));
             }
+            shift.release()?;
+            thread::sleep(INPUT_CHECK_INTERVAL);
         }
         wait_precise(UI_POST_CLICK_SETTLE, || pacing.check(false))
     }
@@ -1021,28 +1078,6 @@ impl DesktopTarget {
             )?;
         }
         wait_precise(UI_POST_CLICK_SETTLE, || pacing.check(false))
-    }
-
-    /// Clicks a client-space UI button (e.g. top-left `↺ ✛ ↻` viewport controls or Bucket tool)
-    /// using `click_ui`. Returns `Ok(true)` if clicked, `Ok(false)` if stopped via `stop`.
-    #[allow(dead_code)]
-    pub fn reset_viewport_or_click(
-        &self,
-        geometry: Geometry,
-        point_client: [f32; 2],
-        stop: &AtomicBool,
-    ) -> Result<bool, String> {
-        if stop.load(Ordering::Acquire) {
-            return Ok(false);
-        }
-        if !point_client[0].is_finite() || !point_client[1].is_finite() {
-            return Err("UI control point must be finite.".into());
-        }
-        let point = geometry.client_to_screen(point_client);
-        match self.click_ui(geometry, point, stop) {
-            Ok(()) => Ok(!stop.load(Ordering::Acquire)),
-            Err(err) => cancel_or_err(stop, err),
-        }
     }
 
     /// Sets the size before painting. For auto-detected tracks, verify the live fill instead
@@ -1225,14 +1260,6 @@ fn release_mouse_hold(result: Result<(), String>, button: MouseHold) -> Result<(
     }
 }
 
-fn cancel_or_err(stop: &AtomicBool, err: String) -> Result<bool, String> {
-    if stop.load(Ordering::Acquire) {
-        Ok(false)
-    } else {
-        Err(err)
-    }
-}
-
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct VirtualScreen {
     origin: Point,
@@ -1295,6 +1322,45 @@ impl HeldButton {
     }
 }
 
+/// Screen capture and checkpoint writes can outlast an entire Esc press.
+/// Latch it independently, without registering a hotkey that would hide Esc from Rust.
+pub(crate) fn with_escape_stop<T>(
+    stop: &AtomicBool,
+    work: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    use std::sync::mpsc::{self, RecvTimeoutError};
+
+    thread::scope(|scope| {
+        let (done, finished) = mpsc::channel::<()>();
+        if key_down(VK_ESCAPE) {
+            stop.store(true, Ordering::Release);
+            return Err("Emergency stop requested.".into());
+        }
+        thread::Builder::new()
+            .name("paint-escape".into())
+            .spawn_scoped(scope, move || {
+                while !stop.load(Ordering::Acquire) {
+                    // SAFETY: VK_ESCAPE is a valid virtual key. Sample the held bit
+                    // and also honor the recent-press bit if Windows provides it.
+                    let state = unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE)) };
+                    if state < 0 || state & 1 != 0 {
+                        stop.store(true, Ordering::Release);
+                        break;
+                    }
+                    if finished.recv_timeout(Duration::from_millis(2))
+                        != Err(RecvTimeoutError::Timeout)
+                    {
+                        break;
+                    }
+                }
+            })
+            .map_err(|error| format!("Cannot start external painting worker: {error}"))?;
+        let result = work();
+        drop(done);
+        result
+    })
+}
+
 struct Pacing<'a> {
     root: HWND,
     stop: &'a AtomicBool,
@@ -1306,6 +1372,10 @@ impl Pacing<'_> {
     }
 
     fn check_with(&self, held: HeldButton) -> Result<(), String> {
+        self.check_except(held, None)
+    }
+
+    fn check_except(&self, held: HeldButton, modifier: Option<u16>) -> Result<(), String> {
         if self.stop.load(Ordering::Acquire) {
             return Err("External drawing was stopped.".into());
         }
@@ -1319,7 +1389,7 @@ impl Pacing<'_> {
         if mouse_buttons_down_with(held)
             || [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
                 .into_iter()
-                .any(key_down)
+                .any(|key| Some(key) != modifier && key_down(key))
         {
             return Err("Release mouse buttons and modifier keys before drawing.".into());
         }
@@ -1525,6 +1595,48 @@ fn rotation_step_point(start: Point, end: Point, step: usize, steps: usize) -> P
         (i64::from(start[0]) + (dx * step + (total / 2) * dx.signum()) / total) as i32,
         (i64::from(start[1]) + (dy * step + (total / 2) * dy.signum()) / total) as i32,
     ]
+}
+
+struct KeyHold(u16);
+
+impl KeyHold {
+    fn send(scan: u16, up: bool) -> Result<(), String> {
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wScan: scan,
+                    dwFlags: KEYEVENTF_SCANCODE | if up { KEYEVENTF_KEYUP } else { 0 },
+                    ..Default::default()
+                },
+            },
+        };
+        // SAFETY: the initialized keyboard member matches the type and lives through SendInput.
+        if unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) } == 1 {
+            Ok(())
+        } else {
+            Err("Windows rejected camera input.".into())
+        }
+    }
+
+    fn press(scan: u16) -> Result<Self, String> {
+        Self::send(scan, false)?;
+        Ok(Self(scan))
+    }
+
+    fn release(mut self) -> Result<(), String> {
+        Self::send(self.0, true)?;
+        self.0 = 0;
+        Ok(())
+    }
+}
+
+impl Drop for KeyHold {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            let _ = Self::send(self.0, true);
+        }
+    }
 }
 
 struct MouseHold {
@@ -1786,9 +1898,18 @@ fn crop_rgba(source: &RgbaImage, [ox, oy]: [u32; 2], [w, h]: [u32; 2]) -> RgbaIm
     image::imageops::crop_imm(source, ox, oy, w, h).to_image()
 }
 
-/// Checks only WipeInk's own windows (e.g., Monitor overlay) above `root` during capture,
-/// so we use `PrintWindow` instead of capturing our own overlay on top of the target.
-fn own_window_overlaps(root: HWND, origin: Point, size: [u32; 2]) -> bool {
+fn is_monitor_window(hwnd: HWND) -> bool {
+    matches!(
+        read_window_title(hwnd).as_str(),
+        "Монитор WipeInk" | "WipeInk Monitor"
+    )
+}
+
+/// Checks only WipeInk's own windows above `root` during capture.
+/// When `ignore_monitor` is set (for live Rust watchdog captures), skips the compact
+/// always-on-top session monitor HUD so it does not self-block `BitBlt` while the
+/// watchdog still validates the palette, slider, and brush controls directly on pixels.
+fn own_window_overlaps(root: HWND, origin: Point, size: [u32; 2], ignore_monitor: bool) -> bool {
     // SAFETY: GetCurrentProcessId has no pointer arguments.
     let own_pid = unsafe { GetCurrentProcessId() };
     let right = i64::from(origin[0]) + i64::from(size[0]);
@@ -1807,6 +1928,9 @@ fn own_window_overlaps(root: HWND, origin: Point, size: [u32; 2]) -> bool {
             let mut pid = 0;
             GetWindowThreadProcessId(window, &mut pid);
             if pid != own_pid {
+                continue;
+            }
+            if ignore_monitor && is_monitor_window(window) {
                 continue;
             }
             let mut rect = RECT::default();
@@ -2370,17 +2494,6 @@ mod tests {
             }
             assert_eq!(last, delta);
         }
-    }
-
-    #[test]
-    fn viewport_stop_cancellation_returns_ok_false_when_stopped() {
-        let stop = AtomicBool::new(true);
-        assert_eq!(cancel_or_err(&stop, "stopped".into()), Ok(false));
-        stop.store(false, Ordering::Release);
-        assert_eq!(
-            cancel_or_err(&stop, "focus lost".into()),
-            Err("focus lost".into())
-        );
     }
 
     #[test]

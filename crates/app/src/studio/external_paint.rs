@@ -1,4 +1,7 @@
-mod preflight;
+mod calibration;
+pub(super) mod feedback;
+pub(super) mod preflight;
+mod simulation;
 
 use std::{
     collections::hash_map::DefaultHasher,
@@ -16,14 +19,15 @@ use std::{
 };
 
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Stroke, Ui, Vec2};
+use feedback::error_text;
 use image::{Rgba, RgbaImage, imageops::FilterType};
 use serde::{Deserialize, Serialize};
 use wipeink_core::{
-    art, creative,
+    creative,
     execution::{self, ExecutionState},
     external::{self, ArtworkFit, BrushRange, Canvas, Mapping, Mode, Swatch},
     plan::Quality,
-    vision::{self, BodyZone, EditorKind, Mask, PixelPoint, PixelRect, ViewportControls},
+    vision::{self, BodyZone, EditorKind, Mask, PixelPoint, PixelRect},
 };
 
 use super::{
@@ -32,16 +36,16 @@ use super::{
     has_opaque_background,
     i18n::{Lang, tr},
     is_camo_name,
-    session::{CheckpointTarget, PaintCheckpoint, app_data_dir},
+    session::{CheckpointTarget, OVERLAP, PaintCheckpoint, app_data_dir},
 };
 use crate::{
     external_hotkeys::{Hotkeys, Key},
     external_win::{
-        self, DesktopTarget, Geometry, Point, SpeedPreset, TargetKind, WindowCandidate,
+        self, DesktopTarget, Geometry, Point, SpeedPreset, TargetKind, TattooView, WindowCandidate,
     },
     monitor::{Action, RunState, Snapshot},
     state::Entry,
-    widgets::{self, ACCENT, MUTED, SUCCESS},
+    widgets::{self, ACCENT, Icon, MUTED, SUCCESS},
 };
 
 const CALIBRATION_FILE: &str = "wipeink_external_calibration.json";
@@ -57,33 +61,27 @@ pub(super) enum Capture {
     SliderEnd,
     Fine,
     Coarse,
-    BrushLeft,
-    BrushRight,
 }
 
 impl Capture {
     fn prompt(self, lang: Lang) -> &'static str {
         match (self, lang) {
-            (Self::Target, Lang::Ru) => "Переключитесь на окно Rust",
+            (Self::Target, Lang::Ru) => "Переключитесь на Rust или другое целевое окно",
             (Self::Target, Lang::En) => "Focus Rust or your target window",
-            (Self::First, Lang::Ru) => "Наведите курсор на левый верхний угол области тату",
-            (Self::First, Lang::En) => "Point at the upper-left tattoo canvas corner",
-            (Self::Last, Lang::Ru) => "Наведите курсор на правый нижний угол области тату",
-            (Self::Last, Lang::En) => "Point at the lower-right tattoo canvas corner",
+            (Self::First, Lang::Ru) => "Наведите курсор на левый верхний угол холста",
+            (Self::First, Lang::En) => "Point at the upper-left canvas corner",
+            (Self::Last, Lang::Ru) => "Наведите курсор на правый нижний угол холста",
+            (Self::Last, Lang::En) => "Point at the lower-right canvas corner",
             (Self::Swatch, Lang::Ru) => "Наведите курсор на центр нужного цвета в палитре",
             (Self::Swatch, Lang::En) => "Point at the center of a palette swatch",
             (Self::SliderStart, Lang::Ru) => "Наведите на левый край ползунка РАЗМЕР",
-            (Self::SliderStart, Lang::En) => "Point at the left end of the РАЗМЕР slider",
+            (Self::SliderStart, Lang::En) => "Point at the left end of the Size slider",
             (Self::SliderEnd, Lang::Ru) => "Наведите на правый край ползунка РАЗМЕР",
-            (Self::SliderEnd, Lang::En) => "Point at the right end of the РАЗМЕР slider",
+            (Self::SliderEnd, Lang::En) => "Point at the right end of the Size slider",
             (Self::Fine, Lang::Ru) => "Наведите на кнопку тонкой кисти",
             (Self::Fine, Lang::En) => "Point at the small brush button",
             (Self::Coarse, Lang::Ru) => "Наведите на кнопку толстой кисти",
             (Self::Coarse, Lang::En) => "Point at the large brush button",
-            (Self::BrushLeft, Lang::Ru) => "Наведите на левый край тестовой точки",
-            (Self::BrushLeft, Lang::En) => "Point at the left edge of an opaque test mark",
-            (Self::BrushRight, Lang::Ru) => "Наведите на правый край тестовой точки",
-            (Self::BrushRight, Lang::En) => "Point at the right edge of the test mark",
         }
     }
 }
@@ -147,6 +145,18 @@ impl From<SavedSwatch> for Swatch {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct EditorBrushCal {
+    pub(super) editor: EditorKind,
+    pub(super) window_size: [u32; 2],
+    pub(super) dpi: u32,
+    pub(super) slider_min_px: f32,
+    pub(super) brush_min_px: u32,
+    pub(super) brush_max_px: u32,
+    pub(super) opacity: u8,
+    pub(super) probed: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct CalibrationProfile {
@@ -157,8 +167,15 @@ pub(super) struct CalibrationProfile {
     pub(super) swatches: Vec<SavedSwatch>,
     pub(super) slider_track: Option<[Point; 2]>,
     pub(super) brush_points: [Option<Point>; 2],
+    #[serde(default = "default_slider_min_px")]
+    pub(super) slider_min_px: f32,
     pub(super) brush_min_px: u32,
     pub(super) brush_max_px: u32,
+    #[serde(default)]
+    pub(super) editor_calibrations: Vec<EditorBrushCal>,
+    #[serde(default = "default_true")]
+    pub(super) auto_probe_on_start: bool,
+    opacity: u8,
     pub(super) use_multi_brush: bool,
     pub(super) coarse_radius: u8,
     pub(super) speed: SavedSpeed,
@@ -171,7 +188,6 @@ pub(super) struct CalibrationProfile {
     pub(super) mural_cols: u8,
     pub(super) mural_rows: u8,
     pub(super) mural_tile: usize,
-    orbit_step_counts: i32,
     pub(super) record_timelapse: bool,
     pub(super) stretch_fill: bool,
     pub(super) artwork_fit: ArtworkFit,
@@ -181,6 +197,10 @@ pub(super) struct CalibrationProfile {
 
 const fn default_true() -> bool {
     true
+}
+
+const fn default_slider_min_px() -> f32 {
+    1.0
 }
 
 impl Default for CalibrationProfile {
@@ -193,8 +213,12 @@ impl Default for CalibrationProfile {
             swatches: Vec::new(),
             slider_track: None,
             brush_points: [None; 2],
-            brush_min_px: 2,
-            brush_max_px: 32,
+            slider_min_px: 1.0,
+            brush_min_px: 3,
+            brush_max_px: 100,
+            editor_calibrations: Vec::new(),
+            auto_probe_on_start: true,
+            opacity: calibration::SIGN_OPACITY_DEFAULT,
             use_multi_brush: true,
             coarse_radius: 4,
             speed: SavedSpeed::Fast,
@@ -207,7 +231,6 @@ impl Default for CalibrationProfile {
             mural_cols: 1,
             mural_rows: 1,
             mural_tile: 0,
-            orbit_step_counts: 640,
             record_timelapse: false,
             stretch_fill: false,
             artwork_fit: ArtworkFit::Contain,
@@ -233,14 +256,20 @@ impl CalibrationProfile {
 
     pub(super) fn sanitize(&mut self) {
         self.brush_min_px = self.brush_min_px.clamp(1, 64);
-        self.brush_max_px = self.brush_max_px.clamp(self.brush_min_px, 128);
+        self.brush_max_px = self.brush_max_px.clamp(self.brush_min_px, 512);
+        self.slider_min_px = if self.slider_min_px.is_finite() {
+            self.slider_min_px.clamp(1.0, self.brush_min_px as f32)
+        } else {
+            1.0
+        };
+        self.editor_calibrations.truncate(8);
+        self.opacity = self.opacity.max(1);
         self.alpha_threshold = self.alpha_threshold.max(1);
         self.tile_repeat = self.tile_repeat.clamp(1, 3);
         self.mural_cols = self.mural_cols.clamp(1, 3);
         self.mural_rows = self.mural_rows.clamp(1, 3);
         let mural_total = usize::from(self.mural_cols) * usize::from(self.mural_rows);
         self.mural_tile = self.mural_tile.min(mural_total.saturating_sub(1));
-        self.orbit_step_counts = self.orbit_step_counts.clamp(200, 1_200);
         self.swatches.truncate(256);
         if let Some([a, b]) = self.slider_track {
             let width = (b[0] - a[0]).abs();
@@ -249,10 +278,6 @@ impl CalibrationProfile {
                 self.slider_track = None;
             }
         }
-    }
-
-    pub(super) fn slider_width_px(&self) -> Option<i32> {
-        self.slider_track.map(|[a, b]| (b[0] - a[0]).abs())
     }
 
     fn load() -> Self {
@@ -272,24 +297,21 @@ impl CalibrationProfile {
     }
 
     pub(super) fn save(&self) {
-        let Some(path) = calibration_path() else {
-            return;
-        };
-        let Some(dir) = path.parent() else {
-            return;
-        };
-        if fs::create_dir_all(dir).is_err() {
-            return;
-        }
-        let Ok(bytes) = serde_json::to_vec_pretty(self) else {
-            return;
-        };
-        if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir)
-            && tmp.write_all(&bytes).is_ok()
-            && tmp.as_file().sync_all().is_ok()
-        {
-            let _ = tmp.persist(path);
-        }
+        let _ = self.try_save();
+    }
+
+    fn try_save(&self) -> std::io::Result<()> {
+        let path = calibration_path().ok_or_else(|| std::io::Error::other("No data directory"))?;
+        let dir = path
+            .parent()
+            .expect("calibration_path includes the file name");
+        fs::create_dir_all(dir)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        let bytes = serde_json::to_vec_pretty(self)?;
+        tmp.write_all(&bytes)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(path)?;
+        Ok(())
     }
 
     fn shift_by(&mut self, dx: i32, dy: i32) {
@@ -323,7 +345,7 @@ impl CalibrationProfile {
 pub(super) struct AttachedTarget {
     pub(super) target: DesktopTarget,
     pub(super) geometry: Geometry,
-    pub(super) capture: RgbaImage,
+    pub(super) capture: Arc<RgbaImage>,
     capture_tex: egui::TextureHandle,
 }
 
@@ -362,16 +384,7 @@ pub(super) struct Verification {
     pub(super) target_pixels: usize,
     pub(super) matched_pixels: usize,
     pub(super) missed_pixels: usize,
-    pub(super) touchup_target: RgbaImage,
     pub(super) overlay_tex: Option<egui::TextureHandle>,
-}
-
-#[derive(Clone, Copy)]
-enum RotateAction {
-    Left90,
-    Flip180,
-    Right90,
-    Reset,
 }
 
 struct RotateOutcome {
@@ -395,8 +408,8 @@ pub(super) struct ExternalPaint {
     pub(super) bucket_tool: Option<PixelPoint>,
     pub(super) hard_brush_tool: Option<PixelPoint>,
     pub(super) brush_slot1: Option<PixelPoint>,
+    pub(super) undo_tool: Option<PixelPoint>,
     verify_brush_slider: bool,
-    pub(super) rotate_controls: Option<ViewportControls>,
     body_mask: Option<Arc<Mask>>,
     body_mask_tex: Option<egui::TextureHandle>,
     body_mask_locked: bool,
@@ -405,17 +418,16 @@ pub(super) struct ExternalPaint {
     tattoo_overlay_cache: Option<(u64, egui::TextureHandle)>,
     preflight: preflight::Preflight,
     pub(super) aspect_lock: bool,
-    pub(super) preview_rust_palette: bool,
+    simulate_surface: bool,
     pub(super) overlay_opacity: f32,
     pub(super) preview_zoom: f32,
     rect_drag: Option<RectDrag>,
-    brush_first: Option<Point>,
     pub(super) job: Option<Job>,
     job_is_touchup: bool,
     job_target_label: String,
     job_logged: bool,
     pub(super) last_expected_target: Option<Arc<RgbaImage>>,
-    last_placement: Option<(Canvas, Mapping)>,
+    last_placement: Option<simulation::Placement>,
     pub(super) verification: Option<Verification>,
     pub(super) verify_tolerance: u8,
     pub(super) message: String,
@@ -430,6 +442,10 @@ pub(super) struct ExternalPaint {
     exports: TimelapseExports,
     pub(super) last_timelapse_path: Option<PathBuf>,
     rotate_rx: Option<mpsc::Receiver<Result<RotateOutcome, String>>>,
+    probe_rx: Option<mpsc::Receiver<Result<calibration::ProbeOutcome, String>>>,
+    probe_attempted: Option<(EditorKind, [u32; 2], u32)>,
+    pending_start_after_probe: bool,
+    pending_start_confirmed: bool,
     generation: u64,
 }
 
@@ -441,23 +457,31 @@ impl Default for ExternalPaint {
 
 impl ExternalPaint {
     pub(super) fn load() -> Self {
+        Self::new(
+            CalibrationProfile::load(),
+            Arc::new(AtomicBool::new(false)),
+            TimelapseExports::default(),
+        )
+    }
+
+    fn new(profile: CalibrationProfile, stop: Arc<AtomicBool>, exports: TimelapseExports) -> Self {
         let checkpoint = PaintCheckpoint::load();
         Self {
             keys: None,
-            stop: Arc::new(AtomicBool::new(false)),
+            stop,
             armed: None,
             windows: Vec::new(),
             selected_hwnd: None,
             has_auto_scanned: false,
-            profile: CalibrationProfile::load(),
+            profile,
             attached: None,
             detected_editor: None,
             detected_sign_canvas: None,
             bucket_tool: None,
             hard_brush_tool: None,
             brush_slot1: None,
+            undo_tool: None,
             verify_brush_slider: false,
-            rotate_controls: None,
             body_mask: None,
             body_mask_tex: None,
             body_mask_locked: false,
@@ -466,11 +490,10 @@ impl ExternalPaint {
             tattoo_overlay_cache: None,
             preflight: preflight::Preflight::default(),
             aspect_lock: true,
-            preview_rust_palette: false,
-            overlay_opacity: 0.78,
+            simulate_surface: true,
+            overlay_opacity: 1.0,
             preview_zoom: 1.0,
             rect_drag: None,
-            brush_first: None,
             job: None,
             job_is_touchup: false,
             job_target_label: String::new(),
@@ -488,11 +511,31 @@ impl ExternalPaint {
             swatches_dirty_for_palette: false,
             checkpoint_error: checkpoint.as_ref().err().cloned(),
             saved_checkpoint: checkpoint.ok().flatten().map(Arc::new),
-            exports: TimelapseExports::default(),
+            exports,
             last_timelapse_path: None,
             rotate_rx: None,
+            probe_rx: None,
+            probe_attempted: None,
+            pending_start_after_probe: false,
+            pending_start_confirmed: false,
             generation: 0,
         }
+    }
+
+    pub(super) fn reset_preferences(&mut self) -> bool {
+        if self.busy() || self.rotate_rx.is_some() || self.probe_rx.is_some() {
+            return false;
+        }
+        let profile = CalibrationProfile::default();
+        if profile.try_save().is_err() {
+            return false;
+        }
+        // Keep the registered stop shortcut and any outstanding GIF exports alive.
+        let mut fresh = Self::new(profile, Arc::clone(&self.stop), self.exports.clone());
+        fresh.keys = self.keys.take();
+        fresh.last_timelapse_path = self.last_timelapse_path.take();
+        *self = fresh;
+        true
     }
 
     pub(super) fn topbar_status(&self, lang: Lang) -> (String, bool) {
@@ -505,7 +548,7 @@ impl ExternalPaint {
             return (
                 format!(
                     "{}: {} / {}",
-                    progress.state.label(),
+                    progress.label(lang),
                     progress.sent,
                     progress.total
                 ),
@@ -516,7 +559,7 @@ impl ExternalPaint {
             return (
                 format!(
                     "{} ({}×{})",
-                    attached.target.label(),
+                    target_name(attached.target.label(), lang),
                     attached.geometry.size[0],
                     attached.geometry.size[1]
                 ),
@@ -562,6 +605,10 @@ impl ExternalPaint {
         self.stop();
         self.job = None;
         self.armed = None;
+        self.pending_start_after_probe = false;
+        self.pending_start_confirmed = false;
+        self.preflight = preflight::Preflight::default();
+        self.hotkey_start_requested = false;
     }
 
     pub(super) fn tick(
@@ -574,9 +621,72 @@ impl ExternalPaint {
             self.stop();
         }
 
-        if self.rotate_rx.is_none() && !self.busy() && self.stop.load(Ordering::Acquire) {
+        let stopped = self.stop.load(Ordering::Acquire);
+        if self.rotate_rx.is_none() && self.probe_rx.is_none() && !self.busy() && stopped {
             self.armed = None;
+            self.pending_start_after_probe = false;
+            self.pending_start_confirmed = false;
+            if let Some(Ok(preview)) = &mut self.preflight.result {
+                preview.confirmed = false;
+            }
             self.stop.store(false, Ordering::Release);
+        }
+
+        if let Some(rx) = &self.probe_rx {
+            match rx.try_recv() {
+                Ok(Ok(outcome)) => {
+                    self.probe_rx = None;
+                    self.apply_probe_outcome(ctx, outcome, lang);
+                }
+                Ok(Err(err)) => {
+                    self.probe_rx = None;
+                    if self.pending_start_after_probe {
+                        let note = tr(
+                            lang,
+                            "Авто-замер пропущен, используются настройки по умолчанию",
+                            "Auto-probe skipped, using default calibration",
+                        );
+                        self.report(format!("{note}: {err}"), false);
+                    } else {
+                        self.report(err, true);
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.probe_rx = None;
+                    if self.pending_start_after_probe {
+                        self.report(
+                            tr(
+                                lang,
+                                "Авто-замер прерван, используются настройки по умолчанию.",
+                                "Auto-probe interrupted, using default calibration.",
+                            ),
+                            false,
+                        );
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if self.pending_start_after_probe && self.probe_rx.is_none() {
+            if self.stop.load(Ordering::Acquire) {
+                self.pending_start_after_probe = false;
+                self.pending_start_confirmed = false;
+                self.report(tr(lang, "Запуск отменён.", "Start cancelled."), false);
+                return None;
+            }
+            if let Some(result) = &mut self.preflight.result {
+                if self.pending_start_confirmed
+                    && let Ok(preview) = result
+                {
+                    preview.confirmed = true;
+                }
+                self.pending_start_after_probe = false;
+                self.pending_start_confirmed = false;
+                self.hotkey_start_requested = true;
+            } else {
+                ctx.request_repaint();
+            }
         }
 
         if let Some(rx) = &self.rotate_rx {
@@ -588,7 +698,7 @@ impl ExternalPaint {
                     self.attached = Some(AttachedTarget {
                         target: outcome.target,
                         geometry: outcome.geometry,
-                        capture: outcome.capture,
+                        capture: Arc::new(outcome.capture),
                         capture_tex,
                     });
                     self.body_mask_locked = false;
@@ -626,8 +736,9 @@ impl ExternalPaint {
                     crate::state::log_error("gif");
                     self.report(
                         format!(
-                            "{}: {error}",
-                            tr(lang, "Ошибка сохранения GIF", "GIF export failed")
+                            "{}: {}",
+                            tr(lang, "Ошибка сохранения GIF", "GIF export failed"),
+                            error_text(lang, &error)
                         ),
                         true,
                     );
@@ -658,11 +769,7 @@ impl ExternalPaint {
             } else {
                 ""
             };
-            let target_name = if self.job_target_label.is_empty() {
-                tr(lang, "Внешнее окно", "External window")
-            } else {
-                self.job_target_label.as_str()
-            };
+            let target_name = target_name(&self.job_target_label, lang);
             finished_entry = Some(Entry {
                 plan: format!("{target_name}{suffix}"),
                 strokes: progress.sent,
@@ -689,8 +796,9 @@ impl ExternalPaint {
                         Err(error) => self.report(error, true),
                     }
                 }
+                Key::StartResume if stopped => {}
                 Key::StartResume if self.busy() => self.command(Command::StartResume),
-                Key::StartResume if !self.busy() && self.is_prepared() => {
+                Key::StartResume if self.job.is_none() && self.is_prepared() => {
                     self.hotkey_start_requested = true;
                 }
                 _ => {}
@@ -700,34 +808,25 @@ impl ExternalPaint {
         finished_entry
     }
 
-    pub(super) fn scan_windows(&mut self, ctx: &egui::Context, silent_capture: bool) {
+    pub(super) fn scan_windows(&mut self, ctx: &egui::Context, auto_capture: Option<Lang>) {
         self.has_auto_scanned = true;
         self.ensure_hotkeys(ctx);
-        self.windows = external_win::list_windows();
-        let still_present = self
+        let windows = external_win::list_windows();
+        let previous = self
             .selected_hwnd
-            .is_some_and(|hwnd| self.windows.iter().any(|w| w.hwnd == hwnd));
-        if !still_present {
-            self.selected_hwnd = self
-                .windows
-                .iter()
-                .find(|w| w.kind == TargetKind::Rust)
-                .map(|w| w.hwnd)
-                .or_else(|| self.windows.first().map(|w| w.hwnd));
-        }
+            .and_then(|hwnd| self.windows.iter().find(|w| w.hwnd == hwnd));
+        self.selected_hwnd = preferred_window(&windows, previous);
+        self.windows = windows;
 
-        if silent_capture
+        if let Some(lang) = auto_capture
             && self.attached.is_none()
-            && let Some(rust_cand) = self.windows.iter().find(|w| w.kind == TargetKind::Rust)
+            && let Some(hwnd) = self.selected_hwnd
+            && let Ok(target) = DesktopTarget::from_hwnd(hwnd)
+            && target.kind() == TargetKind::Rust
+            && let Ok((geom, capture)) = target.capture_client_with_geometry()
         {
-            let hwnd = rust_cand.hwnd;
-            self.selected_hwnd = Some(hwnd);
-            if let Ok(target) = DesktopTarget::from_hwnd(hwnd)
-                && let Ok((geom, capture)) = target.capture_client_with_geometry()
-            {
-                let msg = self.apply_capture(ctx, target, geom, capture, true, Lang::default());
-                self.report(msg, false);
-            }
+            let msg = self.apply_capture(ctx, target, geom, capture, true, lang);
+            self.report(msg, false);
         }
     }
 
@@ -742,13 +841,12 @@ impl ExternalPaint {
         }
         let hwnd = self
             .selected_hwnd
-            .or_else(|| self.attached.as_ref().map(|a| a.target.hwnd()))
-            .or_else(|| self.windows.first().map(|w| w.hwnd))
+            .or_else(|| preferred_window(&self.windows, None))
             .ok_or_else(|| {
                 tr(
                     lang,
-                    "Не найдено ни одного подходящего окна. Откройте Rust и нажмите 🔄.",
-                    "No target window found. Open Rust and click Refresh.",
+                    "Откройте Rust и обновите список или выберите другое окно вручную.",
+                    "Open Rust and refresh the list, or select another window manually.",
                 )
                 .to_owned()
             })?;
@@ -768,12 +866,17 @@ impl ExternalPaint {
         run_cv: bool,
         lang: Lang,
     ) -> String {
-        let label = target.label().to_owned();
+        let label = target_name(target.label(), lang).to_owned();
+        self.selected_hwnd = Some(target.hwnd());
+        self.preflight = preflight::Preflight::default();
         if self.attached.as_ref().is_some_and(|old| {
-            old.target.hwnd() != target.hwnd() || old.geometry.size != geometry.size
+            old.target.hwnd() != target.hwnd()
+                || old.geometry.size != geometry.size
+                || old.target.geometry().is_err()
         }) {
             self.body_mask_locked = false;
             self.verify_brush_slider = false;
+            self.probe_attempted = None;
             self.profile.slider_track = None;
             self.profile.brush_points = [None; 2];
             self.profile.swatches.clear();
@@ -783,6 +886,7 @@ impl ExternalPaint {
             self.verification = None;
         }
         let previous_editor = self.profile.editor_kind;
+        self.tattoo_overlay_cache = None;
         if let (Some(old_origin), Some(old_size)) = (self.profile.origin, self.profile.size)
             && old_size == geometry.size
         {
@@ -804,7 +908,7 @@ impl ExternalPaint {
         self.attached = Some(AttachedTarget {
             target,
             geometry,
-            capture,
+            capture: Arc::new(capture),
             capture_tex,
         });
 
@@ -815,15 +919,19 @@ impl ExternalPaint {
         } else {
             tr(lang, "Скриншот обновлён", "Screenshot updated").into()
         };
-        if run_cv && self.detected_editor.is_some() && self.detected_editor != previous_editor {
-            self.profile.corners = [None; 2];
-            self.body_mask_locked = false;
-            self.last_placement = None;
-            self.last_expected_target = None;
-            self.verification = None;
+        if run_cv && let Some(editor) = self.detected_editor {
+            if self.detected_editor != previous_editor {
+                self.profile.corners = [None; 2];
+                self.body_mask_locked = false;
+                self.last_placement = None;
+                self.last_expected_target = None;
+                self.verification = None;
+            }
+            self.profile
+                .apply_editor_calibration(editor, geometry.size, geometry.dpi);
         }
-        if let Some(editor) = self.detected_editor {
-            self.profile.editor_kind = Some(editor);
+        if run_cv {
+            self.profile.editor_kind = self.detected_editor;
         }
         self.update_body_silhouette(ctx);
         let summary = if self.detected_editor == Some(EditorKind::SignEditor) {
@@ -888,7 +996,7 @@ impl ExternalPaint {
             self.detected_sign_canvas = layout.sign_canvas;
             self.bucket_tool = layout.bucket_tool;
             self.hard_brush_tool = layout.hard_brush_tool;
-            self.rotate_controls = layout.rotate_controls;
+            self.undo_tool = layout.undo_tool;
             let swatches = layout.palette.to_external_swatches(origin);
             self.profile.swatches = swatches.into_iter().map(SavedSwatch::from).collect();
             self.color = self
@@ -935,7 +1043,7 @@ impl ExternalPaint {
             self.bucket_tool = None;
             self.hard_brush_tool = None;
             self.brush_slot1 = None;
-            self.rotate_controls = None;
+            self.undo_tool = None;
             if let Some(grid_det) = vision::detect_swatch_grid(&attached.capture, None) {
                 let swatches: Vec<SavedSwatch> = grid_det
                     .grid
@@ -983,10 +1091,7 @@ impl ExternalPaint {
             if width >= MIN_VALID_SLIDER_WIDTH_PX {
                 self.profile.slider_track = Some([start, end]);
                 self.verify_brush_slider = self.detected_editor.is_some();
-                parts.push(format!(
-                    "{} {width}px",
-                    tr(lang, "Слайдер РАЗМЕР", "Size slider")
-                ));
+                parts.push(tr(lang, "Ползунок размера найден", "Size slider detected").into());
             } else {
                 self.profile.slider_track = None;
                 parts.push(tr(lang, "Слайдер не найден", "Slider not found").into());
@@ -1060,10 +1165,12 @@ impl ExternalPaint {
                 if geom.contains(a) && geom.contains(b) && b[0] > a[0] + 15 && b[1] > a[1] + 15
         );
         if self.detected_editor == Some(EditorKind::SignEditor) {
-            if !valid || self.canvas_overlaps_sidebar() {
-                self.profile.corners = self
-                    .detected_sign_canvas
-                    .map_or([None; 2], |rect| rect_corners(rect, geom.origin));
+            let sign_corners = self
+                .detected_sign_canvas
+                .map_or([None; 2], |rect| rect_corners(rect, geom.origin));
+            let outside_sign = sign_box_needs_snap(self.profile.corners, sign_corners);
+            if !valid || self.canvas_overlaps_sidebar() || outside_sign {
+                self.profile.corners = sign_corners;
             }
             return;
         }
@@ -1088,6 +1195,7 @@ impl ExternalPaint {
 
     fn full_body(&mut self, fit: ArtworkFit) {
         self.clear_repeats();
+        self.body_mask_locked = false;
         self.place_canvas_on_zone(BodyZone::FullBody);
         self.profile.set_artwork_fit(fit);
         self.profile.body_mask = true;
@@ -1246,8 +1354,6 @@ impl ExternalPaint {
         solid.hash(&mut hasher);
         self.uses_body_mask().hash(&mut hasher);
         self.profile.corners.hash(&mut hasher);
-        self.preview_rust_palette.hash(&mut hasher);
-        self.profile.dither.hash(&mut hasher);
         self.profile.alpha_threshold.hash(&mut hasher);
         self.profile.tile_repeat.hash(&mut hasher);
         self.profile.mural_cols.hash(&mut hasher);
@@ -1272,27 +1378,11 @@ impl ExternalPaint {
         } else {
             external::place_artwork(artwork?, size, fit)
         };
-        let mut preview = if solid.is_some() && mask.is_none() {
+        let preview = if solid.is_some() && mask.is_none() {
             image
         } else {
             clip_overlay(image, canvas, mask, self.profile.alpha_threshold)
         };
-
-        if solid.is_none() && self.preview_rust_palette && !self.profile.swatches.is_empty() {
-            let mut unique_colors = Vec::with_capacity(self.profile.swatches.len());
-            for sw in &self.profile.swatches {
-                if !unique_colors.contains(&sw.color) {
-                    unique_colors.push(sw.color);
-                }
-            }
-            if !unique_colors.is_empty() {
-                let pal = art::Palette {
-                    name: String::new(),
-                    colors: unique_colors,
-                };
-                preview = art::quantize(&preview, &pal, self.profile.dither);
-            }
-        }
 
         let tex = widgets::upload(ctx, "live-tattoo-overlay", &preview);
         self.tattoo_overlay_cache = Some((key, tex.clone()));
@@ -1380,43 +1470,6 @@ impl ExternalPaint {
                     point[1]
                 ))
             }
-            Capture::BrushLeft => {
-                self.brush_first = Some(point);
-                Ok(format!(
-                    "{}: {}, {}",
-                    tr(lang, "Левый край точки", "Mark left"),
-                    point[0],
-                    point[1]
-                ))
-            }
-            Capture::BrushRight => {
-                let first = self.brush_first.ok_or_else(|| {
-                    tr(
-                        lang,
-                        "Сначала отметьте левый край точки.",
-                        "Capture the left mark edge first.",
-                    )
-                })?;
-                if first[1].abs_diff(point[1]) > 1
-                    || point[0] < first[0]
-                    || point[0].abs_diff(first[0]) >= 64
-                {
-                    return Err(tr(
-                        lang,
-                        "Измеряйте слева направо по одной строке (< 64 px).",
-                        "Measure left-to-right on the same row (< 64 px).",
-                    )
-                    .into());
-                }
-                self.profile.brush_min_px = point[0].abs_diff(first[0]) + 1;
-                self.profile.brush_max_px =
-                    self.profile.brush_max_px.max(self.profile.brush_min_px);
-                Ok(format!(
-                    "{}: {} px",
-                    tr(lang, "Тонкая кисть", "Fine brush"),
-                    self.profile.brush_min_px
-                ))
-            }
             Capture::Swatch => {
                 if self.profile.swatches.len() >= 256 {
                     return Err(tr(lang, "Максимум 256 цветов.", "Maximum 256 swatches.").into());
@@ -1472,8 +1525,8 @@ impl ExternalPaint {
         if !self.is_prepared() {
             return Err(tr(
                 lang,
-                "Сначала захватите окно Rust (Vision найдёт палитру) и выберите область тату.",
-                "Capture the Rust window first (so Vision detects the palette) and place the tattoo box.",
+                "Захватите окно Rust, проверьте палитру и разместите рамку нанесения.",
+                "Capture the Rust window, check the palette and place the painting box.",
             )
             .into());
         }
@@ -1481,22 +1534,29 @@ impl ExternalPaint {
             let attached = self.attached.as_ref().unwrap();
             (attached.target.clone(), attached.geometry)
         };
+        validate_editor(target.kind(), self.detected_editor, lang)?;
         let orbit = (!is_touchup && self.orbits_body()).then(|| Orbit {
+            band: super::external_job::Band::Upper,
             sidebar_x: self
                 .detect_sidebar_x()
                 .unwrap_or(geometry.size[0] * 72 / 100),
-            step: self.profile.orbit_step_counts,
         });
-        let pitch = if orbit.is_some() && self.profile.brush_min_px == 2 {
-            // The zoomed-out minimum-size Rust stroke measured ~6 physical px at 1080p.
-            // Keep overlapping passes; explicit screen-pixel calibration takes precedence.
-            (geometry.size[1] / 270).clamp(2, 8)
-        } else {
-            self.profile.brush_min_px
-        };
+        let pitch = self.profile.grid_pitch(geometry.size[1], orbit.is_some());
+        let overlapping_disks = self.detected_editor.is_some()
+            && self.profile.slider_track.is_some()
+            && !self.profile.is_fixed_brush();
+        let overlap = if overlapping_disks { OVERLAP } else { 1.0 };
         let (canvas, mapping) = if is_touchup {
             self.last_placement
-                .ok_or("Touch-up needs the original painting box.")?
+                .as_ref()
+                .map(|p| (p.canvas, p.mapping))
+                .ok_or_else(|| {
+                    tr(
+                        lang,
+                        "Для докраски нужна исходная рамка нанесения.",
+                        "Touch-up needs the original painting box.",
+                    )
+                })?
         } else {
             let [Some(first), Some(last)] = self.profile.corners else {
                 unreachable!()
@@ -1504,11 +1564,15 @@ impl ExternalPaint {
             let canvas = Canvas { first, last };
             (
                 canvas,
-                Mapping::new(canvas, pitch).map_err(|error| error.to_string())?,
+                Mapping::with_overlap(canvas, pitch, overlap).map_err(|error| error.to_string())?,
             )
         };
         let Canvas { first, last } = canvas;
-        if !geometry.contains(first) || !geometry.contains(last) || self.rotate_rx.is_some() {
+        if !geometry.contains(first)
+            || !geometry.contains(last)
+            || self.rotate_rx.is_some()
+            || self.probe_rx.is_some()
+        {
             return Err(tr(
                 lang,
                 "Обновите кадр и проверьте рамку перед запуском.",
@@ -1521,8 +1585,8 @@ impl ExternalPaint {
         if self.profile.swatches.iter().any(|s| in_canvas(s.point)) {
             return Err(tr(
                 lang,
-                "Область тату залезает на палитру справа: сдвиньте прямоугольник на тело.",
-                "Tattoo box overlaps the right palette: move the rectangle onto the character.",
+                "Рамка перекрывает палитру справа. Сдвиньте рамку.",
+                "The painting box overlaps the palette on the right. Move the box.",
             )
             .into());
         }
@@ -1531,8 +1595,8 @@ impl ExternalPaint {
         {
             return Err(tr(
                 lang,
-                "Область тату перекрывает слайдер РАЗМЕР: сдвиньте её левее.",
-                "Tattoo box overlaps the Size slider: move it left.",
+                "Рамка перекрывает ползунок размера. Сдвиньте её левее.",
+                "The painting box overlaps the Size slider. Move it left.",
             )
             .into());
         }
@@ -1545,8 +1609,8 @@ impl ExternalPaint {
         {
             return Err(tr(
                 lang,
-                "Кнопки кисти не должны попадать внутрь области тату.",
-                "Brush buttons must stay outside the tattoo box.",
+                "Кнопки кисти не должны попадать внутрь рамки.",
+                "Brush buttons must stay outside the painting box.",
             )
             .into());
         }
@@ -1564,22 +1628,22 @@ impl ExternalPaint {
             Mode::Artwork
         };
 
-        let brush_range = self.profile.slider_track.map(|_| BrushRange {
-            min_diameter_px: pitch as f32,
-            max_diameter_px: if orbit.is_some() {
-                pitch as f32
-            } else {
-                self.profile.brush_max_px as f32
-            },
-        });
+        let brush_range = self
+            .profile
+            .slider_track
+            .filter(|_| !self.profile.is_fixed_brush())
+            .map(|_| BrushRange {
+                min_diameter_px: self.profile.effective_slider_min_px(),
+                max_diameter_px: self.profile.brush_max_px as f32,
+            });
         if orbit.is_some() && !self.verify_brush_slider {
             return Err(tr(
                 lang,
-                "Для кругового нанесения перезахватите тату-кресло через Vision: размер кисти должен проверяться автоматически.",
-                "Capture the Tattoo Chair with Vision again: orbit painting needs automatic brush-size readback.",
+                "Повторно захватите окно с тату-креслом. Для кругового нанесения нужна автоматическая проверка размера кисти.",
+                "Capture the tattoo chair again. Orbit painting needs automatic brush size detection.",
             ).into());
         }
-        if target.kind() == TargetKind::Rust && brush_range.is_none() {
+        if target.kind() == TargetKind::Rust && self.profile.slider_track.is_none() {
             return Err(tr(
                 lang,
                 "Не найден слайдер РАЗМЕР. Обновите захват или откалибруйте ползунок вручную.",
@@ -1588,10 +1652,12 @@ impl ExternalPaint {
             .into());
         }
         if is_touchup
-            && (mapping.pitch() < self.profile.brush_min_px
-                || brush_range.map_or(mapping.pitch() != self.profile.brush_min_px, |r| {
-                    mapping.pitch() as f32 > r.max_diameter_px
-                }))
+            && self.last_placement.as_ref().is_some_and(|p| {
+                p.brush != brush_range
+                    || p.overlap != overlap
+                    || p.opacity != self.profile.ink_opacity()
+                    || self.profile.corners != [Some(p.canvas.first), Some(p.canvas.last)]
+            })
         {
             return Err(tr(
                 lang,
@@ -1600,15 +1666,15 @@ impl ExternalPaint {
             )
             .into());
         }
-        let (effective_quality, coarse_radius) = if is_touchup
-            || orbit.is_some()
-            || !self.profile.use_multi_brush
-            || brush_range.is_none()
-        {
-            (Quality::Custom, 0)
-        } else {
-            (quality, custom_radius)
-        };
+        let sign = self.detected_editor == Some(EditorKind::SignEditor);
+        let (effective_quality, coarse_radius) = plan_detail(
+            quality,
+            custom_radius,
+            sign,
+            orbit.is_some(),
+            !is_touchup && self.profile.use_multi_brush && brush_range.is_some(),
+        )
+        .map_err(|error| error.to_string())?;
 
         let body_mask = if !is_touchup && self.uses_body_mask() {
             Some(Arc::clone(
@@ -1647,7 +1713,10 @@ impl ExternalPaint {
         let mut view = DefaultHasher::new();
         self.profile.brush_points.hash(&mut view);
         hard_brush_tool.hash(&mut view);
-        self.profile.solid_hard_brush.hash(&mut view);
+        let select_hard_brush =
+            sign || (self.profile.solid_hard_brush && hard_brush_tool.is_some());
+        select_hard_brush.hash(&mut view);
+        self.profile.ink_opacity().hash(&mut view);
         self.profile.mural_tile.hash(&mut view);
         self.profile.mural_cols.hash(&mut view);
         self.profile.mural_rows.hash(&mut view);
@@ -1665,10 +1734,11 @@ impl ExternalPaint {
                 .map_or("manual", EditorKind::label)
                 .into(),
             brush_slider: self.profile.slider_track,
+            overlapping_disks,
             view_sig: Some(view.finish()),
         };
         let checkpoint_label = if is_touchup {
-            format!("{target_label} (Touch-up)")
+            format!("{target_label} ({})", tr(lang, "Докраска", "Touch-up"))
         } else if self.profile.mural_cols > 1 || self.profile.mural_rows > 1 {
             let total = usize::from(self.profile.mural_cols) * usize::from(self.profile.mural_rows);
             let idx = self.profile.mural_tile.min(total.saturating_sub(1)) + 1;
@@ -1682,6 +1752,7 @@ impl ExternalPaint {
 
         Ok(Config {
             target,
+            editor: self.detected_editor,
             geometry,
             canvas,
             brush: mapping.pitch(),
@@ -1691,11 +1762,18 @@ impl ExternalPaint {
             brush_range,
             coarse_radius,
             quality: effective_quality,
-            dither: if is_touchup {
-                false
+            dither: !is_touchup && orbit.is_none() && self.profile.dither,
+            substrate: if is_touchup {
+                None
             } else {
-                self.profile.dither
+                self.surface_color(canvas)
             },
+            skin_tint: if is_touchup {
+                0
+            } else {
+                self.profile.skin_tint()
+            },
+            overlap,
             alpha_threshold: if is_touchup {
                 128
             } else {
@@ -1711,7 +1789,7 @@ impl ExternalPaint {
             verify_swatches: self.profile.verify_swatches,
             bucket_prefill,
             bucket_tool,
-            select_hard_brush: self.profile.solid_hard_brush && hard_brush_tool.is_some(),
+            select_hard_brush,
             hard_brush_tool,
             brush_slot1,
             record_timelapse: !is_touchup && self.profile.record_timelapse,
@@ -1727,19 +1805,24 @@ impl ExternalPaint {
     fn launch(
         &mut self,
         ctx: &egui::Context,
-        config: Config,
+        preview: preflight::Preview,
         generation: u64,
         is_touchup: bool,
+        lang: Lang,
     ) -> Result<(), String> {
+        if self.job.is_some() || self.stop.load(Ordering::Acquire) {
+            return Err(tr(lang, "Запуск отменён.", "Start cancelled.").into());
+        }
         self.ensure_hotkeys(ctx);
-        let placement = if config.orbit.is_none() {
-            Some((
-                config.canvas,
-                Mapping::new(config.canvas, config.brush).map_err(|e| e.to_string())?,
-            ))
-        } else {
-            None
-        };
+        let config = preview.config;
+        let placement = (config.orbit.is_none() && !is_touchup).then(|| simulation::Placement {
+            canvas: config.canvas,
+            mapping: config.prepared.as_ref().unwrap().mapping,
+            simulated: preview.simulation.map(|s| s.pixels),
+            brush: config.brush_range,
+            overlap: config.overlap,
+            opacity: self.profile.ink_opacity(),
+        });
         let target = config.target.clone();
         let recording = config.record_timelapse;
         let job = Job::spawn(ctx, config, Arc::clone(&self.stop), &self.exports)?;
@@ -1776,16 +1859,7 @@ impl ExternalPaint {
         let Some(cp) = self.saved_checkpoint.as_ref() else {
             return Err(tr(lang, "Нет чекпоинта.", "No checkpoint.").into());
         };
-        let Some(Ok(preview)) = self.preflight.result.take() else {
-            return Err(tr(
-                lang,
-                "Дождитесь проверки плана.",
-                "Wait for plan validation.",
-            )
-            .into());
-        };
-        self.preflight = preflight::Preflight::default();
-        if !preview.compatible {
+        if !matches!(&self.preflight.result, Some(Ok(preview)) if preview.compatible) {
             return Err(tr(
                 lang,
                 "Изменился эскиз или калибровка.",
@@ -1793,7 +1867,8 @@ impl ExternalPaint {
             )
             .into());
         }
-        let mut config = preview.config;
+        let mut preview = self.preflight.take_ready(false, lang)?;
+        let config = &mut preview.config;
         // Never dispatch coordinates loaded from disk: only use the current,
         // independently reconstructed plan after exact equality was checked.
         config.checkpoint_resume = Some(CheckpointResume {
@@ -1802,7 +1877,7 @@ impl ExternalPaint {
             elapsed_ms: cp.elapsed_ms,
         });
         config.verify_swatches = true;
-        self.launch(ctx, config, generation, false)
+        self.launch(ctx, preview, generation, false, lang)
     }
 
     fn discard_checkpoint(&mut self, lang: Lang) {
@@ -1813,7 +1888,7 @@ impl ExternalPaint {
         self.report(tr(lang, "Чекпоинт удалён.", "Checkpoint discarded."), false);
     }
 
-    fn start_rotation(&mut self, ctx: &egui::Context, action: RotateAction, lang: Lang) {
+    fn start_rotation(&mut self, ctx: &egui::Context, action: TattooView, lang: Lang) {
         if self.rotate_rx.is_some() || self.busy() {
             return;
         }
@@ -1834,20 +1909,6 @@ impl ExternalPaint {
             );
             return;
         }
-        if matches!(action, RotateAction::Reset) && self.rotate_controls.is_none() {
-            self.report(
-                tr(
-                    lang,
-                    "Кнопка сброса вида (⌖) не найдена: перезахватите окно.",
-                    "Reset viewport button not detected: re-capture window.",
-                ),
-                true,
-            );
-            return;
-        }
-        let step = self.profile.orbit_step_counts;
-        let reset_pt = self.rotate_controls.map(|c| c.reset);
-        let sidebar_x = self.detect_sidebar_x();
         let stop = Arc::clone(&self.stop);
         stop.store(false, Ordering::Release);
         let restore_hwnd = external_win::current_app_hwnd();
@@ -1861,39 +1922,21 @@ impl ExternalPaint {
                 let res = (|| -> Result<RotateOutcome, String> {
                     let target = DesktopTarget::from_hwnd(hwnd)?;
                     let (geom, before) = target.focus_and_capture(None)?;
-                    let viewport = sidebar_x.unwrap_or(geom.size[0] * 72 / 100);
-                    let result = (|| {
-                        if let RotateAction::Reset = action {
-                            let pt = reset_pt.ok_or("Camera alignment control not detected.")?;
-                            if !target.reset_viewport_or_click(
-                                geom,
-                                [pt.x as f32, pt.y as f32],
-                                &stop,
-                            )? {
-                                return Err("Camera alignment stopped.".into());
-                            }
-                        } else {
-                            let dx = match action {
-                                RotateAction::Left90 => -step,
-                                RotateAction::Right90 => step,
-                                RotateAction::Flip180 => step * 2,
-                                RotateAction::Reset => unreachable!(),
-                            };
-                            target.orbit_viewport(geom, viewport, [dx, 0], &stop)?;
-                        }
-                        Ok::<_, String>(())
-                    })();
-                    let capture = target.focus_and_capture(restore_hwnd);
-                    result?;
-                    let (new_geom, new_capture) = capture?;
-                    if !super::external_job::view_changed(&before, &new_capture, viewport) {
-                        return Err(tr(
+                    let result = if vision::detect_editor_layout(&before)
+                        .is_some_and(|layout| layout.editor_kind == EditorKind::TattooChair)
+                    {
+                        target.tattoo_view(geom, action, &stop)
+                    } else {
+                        Err(tr(
                             lang,
-                            "Rust не изменил ракурс.",
-                            "Rust did not change the view.",
+                            "Откройте тату-кресло Rust.",
+                            "Open the Rust Tattoo Chair.",
                         )
-                        .into());
-                    }
+                        .into())
+                    };
+                    let capture = target.focus_and_capture(restore_hwnd);
+                    result.map_err(|error| error_text(lang, &error).into_owned())?;
+                    let (new_geom, new_capture) = capture?;
                     let msg = tr(lang, "Ракурс обновлён.", "Character view updated.").to_owned();
                     Ok(RotateOutcome {
                         target,
@@ -1923,22 +1966,27 @@ impl ExternalPaint {
         let expected = self.last_expected_target.as_ref().ok_or_else(|| {
             tr(
                 lang,
-                "Сначала нанесите татуировку, чтобы было с чем сравнивать.",
-                "Paint a tattoo first before verifying coverage.",
+                "Сначала нанесите рисунок, чтобы было с чем сравнивать.",
+                "Paint the artwork first before comparing colors.",
             )
         })?;
-        let (_, mapping) = self
-            .last_placement
-            .ok_or_else(|| tr(lang, "Не задана область тату.", "Tattoo box is not set."))?;
-        let [w, h] = mapping.size();
-        let first = mapping.screen([0, 0]).unwrap();
-        let pitch = mapping.pitch();
-
+        let placement = self.last_placement.as_ref().ok_or_else(|| {
+            tr(
+                lang,
+                "Не задана область нанесения.",
+                "Painting box is not set.",
+            )
+        })?;
         let (geometry, frame) = attached
             .target
             .focus_and_capture(external_win::current_app_hwnd())?;
         if geometry != attached.geometry
-            || !geometry.contains_rect(first, [(w - 1) * pitch + 1, (h - 1) * pitch + 1])
+            || !geometry.contains(placement.canvas.first)
+            || !geometry.contains(placement.canvas.last)
+            || self.detected_editor.is_some_and(|editor| {
+                vision::detect_editor_layout(&frame)
+                    .is_none_or(|layout| layout.editor_kind != editor)
+            })
         {
             return Err(tr(
                 lang,
@@ -1947,17 +1995,11 @@ impl ExternalPaint {
             )
             .into());
         }
-        let [left, top] = std::array::from_fn(|i| (first[i] - geometry.origin[i]) as u32);
-        let after_canvas = RgbaImage::from_fn(w, h, |x, y| {
-            *frame.get_pixel(left + x * pitch, top + y * pitch)
-        });
-
-        let missed = vision::find_missed_pixels_with_tolerance(
-            expected,
-            &after_canvas,
-            None,
-            self.verify_tolerance,
-        );
+        let missed = placement.compare(expected, &frame, geometry.origin, self.verify_tolerance);
+        let attached = self.attached.as_mut().unwrap();
+        attached.capture_tex = widgets::upload(ctx, "external-target-capture", &frame);
+        attached.capture = Arc::new(frame);
+        self.preflight = preflight::Preflight::default();
 
         if missed.target_pixels == 0 {
             self.verification = None;
@@ -1987,12 +2029,13 @@ impl ExternalPaint {
 
         let coverage_pct = missed.coverage * 100.0;
         let msg = format!(
-            "{}: {:.1}% ({} / {} px, {} {})",
-            tr(lang, "Покрытие", "Coverage"),
+            "{}: {:.1}% ({} / {} {}, {} {})",
+            tr(lang, "Совпадение цветов", "Color match"),
             coverage_pct,
             missed.matched_pixels,
             missed.target_pixels,
-            tr(lang, "пропущено", "missed"),
+            tr(lang, "пкс", "px"),
+            tr(lang, "отличаются", "different"),
             missed.missed_pixels
         );
         self.verification = Some(Verification {
@@ -2000,9 +2043,11 @@ impl ExternalPaint {
             target_pixels: missed.target_pixels,
             matched_pixels: missed.matched_pixels,
             missed_pixels: missed.missed_pixels,
-            touchup_target: missed.touchup_target,
             overlay_tex,
         });
+        if missed.missed_pixels > 0 {
+            self.preflight = preflight::Preflight::for_touchup(missed.touchup_target);
+        }
         self.report(msg, false);
         Ok(())
     }
@@ -2022,17 +2067,27 @@ impl Studio {
         let lang = self.prefs.lang;
 
         if !self.external_paint.has_auto_scanned {
-            self.external_paint.scan_windows(&ctx, true);
+            self.external_paint.scan_windows(&ctx, Some(lang));
         }
 
         ui.horizontal_wrapped(|ui| {
             let session = &mut self.external_paint;
-            ui.selectable_value(&mut session.solid, false, tr(lang, "Эскиз", "Artwork"));
+            ui.selectable_value(&mut session.solid, false, tr(lang, "Эскиз", "Artwork"))
+                .on_hover_text(tr(
+                    lang,
+                    "Нанести изображение из проекта.",
+                    "Paint the project artwork.",
+                ));
             ui.selectable_value(
                 &mut session.solid,
                 true,
                 tr(lang, "Заливка цветом", "Solid color"),
-            );
+            )
+            .on_hover_text(tr(
+                lang,
+                "Заполнить область одним цветом из палитры окна.",
+                "Fill the box with a single captured palette color.",
+            ));
             if session.solid {
                 if let Some([r, g, b]) = session.fill_color() {
                     let (chip, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
@@ -2056,37 +2111,55 @@ impl Studio {
 
         if self.project.layers.is_empty() && !self.external_paint.solid {
             widgets::card(ui, |ui| {
-                ui.heading(tr(lang, "Выберите эскиз", "Choose a tattoo sketch"));
+                ui.heading(tr(lang, "Выберите эскиз", "Choose artwork"));
                 ui.label(tr(
                     lang,
-                    "Перетащите картинку в окно, вставьте из буфера (Ctrl+V) или выберите готовый шаблон ниже:",
-                    "Drop an image anywhere, paste from clipboard (Ctrl+V), or pick a built-in preset below:",
+                    "Перетащите картинку в окно или вставьте из буфера (Ctrl+V).",
+                    "Drop an image anywhere or paste from the clipboard (Ctrl+V).",
                 ));
-                ui.horizontal(|ui| {
-                    if widgets::action(ui, tr(lang, "📂 Загрузить файл", "📂 Open file")).clicked()
+                ui.horizontal_wrapped(|ui| {
+                    if widgets::action(ui, tr(lang, "Открыть файл", "Open file"))
+                        .on_hover_text(tr(
+                            lang,
+                            "Выбрать изображение на диске.",
+                            "Choose an image from disk.",
+                        ))
+                        .clicked()
                     {
                         self.choose_art(&ctx);
                     }
                     if ui
-                        .button(tr(lang, "📋 Вставить из буфера", "📋 Paste"))
+                        .button(tr(lang, "Вставить", "Paste"))
+                        .on_hover_text(tr(
+                            lang,
+                            "Вставить изображение из буфера (Ctrl+V).",
+                            "Paste a clipboard image (Ctrl+V).",
+                        ))
                         .clicked()
                     {
                         self.import_paste();
                     }
                     if ui
-                        .button(tr(lang, "🎨 Редактор эскиза", "🎨 Sketch Editor"))
+                        .button(tr(lang, "Редактор эскиза", "Sketch editor"))
+                        .on_hover_text(tr(
+                            lang,
+                            "Создать эскиз в редакторе.",
+                            "Create artwork in the editor.",
+                        ))
                         .clicked()
                     {
                         self.page = super::Page::Designer;
                     }
                 });
             });
-            ui.add_space(8.0);
-            widgets::eyebrow(
-                ui,
-                tr(lang, "ГОТОВЫЕ ТАТУ И КАМУФЛЯЖ", "READY TATTOOS & CAMO"),
-            );
-            self.preset_gallery(ui, true);
+            if show_body_controls(self.external_paint.detected_editor) {
+                ui.add_space(8.0);
+                widgets::eyebrow(
+                    ui,
+                    tr(lang, "ГОТОВЫЕ ТАТУ И КАМУФЛЯЖ", "READY TATTOOS & CAMO"),
+                );
+                self.preset_gallery(ui, true);
+            }
             return;
         }
 
@@ -2094,17 +2167,8 @@ impl Studio {
             ui.add_enabled_ui(!self.external_paint.busy(), |ui| self.source_selector(ui));
         }
         let total_w = ui.available_width();
+        let gap = ui.spacing().item_spacing.x;
         let wide = total_w >= 880.0;
-        let left_w = if wide {
-            (total_w * 0.63).clamp(440.0, total_w - 310.0)
-        } else {
-            total_w
-        };
-        let right_w = if wide {
-            (total_w - left_w - 14.0).max(290.0)
-        } else {
-            total_w
-        };
 
         let mut trigger_start: Option<bool> = None; // Some(is_touchup)
         let mut save_profile = false;
@@ -2120,6 +2184,8 @@ impl Studio {
             .map(|i| i.width() as f32 / i.height() as f32);
 
         if wide {
+            let right_w = (total_w * 0.37).clamp(350.0, 480.0);
+            let left_w = total_w - right_w - gap;
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(left_w);
@@ -2131,7 +2197,6 @@ impl Studio {
                         &mut save_profile,
                     );
                 });
-                ui.add_space(4.0);
                 ui.vertical(|ui| {
                     ui.set_width(right_w);
                     self.paint_controls_column(ui, &ctx, &mut trigger_start, &mut save_profile);
@@ -2153,11 +2218,7 @@ impl Studio {
             self.external_paint.profile.save();
         }
         if let Some(is_touchup) = trigger_start {
-            if is_touchup {
-                self.start_external_painting(&ctx, true);
-            } else if let Some(Ok(preview)) = self.external_paint.preflight.result.take() {
-                self.launch_paint_config(&ctx, Ok(preview.config), false);
-            }
+            self.start_external_painting(&ctx, is_touchup);
         }
     }
 
@@ -2172,37 +2233,39 @@ impl Studio {
         let lang = self.prefs.lang;
         let generation = self.generation;
         widgets::card(ui, |ui| {
-            let mut chosen_camo = None;
-            ui.horizontal_wrapped(|ui| {
-                ui.small(
-                    RichText::new(tr(lang, "Камуфляж (фулл-бади):", "Full-body camo:"))
-                        .color(MUTED),
-                );
-                for preset in EXAMPLES {
-                    if let Some((ru, en)) = preset.camo_button
-                        && ui
-                            .small_button(tr(lang, ru, en))
-                            .on_hover_text(tr(lang, preset.description.0, preset.description.1))
-                            .clicked()
-                    {
-                        chosen_camo = Some(preset);
+            let body_controls = show_body_controls(self.external_paint.detected_editor);
+            if body_controls {
+                let mut chosen_camo = None;
+                ui.horizontal_wrapped(|ui| {
+                    ui.small(
+                        RichText::new(tr(lang, "Камуфляж на всё тело:", "Full-body camo:"))
+                            .color(MUTED),
+                    );
+                    for preset in EXAMPLES {
+                        if let Some((ru, en)) = preset.camo_button
+                            && ui
+                                .small_button(tr(lang, ru, en))
+                                .on_hover_text(tr(lang, preset.description.0, preset.description.1))
+                                .clicked()
+                        {
+                            chosen_camo = Some(preset);
+                        }
                     }
+                });
+                if let Some(preset) = chosen_camo {
+                    self.apply_preset(preset, true);
+                    return;
                 }
-            });
-            if let Some(preset) = chosen_camo {
-                self.apply_preset(preset, true);
-                return;
             }
 
             let session = &mut self.external_paint;
             // Top preview toolbar: zone presets + overlay controls
             ui.horizontal_wrapped(|ui| {
-                let has_body_view = session.attached.is_some()
-                    && session.detected_editor != Some(EditorKind::SignEditor);
+                let has_body_view = session.attached.is_some() && body_controls;
                 if let (Some(rect), Some(attached)) =
                     (session.detected_sign_canvas, session.attached.as_ref())
                     && ui
-                        .button(tr(lang, "🖼 По табличке", "🖼 Fit Sign"))
+                        .button(tr(lang, "По табличке", "Fit sign"))
                         .on_hover_text(tr(
                             lang,
                             "Подогнать рамку точно под найденную табличку / холст",
@@ -2217,33 +2280,36 @@ impl Studio {
                 for (zone, label_ru, label_en, tip_ru, tip_en) in [
                     (
                         BodyZone::Torso,
-                        "🎯 Торс",
-                        "🎯 Torso",
+                        "Торс",
+                        "Torso",
                         "Поставить рамку на грудь/торс персонажа",
                         "Fit tattoo rectangle onto character's torso",
                     ),
                     (
                         BodyZone::FullBody,
-                        "🧍 Фулл-бади",
-                        "🧍 Full Body",
+                        "Всё тело",
+                        "Full body",
                         "Подогнать рамку и автоматически нанести рисунок с разных ракурсов",
                         "Fit the box and apply the artwork from multiple camera views",
                     ),
                     (
                         BodyZone::Head,
-                        "👤 Лицо",
-                        "👤 Head",
+                        "Голова",
+                        "Head",
                         "Поставить рамку на голову/лицо",
                         "Fit tattoo rectangle onto head/face",
                     ),
                     (
                         BodyZone::Shoulder,
-                        "💪 Плечо",
-                        "💪 Shoulder",
+                        "Плечо",
+                        "Shoulder",
                         "Поставить рамку на плечо/руку",
                         "Fit tattoo rectangle onto shoulder/arm",
                     ),
-                ] {
+                ]
+                .into_iter()
+                .filter(|_| body_controls)
+                {
                     if ui
                         .add_enabled(
                             has_body_view && !session.busy(),
@@ -2279,12 +2345,33 @@ impl Studio {
                 {
                     session.update_body_silhouette(ctx);
                 }
-                ui.checkbox(&mut session.aspect_lock, tr(lang, "Фикс. пропорции рамки", "Lock box ratio"));
+                ui.checkbox(&mut session.aspect_lock, tr(lang, "Сохранять пропорции", "Lock box ratio"))
+                    .on_hover_text(tr(lang, "Менять ширину и высоту рамки вместе.", "Resize the width and height together."));
+            });
+            ui.horizontal_wrapped(|ui| {
                 let mut fit = session.profile.artwork_fit();
                 for (value, ru, en, description_ru, description_en) in [
-                    (ArtworkFit::Contain, "Вписать", "Fit", "Весь рисунок, возможны пустые поля", "Show the entire image; may leave margins"),
-                    (ArtworkFit::Cover, "Заполнить", "Fill", "Без полей, края рисунка могут обрезаться", "No margins; crops the image as needed"),
-                    (ArtworkFit::Stretch, "Растянуть", "Stretch", "Без полей, пропорции рисунка меняются", "No margins; changes the image aspect ratio"),
+                    (
+                        ArtworkFit::Contain,
+                        "Вписать",
+                        "Fit",
+                        "Весь рисунок, возможны пустые поля",
+                        "Show the entire image; may leave margins",
+                    ),
+                    (
+                        ArtworkFit::Cover,
+                        "Заполнить",
+                        "Fill",
+                        "Без полей, края рисунка могут обрезаться",
+                        "No margins; crops the image as needed",
+                    ),
+                    (
+                        ArtworkFit::Stretch,
+                        "Растянуть",
+                        "Stretch",
+                        "Без полей, пропорции рисунка меняются",
+                        "No margins; changes the image aspect ratio",
+                    ),
                 ] {
                     ui.selectable_value(&mut fit, value, tr(lang, ru, en))
                         .on_hover_text(tr(lang, description_ru, description_en));
@@ -2293,48 +2380,86 @@ impl Studio {
                     session.profile.set_artwork_fit(fit);
                     *save_profile = true;
                 }
-                ui.checkbox(
-                    &mut session.preview_rust_palette,
-                    tr(lang, "👁 Цвета Rust", "👁 Rust colors"),
-                )
-                .on_hover_text(tr(
-                    lang,
-                    "Показать наложение уже в реальных 32 цветах Rust с учётом дизеринга",
-                    "Preview overlay quantized to the detected Rust palette",
-                ));
+                if session.detected_editor.is_some() {
+                    ui.checkbox(
+                        &mut session.simulate_surface,
+                        tr(lang, "Отпечатки", "Simulate ink"),
+                    )
+                    .on_hover_text(tr(
+                        lang,
+                        "Показать штрихи плана с учётом диаметра кисти, укрывистости и захваченной основы.",
+                        "Preview planned strokes using the brush diameter, opacity and captured background.",
+                    ));
+                }
                 ui.add(
                     egui::Slider::new(&mut session.overlay_opacity, 0.2..=1.0)
                         .show_value(false)
-                        .text(tr(lang, "Прозр.", "Opacity")),
-                );
-                if ui.small_button("−").clicked() {
+                        .text(tr(lang, "Видимость эскиза", "Overlay opacity")),
+                )
+                .on_hover_text(tr(
+                    lang,
+                    "Непрозрачность эскиза только в предпросмотре.",
+                    "Overlay opacity in the preview only.",
+                ));
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .small_button("−")
+                    .on_hover_text(tr(lang, "Уменьшить", "Zoom out"))
+                    .clicked()
+                {
                     session.preview_zoom = (session.preview_zoom - 0.25).clamp(1.0, 4.0);
                 }
                 if ui
                     .small_button(format!("{:.0}%", session.preview_zoom * 100.0))
+                    .on_hover_text(tr(
+                        lang,
+                        "Сбросить масштаб предпросмотра.",
+                        "Reset preview zoom.",
+                    ))
                     .clicked()
                 {
                     session.preview_zoom = 1.0;
                 }
-                if ui.small_button("+").clicked() {
+                if ui
+                    .small_button("+")
+                    .on_hover_text(tr(lang, "Увеличить", "Zoom in"))
+                    .clicked()
+                {
                     session.preview_zoom = (session.preview_zoom + 0.25).clamp(1.0, 4.0);
                 }
-                if let (Some(attached), [Some(first), Some(last)]) = (&session.attached, session.profile.corners)
+                if let (Some(attached), [Some(first), Some(last)]) =
+                    (&session.attached, session.profile.corners)
                 {
                     let geom = attached.geometry;
                     let orig = [last[0] - first[0] + 1, last[1] - first[1] + 1];
                     let mut size = orig;
                     ui.label(tr(lang, "Рамка:", "Box:"));
                     for axis in 0..2 {
-                        if ui.add(egui::DragValue::new(&mut size[axis]).range(1..=geom.size[axis] as i32)
-                            .suffix(" px").speed(1.0)).changed()
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut size[axis])
+                                    .range(1..=geom.size[axis] as i32)
+                                    .suffix(tr(lang, " пкс", " px"))
+                                    .speed(1.0),
+                            )
+                            .on_hover_text(if axis == 0 {
+                                tr(lang, "Ширина рамки", "Box width")
+                            } else {
+                                tr(lang, "Высота рамки", "Box height")
+                            })
+                            .changed()
                             && session.aspect_lock
                         {
-                            size[1 - axis] = (size[axis] as f32 * orig[1 - axis] as f32 / orig[axis].max(1) as f32).round() as i32;
+                            size[1 - axis] = (size[axis] as f32 * orig[1 - axis] as f32
+                                / orig[axis].max(1) as f32)
+                                .round() as i32;
                         }
                     }
                     if size != orig {
-                        let ratio = session.aspect_lock.then_some(orig[0] as f32 / orig[1].max(1) as f32);
+                        let ratio = session
+                            .aspect_lock
+                            .then_some(orig[0] as f32 / orig[1].max(1) as f32);
                         session.profile.corners = centered_box(first, last, size, geom, ratio);
                         session.zone_placement = None;
                         *save_profile = true;
@@ -2345,13 +2470,35 @@ impl Studio {
             {
                 ui.colored_label(widgets::WARN, no_body_message(lang));
             }
-            let overlay_tex = session.tattoo_overlay_texture(ctx, art_image, generation);
+            let ink = if session.simulate_surface
+                && session.rect_drag.is_none()
+                && let Some(Ok(preview)) = &session.preflight.result
+                && session.profile.corners
+                    == [
+                        Some(preview.config.canvas.first),
+                        Some(preview.config.canvas.last),
+                    ] {
+                preview.simulation.as_ref().map(|s| s.texture.clone())
+            } else {
+                None
+            };
+            let simulated = ink.is_some();
+            let overlay_tex =
+                ink.or_else(|| session.tattoo_overlay_texture(ctx, art_image, generation));
 
             if let Some(attached) = &session.attached {
+                if overlay_tex.is_some() {
+                    ui.small(if simulated {
+                        tr(lang, "Модель отпечатков на захваченном кадре. Цвет и покрытие приблизительные.",
+                            "Estimated ink on this capture. Actual color and coverage may differ.")
+                    } else {
+                        tr(lang, "Размещение эскиза без моделирования кисти.", "Placement only. Brush effects are not shown.")
+                    });
+                }
                 let geom = attached.geometry;
                 let img_w = attached.capture.width().max(1) as f32;
                 let img_h = attached.capture.height().max(1) as f32;
-                let max_w = ui.available_width().max(260.0);
+                let max_w = ui.available_width().max(1.0);
                 let max_h =
                     (ui.clip_rect().bottom() - ui.cursor().top() - 70.0).clamp(320.0, 620.0);
                 let base_scale = (max_w / img_w).min(max_h / img_h);
@@ -2563,27 +2710,29 @@ impl Studio {
 
                 ui.small(tr(
                     lang,
-                    "Перетаскивайте татуировку мышью внутри рамки, тяните углы/края для размера.",
-                    "Drag inside to move the tattoo, drag corners/edges to resize.",
+                    "Перетаскивайте эскиз внутри рамки, тяните углы или края для изменения размера.",
+                    "Drag inside to move the artwork, drag corners or edges to resize.",
                 ));
             } else {
-                let (frame, _) = ui.allocate_exact_size(
-                    Vec2::new(ui.available_width(), 360.0),
-                    egui::Sense::hover(),
-                );
-                let p = ui.painter_at(frame);
-                p.rect_filled(frame, 8, widgets::BASE);
-                p.text(
-                    frame.center(),
-                    egui::Align2::CENTER_CENTER,
-                    tr(
-                        lang,
-                        "Выберите окно Rust справа и нажмите «📸 Захватить окно и Vision»",
-                        "Select Rust on the right and click '📸 Capture Window & Vision'",
-                    ),
-                    egui::FontId::proportional(15.0),
-                    MUTED,
-                );
+                egui::Frame::new()
+                    .fill(widgets::BASE)
+                    .corner_radius(8)
+                    .inner_margin(16)
+                    .show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            let pad = (ui.available_width() * 0.12).clamp(8.0, 60.0);
+                            ui.add_space(pad);
+                            let (rect, _) = ui.allocate_exact_size(Vec2::splat(32.0), egui::Sense::hover());
+                            widgets::draw_icon(ui.painter(), Icon::Camera, rect, ACCENT);
+                            ui.strong(tr(lang, "Предпросмотр окна", "Window preview"));
+                            ui.add(egui::Label::new(RichText::new(tr(
+                                lang,
+                                "Выберите окно и нажмите «Захватить окно» или переключитесь на него и нажмите Ctrl+Shift+F8.",
+                                "Select a window and click Capture window, or focus it and press Ctrl+Shift+F8.",
+                            )).color(MUTED)).wrap());
+                            ui.add_space(pad);
+                        });
+                    });
             }
 
             // Verification overlay preview if available
@@ -2599,17 +2748,17 @@ impl Studio {
                 ui.label(
                     RichText::new(format!(
                         "{}: {:.1}% ({} / {}, {}: {})",
-                        tr(lang, "Проверка покрытия", "Coverage"),
+                        tr(lang, "Совпадение по площади ячеек", "Cell area match"),
                         ver.coverage * 100.0,
                         ver.matched_pixels,
                         ver.target_pixels,
-                        tr(lang, "пропущено", "missed"),
+                        tr(lang, "отличаются", "different"),
                         ver.missed_pixels
                     ))
                     .strong()
                     .color(color),
                 );
-                let w = ui.available_width().clamp(140.0, 320.0);
+                let w = ui.available_width().clamp(1.0, 320.0);
                 let res = tex.resolution_vec2();
                 let h = (w * res.y / res.x.max(1.0)).clamp(70.0, 180.0);
                 widgets::preview(ui, Some(tex), egui::vec2(w, h), "", egui::Sense::hover());
@@ -2629,14 +2778,15 @@ impl Studio {
         let show_bg_fix = !self.external_paint.solid
             && selected_layer.is_some_and(|l| {
                 let asset = &self.project.assets[l.asset];
-                !l.settings.remove_background
+                !l.locked
+                    && !l.settings.remove_background
                     && !is_camo_name(&asset.name)
                     && has_opaque_background(&asset.image)
             });
 
         // BLOCK 1: Window & Vision
         widgets::card(ui, |ui| {
-            widgets::eyebrow(ui, tr(lang, "1. ОКНО И VISION", "1. WINDOW & VISION"));
+            widgets::eyebrow(ui, tr(lang, "1. ЗАХВАТ ОКНА", "1. WINDOW CAPTURE"));
             let session = &mut self.external_paint;
             ui.horizontal(|ui| {
                 let selected_label = session
@@ -2655,14 +2805,20 @@ impl Studio {
                         )
                     })
                     .unwrap_or_else(|| tr(lang, "Выберите окно…", "Select window…").into());
+                let width = (ui.available_width() - ui.spacing().item_spacing.x - 36.0).max(1.0);
                 egui::ComboBox::from_id_salt("ext-window-selector")
-                    .width((ui.available_width() - 42.0).max(160.0))
+                    .width(width)
+                    .truncate()
                     .selected_text(selected_label)
                     .show_ui(ui, |ui| {
+                        ui.set_max_width(width);
+                        if session.windows.is_empty() {
+                            ui.small(tr(lang, "Нет доступных окон.", "No windows available."));
+                        }
                         for cand in &session.windows {
                             let tag = match cand.kind {
-                                TargetKind::Rust => "🦀 ",
-                                TargetKind::Paint => "🎨 ",
+                                TargetKind::Rust => "Rust · ",
+                                TargetKind::Paint => "Paint · ",
                                 TargetKind::Custom => "",
                             };
                             let text = format!(
@@ -2675,27 +2831,45 @@ impl Studio {
                                 cand.size[0],
                                 cand.size[1]
                             );
-                            ui.selectable_value(&mut session.selected_hwnd, Some(cand.hwnd), text);
+                            if ui
+                                .add(
+                                    egui::Button::selectable(
+                                        session.selected_hwnd == Some(cand.hwnd),
+                                        text,
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&cand.process_name)
+                                .clicked()
+                            {
+                                session.selected_hwnd = Some(cand.hwnd);
+                            }
                         }
-                    });
-                if ui
-                    .button("🔄")
-                    .on_hover_text(tr(lang, "Обновить список окон", "Refresh windows"))
-                    .clicked()
+                    })
+                    .response
+                    .on_hover_text(tr(
+                        lang,
+                        "Автоматически выбирается только Rust. Другое окно можно выбрать вручную.",
+                        "Only Rust is selected automatically. Choose other windows manually.",
+                    ));
+                if widgets::icon_button(
+                    ui,
+                    Icon::Refresh,
+                    tr(lang, "Обновить список окон", "Refresh windows"),
+                )
+                .clicked()
                 {
-                    session.scan_windows(ctx, false);
+                    session.scan_windows(ctx, None);
                 }
             });
 
-            if widgets::action(
-                ui,
-                tr(
+            if widgets::action(ui, tr(lang, "Захватить окно", "Capture window"))
+                .on_hover_text(tr(
                     lang,
-                    "📸 Захватить окно и Vision",
-                    "📸 Capture Window & Vision",
-                ),
-            )
-            .clicked()
+                    "Снять кадр выбранного окна и найти палитру, кисти и область нанесения.",
+                    "Capture the selected window and detect the palette, brushes and painting area.",
+                ))
+                .clicked()
             {
                 match session.capture_selected_with_vision(ctx, lang) {
                     Ok(msg) => session.report(msg, false),
@@ -2707,16 +2881,10 @@ impl Studio {
             ui.horizontal_wrapped(|ui| {
                 if let Some(editor) = session.detected_editor {
                     let editor_label = match editor {
-                        EditorKind::SignEditor => tr(
-                            lang,
-                            "🎨 Редактор картин / табличек (64 цв.)",
-                            "🎨 Sign / Art Editor (64 colors)",
-                        ),
-                        EditorKind::TattooChair => tr(
-                            lang,
-                            "🪑 Тату-кресло (32 цв.)",
-                            "🪑 Tattoo Chair (32 colors)",
-                        ),
+                        EditorKind::SignEditor => {
+                            tr(lang, "Картина или табличка", "Sign / art editor")
+                        }
+                        EditorKind::TattooChair => tr(lang, "Тату-кресло", "Tattoo chair"),
                     };
                     widgets::badge(ui, editor_label, true);
                 }
@@ -2724,44 +2892,107 @@ impl Studio {
                 widgets::badge(
                     ui,
                     &if sw_count > 0 {
-                        format!("🎨 {}: {sw_count}", tr(lang, "Палитра", "Palette"))
+                        format!("{}: {sw_count}", tr(lang, "Палитра", "Palette"))
                     } else {
-                        tr(lang, "⚠ Палитра", "⚠ No palette").into()
+                        tr(lang, "Нет палитры", "No palette").into()
                     },
                     sw_count > 0,
                 );
-                let sl_w = session.profile.slider_width_px();
+                let has_slider = session.profile.slider_track.is_some();
                 widgets::badge(
                     ui,
-                    &match sl_w {
-                        Some(w) => format!("📏 РАЗМЕР: {w}px"),
-                        None => tr(lang, "⚠ Слайдер", "⚠ No slider").into(),
+                    if has_slider {
+                        tr(lang, "Ползунок задан", "Slider mapped")
+                    } else {
+                        tr(lang, "Нет ползунка", "No slider")
                     },
-                    sl_w.is_some(),
+                    has_slider,
                 );
-                let mask_ok = session.uses_body_mask() && session.body_mask.is_some();
-                widgets::badge(
-                    ui,
-                    tr(
-                        lang,
+                if let Some(attached) = &session.attached {
+                    let orbit = session.orbits_body() && !session.preflight.is_touchup();
+                    let pitch = if session.preflight.is_touchup() {
+                        session.last_placement.as_ref().map(|p| p.mapping.pitch())
+                    } else {
+                        Some(session.profile.grid_pitch(attached.geometry.size[1], orbit))
+                    };
+                    if let Some(pitch) = pitch {
+                        widgets::badge(
+                            ui,
+                            &format!(
+                                "{}: {pitch} {}",
+                                if orbit {
+                                    tr(lang, "Базовый шаг сетки", "Base grid pitch")
+                                } else {
+                                    tr(lang, "Шаг сетки", "Grid pitch")
+                                },
+                                tr(lang, "пкс", "px")
+                            ),
+                            true,
+                        );
+                    }
+                }
+                if show_body_controls(session.detected_editor) {
+                    let mask_ok = session.uses_body_mask() && session.body_mask.is_some();
+                    widgets::badge(
+                        ui,
                         if mask_ok {
-                            "🧍 Маска: OK"
+                            tr(lang, "Маска готова", "Mask ready")
                         } else if session.uses_body_mask() {
-                            "🧍 Маска: ждёт кадр"
+                            tr(lang, "Маска не найдена", "No mask detected")
                         } else {
-                            "🧍 Маска: выкл"
+                            tr(lang, "Маска выключена", "Mask off")
                         },
-                        if mask_ok {
-                            "🧍 Mask: OK"
-                        } else if session.uses_body_mask() {
-                            "🧍 Mask: not detected"
-                        } else {
-                            "🧍 Mask: off"
-                        },
-                    ),
-                    mask_ok,
-                );
+                        mask_ok,
+                    );
+                }
             });
+
+            if let Some(editor) = session.detected_editor
+                && let Some(attached) = &session.attached
+            {
+                let opacity_pct = f32::from(session.profile.opacity) * 100.0 / 255.0;
+                let probed = session.profile.is_probed_for(
+                    editor,
+                    attached.geometry.size,
+                    attached.geometry.dpi,
+                );
+                let state_note = if probed {
+                    tr(lang, " · откалибровано", " · calibrated")
+                } else if session.profile.auto_probe_on_start && session.undo_tool.is_some() {
+                    tr(lang, " · авто-замер при старте", " · auto-probe on start")
+                } else {
+                    ""
+                };
+                if session.profile.is_fixed_brush() {
+                    ui.small(format!(
+                        "{}: {} {} ({}) · {}: {:.0}%{state_note}",
+                        tr(lang, "Кисть", "Brush"),
+                        session.profile.brush_min_px,
+                        tr(lang, "пкс", "px"),
+                        tr(lang, "фикс.", "fixed"),
+                        tr(lang, "Укрывистость", "Opacity"),
+                        opacity_pct
+                    ));
+                } else {
+                    let fine_px = session
+                        .preflight
+                        .result
+                        .as_ref()
+                        .and_then(|r| r.as_ref().ok())
+                        .map_or(session.profile.brush_min_px as f32, |p| {
+                            p.config.brush as f32 * p.config.overlap
+                        });
+                    ui.small(format!(
+                        "{}: {:.0}..{} {} · {}: {:.0}%{state_note}",
+                        tr(lang, "Кисть", "Brush"),
+                        fine_px,
+                        session.profile.brush_max_px,
+                        tr(lang, "пкс", "px"),
+                        tr(lang, "Укрывистость", "Opacity"),
+                        opacity_pct
+                    ));
+                }
+            }
 
             if !session.profile.swatches.is_empty() {
                 ui.add_space(4.0);
@@ -2790,39 +3021,31 @@ impl Studio {
                             );
                         }
                         if resp
-                            .on_hover_text(format!(
-                                "#{} ({r}, {g}, {b}): {}",
-                                idx + 1,
-                                if session.solid {
-                                    tr(lang, "цвет заливки", "fill color")
+                            .on_hover_ui(|ui| {
+                                ui.monospace(format!("#{} · #{r:02X}{g:02X}{b:02X}", idx + 1));
+                                ui.label(if session.solid {
+                                    tr(lang, "Выбрать цвет заливки.", "Select the fill color.")
                                 } else {
-                                    tr(lang, "клик для теста", "click to test")
-                                }
-                            ))
+                                    tr(
+                                        lang,
+                                        "Предпросмотр цвета палитры без изменения окна Rust.",
+                                        "Preview palette color without changing the target window.",
+                                    )
+                                });
+                            })
                             .clicked()
                         {
-                            clicked_swatch = Some((idx, sw.point, sw.color));
+                            clicked_swatch = Some(idx);
                         }
                     }
                 });
-                if let Some((idx, pt, [r, g, b])) = clicked_swatch {
+                if let Some(idx) = clicked_swatch {
                     session.color = idx;
                     ctx.request_repaint();
-                    if !session.solid
-                        && !session.busy()
-                        && let Some(attached) = &session.attached
-                    {
-                        let stop = Arc::new(AtomicBool::new(false));
-                        match attached.target.click_ui(attached.geometry, pt, &stop) {
-                            Ok(()) => session.report(
-                                format!("Тест клика по цвету #{} ({r},{g},{b}) выполнен.", idx + 1),
-                                false,
-                            ),
-                            Err(err) => session.report(err, true),
-                        }
-                    }
                 }
             }
+
+            session.calibration_ui(ui, ctx, lang, save_profile);
 
             // Character rotation bar (Tattoo Chair)
             if session.detected_editor == Some(EditorKind::TattooChair) {
@@ -2832,48 +3055,30 @@ impl Studio {
                     session.attached.is_some() && !session.busy() && session.rotate_rx.is_none();
                 ui.horizontal_wrapped(|ui| {
                     ui.small(
-                        RichText::new(tr(lang, "🔄 Поворот перса:", "🔄 Rotate char:")).strong(),
+                        RichText::new(tr(lang, "Поворот модели:", "Rotate character:")).strong(),
                     );
                     ui.add_enabled_ui(can_rotate, |ui| {
-                        if ui.small_button(tr(lang, "⟲ Влево", "⟲ Left")).clicked() {
-                            rotate_action = Some(RotateAction::Left90);
+                        if ui.small_button(tr(lang, "Спереди", "Front")).clicked() {
+                            rotate_action = Some(TattooView::Front);
+                        }
+                        if ui.small_button(tr(lang, "Влево", "Face left")).clicked() {
+                            rotate_action = Some(TattooView::Left);
+                        }
+                        if ui.small_button(tr(lang, "Со спины", "Back")).clicked() {
+                            rotate_action = Some(TattooView::Back);
+                        }
+                        if ui.small_button(tr(lang, "Вправо", "Face right")).clicked() {
+                            rotate_action = Some(TattooView::Right);
                         }
                         if ui
-                            .small_button(tr(lang, "🔄 Разворот", "🔄 Turn around"))
+                            .small_button(tr(lang, "Выровнять", "Reset view"))
                             .clicked()
                         {
-                            rotate_action = Some(RotateAction::Flip180);
-                        }
-                        if ui.small_button(tr(lang, "⟳ Вправо", "⟳ Right")).clicked() {
-                            rotate_action = Some(RotateAction::Right90);
-                        }
-                        if ui
-                            .small_button(tr(lang, "⌖ Выровнять", "⌖ Align"))
-                            .on_hover_text(tr(
-                                lang,
-                                "Выровнять модель штатной кнопкой Rust",
-                                "Align the character with the native Rust control",
-                            ))
-                            .clicked()
-                        {
-                            rotate_action = Some(RotateAction::Reset);
+                            rotate_action = Some(TattooView::Reset);
                         }
                     });
                     if session.rotate_rx.is_some() {
                         ui.spinner();
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.small(tr(lang, "Шаг поворота:", "Orbit step:"));
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut session.profile.orbit_step_counts)
-                                .range(200..=1_200)
-                                .speed(4.0),
-                        )
-                        .changed()
-                    {
-                        *save_profile = true;
                     }
                 });
                 if let Some(action) = rotate_action {
@@ -2888,14 +3093,15 @@ impl Studio {
                     ui.label(
                         RichText::new(tr(
                             lang,
-                            "⚠ У эскиза есть сплошной фон: лучше убрать перед набивкой.",
-                            "⚠ Artwork has a solid background: remove it before painting.",
+                            "У выбранного слоя сплошной фон. Его можно убрать перед нанесением.",
+                            "The selected layer has a solid background. You can remove it before painting.",
                         ))
                         .color(widgets::WARN)
                         .size(12.5),
                     );
                     if ui
-                        .small_button(tr(lang, "✂ Убрать фон", "✂ Remove background"))
+                        .small_button(tr(lang, "Убрать фон", "Remove background"))
+                        .on_hover_text(tr(lang, "Включить удаление фона на выбранном слое.", "Enable background removal on the selected layer."))
                         .clicked()
                     {
                         self.checkpoint();
@@ -2926,7 +3132,7 @@ impl Studio {
             let has_bucket = self.external_paint.bucket_tool.is_some();
             let has_hard_brush = self.external_paint.hard_brush_tool.is_some();
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(tr(lang, "Скорость:", "Speed:"));
                 egui::ComboBox::from_id_salt("paint-speed-clean")
                     .selected_text(speed.label(lang))
@@ -2934,10 +3140,16 @@ impl Studio {
                         for sp in SavedSpeed::ALL {
                             ui.selectable_value(&mut speed, sp, sp.label(lang));
                         }
-                    });
+                    })
+                    .response
+                    .on_hover_text(tr(
+                        lang,
+                        "Если окно пропускает штрихи, выберите более медленный режим.",
+                        "Choose a slower preset if the window misses strokes.",
+                    ));
             });
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(tr(lang, "Детализация:", "Detail:"));
                 egui::ComboBox::from_id_salt("paint-detail-clean")
                     .selected_text(quality_label(quality, lang))
@@ -2950,19 +3162,30 @@ impl Studio {
                         ] {
                             ui.selectable_value(&mut quality, q, quality_label(q, lang));
                         }
-                    });
+                    })
+                    .response
+                    .on_hover_text(tr(
+                        lang,
+                        "Высокая детализация сохраняет мелкие элементы, но может занять больше времени.",
+                        "Higher detail preserves fine features but may take longer.",
+                    ));
             });
 
-            ui.horizontal(|ui| {
-                ui.label(tr(lang, "Повтор (паттерн):", "Pattern repeat:"));
-                for (n, lbl) in [(1u8, "1×"), (2, "2×2"), (3, "3×3")] {
-                    ui.selectable_value(&mut tile_repeat, n, lbl);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tr(lang, "Повтор:", "Pattern repeat:"));
+                for (n, lbl) in [(1u8, "1×1"), (2, "2×2"), (3, "3×3")] {
+                    ui.selectable_value(&mut tile_repeat, n, lbl)
+                        .on_hover_text(tr(
+                            lang,
+                            "Повторить эскиз внутри одной рамки.",
+                            "Repeat the artwork within one box.",
+                        ));
                 }
             });
 
             // Mural Grid selector
             ui.horizontal_wrapped(|ui| {
-                ui.label(tr(lang, "🖼 Мурал:", "🖼 Mural Grid:"));
+                ui.label(tr(lang, "Мурал:", "Mural grid:"));
                 for (c, r, lbl) in [
                     (1u8, 1u8, "1×1"),
                     (2, 1, "2×1"),
@@ -2972,6 +3195,11 @@ impl Studio {
                 ] {
                     if ui
                         .selectable_label(mural_cols == c && mural_rows == r, lbl)
+                        .on_hover_text(tr(
+                            lang,
+                            "Разбить рисунок на части для отдельных холстов.",
+                            "Split the artwork across multiple canvases.",
+                        ))
                         .clicked()
                     {
                         mural_cols = c;
@@ -2984,98 +3212,121 @@ impl Studio {
             let mural_total = usize::from(mural_cols) * usize::from(mural_rows);
             if mural_total > 1 {
                 mural_tile = mural_tile.min(mural_total - 1);
-                ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| {
-                        for row in 0..mural_rows {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::splat(3.0);
-                                for col in 0..mural_cols {
-                                    let idx = usize::from(row) * usize::from(mural_cols)
-                                        + usize::from(col);
-                                    let selected = idx == mural_tile;
-                                    let btn = egui::Button::new(
-                                        RichText::new(format!("{}", idx + 1)).strong().color(
-                                            if selected {
-                                                widgets::BASE
-                                            } else {
-                                                widgets::INK
-                                            },
-                                        ),
-                                    )
-                                    .fill(if selected {
-                                        ACCENT
-                                    } else {
-                                        Color32::from_rgb(42, 42, 49)
-                                    })
-                                    .min_size(Vec2::new(26.0, 22.0));
-                                    if ui.add(btn).clicked() {
-                                        mural_tile = idx;
-                                    }
+                ui.vertical(|ui| {
+                    for row in 0..mural_rows {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::splat(3.0);
+                            for col in 0..mural_cols {
+                                let idx =
+                                    usize::from(row) * usize::from(mural_cols) + usize::from(col);
+                                let selected = idx == mural_tile;
+                                let btn = egui::Button::new(
+                                    RichText::new(format!("{}", idx + 1)).strong().color(
+                                        if selected {
+                                            widgets::BASE
+                                        } else {
+                                            widgets::INK
+                                        },
+                                    ),
+                                )
+                                .fill(if selected {
+                                    ACCENT
+                                } else {
+                                    Color32::from_rgb(42, 42, 49)
+                                })
+                                .min_size(Vec2::new(26.0, 22.0));
+                                if ui
+                                    .add(btn)
+                                    .on_hover_text(tr(
+                                        lang,
+                                        "Выбрать часть мурала.",
+                                        "Select this mural tile.",
+                                    ))
+                                    .clicked()
+                                {
+                                    mural_tile = idx;
                                 }
-                            });
-                        }
-                    });
-                    ui.vertical(|ui| {
-                        let col = (mural_tile % usize::from(mural_cols)) + 1;
-                        let row = (mural_tile / usize::from(mural_cols)) + 1;
-                        ui.small(
-                            RichText::new(format!(
-                                "{} {}/{} ({col},{row})",
-                                tr(lang, "Тайл", "Tile"),
-                                mural_tile + 1,
-                                mural_total
-                            ))
-                            .color(MUTED),
-                        );
-                        if ui
-                            .small_button(tr(lang, "➡ Следующий тайл", "➡ Next tile"))
-                            .clicked()
-                        {
-                            mural_tile = (mural_tile + 1) % mural_total;
-                        }
-                    });
+                            }
+                        });
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    let col = (mural_tile % usize::from(mural_cols)) + 1;
+                    let row = (mural_tile / usize::from(mural_cols)) + 1;
+                    ui.small(
+                        RichText::new(format!(
+                            "{} {}/{} ({col},{row})",
+                            tr(lang, "Часть", "Tile"),
+                            mural_tile + 1,
+                            mural_total
+                        ))
+                        .color(MUTED),
+                    );
+                    if ui
+                        .small_button(tr(lang, "Следующая часть", "Next tile"))
+                        .on_hover_text(tr(
+                            lang,
+                            "После последней части вернуться к первой.",
+                            "Wrap to the first tile after the last one.",
+                        ))
+                        .clicked()
+                    {
+                        mural_tile = (mural_tile + 1) % mural_total;
+                    }
                 });
             }
 
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut dither, tr(lang, "Дизеринг", "Dithering"));
-                ui.add_enabled_ui(
-                    self.external_paint.detected_editor != Some(EditorKind::SignEditor),
-                    |ui| {
-                        ui.checkbox(&mut body_mask, tr(lang, "Маска тела", "Body mask"));
-                    },
-                );
-                ui.checkbox(
-                    &mut multi_brush,
-                    tr(lang, "Умная кисть", "Smart multi-brush"),
-                );
+                if self.external_paint.orbits_body() {
+                    ui.small(tr(lang, "Обход: 4 ракурса на трёх уровнях.", "Orbit: four angles at three heights."));
+                } else {
+                    ui.checkbox(&mut dither, tr(lang, "Дизеринг", "Dithering"))
+                        .on_hover_text(tr(lang, "Чередовать близкие цвета для плавных переходов.", "Mix nearby palette colors to smooth gradients."));
+                }
+                if show_body_controls(self.external_paint.detected_editor) {
+                    ui.checkbox(&mut body_mask, tr(lang, "Маска тела", "Body mask"))
+                        .on_hover_text(tr(lang, "Ограничить нанесение силуэтом. Для кругового нанесения маска обязательна.", "Clip to the silhouette. Orbit painting always uses a mask."));
+                }
+                if !self.external_paint.profile.is_fixed_brush() {
+                    ui.checkbox(
+                        &mut multi_brush,
+                        tr(lang, "Умная кисть", "Smart multi-brush"),
+                    ).on_hover_text(tr(lang, "Использовать крупные кисти на однотонных участках.", "Use larger brushes on flat areas of color."));
+                }
             });
             ui.horizontal_wrapped(|ui| {
-                if has_hard_brush {
+                if self.external_paint.detected_editor == Some(EditorKind::SignEditor) {
+                    ui.small(tr(
+                        lang,
+                        "Для картины обязательна твёрдая кисть №3.",
+                        "Signs require hard brush #3.",
+                    ));
+                } else if has_hard_brush {
                     ui.checkbox(
                         &mut solid_hard_brush,
-                        tr(lang, "⚪ Твёрдая кисть (#3)", "⚪ Solid hard brush (#3)"),
-                    )
-                    .on_hover_text(tr(
-                        lang,
-                        "Автоматически выбирает плотную круглую кисть вместо размытого аэрографа по умолчанию",
-                        "Auto-selects Rust's crisp solid round brush (#3) instead of the default soft airbrush",
-                    ));
+                        tr(lang, "Твёрдая кисть №3", "Hard brush #3"),
+                    );
                 }
                 if has_bucket {
                     ui.checkbox(
                         &mut bucket_prefill,
-                        tr(
-                            lang,
-                            "🪣 Сплошная заливка вне маски",
-                            "🪣 Bucket for unmasked solid fill",
-                        ),
-                    );
+                        tr(lang, "Заливка без маски", "Bucket for unmasked fill"),
+                    )
+                    .on_hover_text(tr(
+                        lang,
+                        "Использовать ведро только для сплошной заливки без маски.",
+                        "Use the bucket only for a solid color without a mask.",
+                    ));
                 }
                 ui.checkbox(
                     &mut record_timelapse,
-                    tr(lang, "🎬 Таймлапс GIF", "🎬 Record Timelapse GIF"),
-                );
+                    tr(lang, "Таймлапс GIF", "Record timelapse GIF"),
+                )
+                .on_hover_text(tr(
+                    lang,
+                    "Сохранять кадры нанесения в GIF после завершения.",
+                    "Save captured painting frames to a GIF when the session ends.",
+                ));
             });
 
             if speed != self.external_paint.profile.speed {
@@ -3133,11 +3384,16 @@ impl Studio {
             ui.collapsing(
                 tr(
                     lang,
-                    "🛠 Ручная калибровка (Ctrl+Shift+F8)",
-                    "🛠 Manual calibration (Ctrl+Shift+F8)",
+                    "Ручная калибровка",
+                    "Manual calibration",
                 ),
                 |ui| {
                     let session = &mut self.external_paint;
+                    ui.small(tr(
+                        lang,
+                        "Выберите точку, наведите на неё курсор в окне и нажмите Ctrl+Shift+F8.",
+                        "Choose a point, hover over it in the target window and press Ctrl+Shift+F8.",
+                    ));
                     ui.horizontal_wrapped(|ui| {
                         for (label, capture) in [
                             (tr(lang, "Угол ЛВ", "Top-left"), Capture::First),
@@ -3147,44 +3403,35 @@ impl Studio {
                             (tr(lang, "Слайдер П", "Slider R"), Capture::SliderEnd),
                             (tr(lang, "Тонкая кн.", "Fine btn"), Capture::Fine),
                             (tr(lang, "Толстая кн.", "Coarse btn"), Capture::Coarse),
-                            (tr(lang, "Замер Л", "Mark L"), Capture::BrushLeft),
-                            (tr(lang, "Замер П", "Mark R"), Capture::BrushRight),
                         ] {
-                            if ui.small_button(label).clicked() {
+                            if ui.add(egui::Button::selectable(session.armed == Some(capture), label))
+                                .on_hover_text(capture.prompt(lang))
+                                .clicked()
+                            {
                                 session.arm(ctx, capture, lang);
                             }
                         }
                     });
                     ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add(
-                                egui::DragValue::new(&mut session.profile.brush_min_px)
-                                    .range(1..=64)
-                                    .suffix(" px мин"),
-                            )
-                            .changed()
-                        {
-                            session.profile.brush_max_px = session
-                                .profile
-                                .brush_max_px
-                                .max(session.profile.brush_min_px);
-                            *save_profile = true;
-                        }
-                        if ui
-                            .add(
-                                egui::DragValue::new(&mut session.profile.brush_max_px)
-                                    .range(session.profile.brush_min_px..=128)
-                                    .suffix(" px макс"),
-                            )
-                            .changed()
-                        {
-                            *save_profile = true;
+                        if session.detected_editor.is_none() || session.profile.slider_track.is_none() {
+                            if ui.add(egui::DragValue::new(&mut session.profile.brush_min_px)
+                                .range(1..=64).suffix(tr(lang, " пкс мин.", " px min"))).changed()
+                            {
+                                session.profile.brush_max_px = session.profile.brush_max_px.max(session.profile.brush_min_px);
+                                *save_profile = true;
+                            }
+                            if ui.add(egui::DragValue::new(&mut session.profile.brush_max_px)
+                                .range(session.profile.brush_min_px..=512).suffix(tr(lang, " пкс макс.", " px max"))).changed()
+                            {
+                                *save_profile = true;
+                            }
                         }
                         if ui
                             .add(
                                 egui::Slider::new(&mut session.profile.alpha_threshold, 1..=255)
-                                    .text(tr(lang, "Порог альфы", "Alpha")),
+                                    .text(tr(lang, "Альфа", "Alpha")),
                             )
+                            .on_hover_text(tr(lang, "Пропускать пиксели со значением альфа-канала ниже порога.", "Skip pixels whose alpha is below this threshold."))
                             .changed()
                         {
                             *save_profile = true;
@@ -3194,13 +3441,14 @@ impl Studio {
                         ui.add(
                             egui::DragValue::new(&mut session.delay)
                                 .range(0..=250)
-                                .suffix(" ms"),
-                        );
+                                .suffix(tr(lang, " мс", " ms")),
+                        ).on_hover_text(tr(lang, "Минимальная задержка между штрихами.", "Minimum delay between strokes."));
                         if ui
                             .checkbox(
                                 &mut session.profile.verify_swatches,
-                                tr(lang, "Строгая проверка цвета", "Strict swatch check"),
+                                tr(lang, "Проверять ячейки палитры", "Check swatch colors"),
                             )
+                            .on_hover_text(tr(lang, "Сравнивать цвет ячейки перед нажатием, не проверяя результат выбора.", "Compare the swatch color before clicking. This does not verify the selection."))
                             .changed()
                         {
                             *save_profile = true;
@@ -3211,47 +3459,38 @@ impl Studio {
         });
 
         // BLOCK 3: Start / Controls / Verify & Touch-up
-        let art = if self.external_paint.solid {
-            None
-        } else {
-            self.live_artwork()
-        };
-        self.external_paint.update_preflight(
-            ctx,
-            art,
-            self.project.quality,
-            self.project.custom_radius,
-            self.generation,
-            lang,
-        );
+        self.refresh_paint_preflight(ctx);
         widgets::card(ui, |ui| {
             widgets::eyebrow(ui, tr(lang, "3. ЗАПУСК", "3. PAINT"));
             let session = &mut self.external_paint;
             if let Some(progress) = session.progress() {
+                let guidance =
+                    progress.guidance(lang, target_name(&session.job_target_label, lang));
                 if progress.preparing {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.spinner();
-                        ui.label(tr(
-                            lang,
-                            "Строим оптимальный маршрут кисти…",
-                            "Planning brush strokes…",
-                        ));
+                        ui.label(guidance.as_ref());
                     });
+                } else {
+                    ui.add(
+                        egui::ProgressBar::new(fraction(&progress))
+                            .fill(ACCENT)
+                            .text(format!(
+                                "{} · {} / {}",
+                                progress.label(lang),
+                                progress.sent,
+                                progress.total
+                            )),
+                    );
+                    ui.small(guidance.as_ref());
                 }
-                let frac = fraction(&progress);
-                ui.add(egui::ProgressBar::new(frac).text(format!(
-                    "{} · {} / {}",
-                    progress.state.label(),
-                    progress.sent,
-                    progress.total
-                )));
-                ui.small(&progress.detail);
                 if let Some(error) = &progress.checkpoint_error {
                     ui.colored_label(
                         ACCENT,
                         format!(
-                            "{}: {error}",
-                            tr(lang, "Чекпоинт не сохранён", "Checkpoint not saved")
+                            "{}: {}",
+                            tr(lang, "Чекпоинт не сохранён", "Checkpoint not saved"),
+                            error_text(lang, error)
                         ),
                     );
                 }
@@ -3268,13 +3507,26 @@ impl Studio {
                         ExecutionState::Ready | ExecutionState::Paused
                             if !progress.armed && !progress.preparing =>
                         {
-                            if widgets::action(ui, tr(lang, "▶ Продолжить", "▶ Resume")).clicked()
+                            if widgets::action(ui, tr(lang, "Продолжить", "Resume"))
+                                .on_hover_text(tr(
+                                    lang,
+                                    "Переключитесь на окно нанесения в течение 10 секунд.",
+                                    "Switch to the target window within 10 seconds.",
+                                ))
+                                .clicked()
                             {
                                 session.command(Command::ArmStartResume);
                             }
                         }
                         ExecutionState::Running
-                            if ui.button(tr(lang, "⏸ Пауза", "⏸ Pause")).clicked() =>
+                            if ui
+                                .button(tr(lang, "Пауза", "Pause"))
+                                .on_hover_text(tr(
+                                    lang,
+                                    "Приостановить нанесение, сохранив текущую позицию.",
+                                    "Pause and keep your current position.",
+                                ))
+                                .clicked() =>
                         {
                             session.command(Command::Pause);
                         }
@@ -3285,7 +3537,12 @@ impl Studio {
                         ExecutionState::Ready | ExecutionState::Running | ExecutionState::Paused
                     ) {
                         if ui
-                            .button(tr(lang, "⏹ Стоп (Esc)", "⏹ Stop (Esc)"))
+                            .button(tr(lang, "Стоп (Esc)", "Stop (Esc)"))
+                            .on_hover_text(tr(
+                                lang,
+                                "Остановить нанесение (Ctrl+Shift+F10 или Esc).",
+                                "Stop painting (Ctrl+Shift+F10 or Esc).",
+                            ))
                             .clicked()
                         {
                             session.stop();
@@ -3293,30 +3550,77 @@ impl Studio {
                     } else if widgets::action(ui, tr(lang, "Готово", "Done")).clicked() {
                         session.job = None;
                     }
-                    if ui.button(tr(lang, "Монитор", "Monitor")).clicked() {
+                    if ui
+                        .button(tr(lang, "Монитор", "Monitor"))
+                        .on_hover_text(tr(
+                            lang,
+                            "Показать ход нанесения поверх других окон.",
+                            "Show progress above other windows.",
+                        ))
+                        .clicked()
+                    {
                         self.monitor.open = true;
                     }
                 });
             } else {
-                let orbit = session.orbits_body();
+                let touchup = session.preflight.is_touchup();
+                let orbit = !touchup && session.orbits_body();
+                if touchup {
+                    ui.strong(tr(lang, "План докраски", "Touch-up plan"));
+                    ui.small(tr(
+                        lang,
+                        "Отличие цвета не всегда означает пропуск. Проверьте отмеченные участки перед докраской.",
+                        "A color mismatch is not always a gap. Review the marked areas before touching up.",
+                    ));
+                }
                 let mut compatible = false;
-                let ready = match &session.preflight.result {
+                let ready = match &mut session.preflight.result {
                     Some(Ok(preview)) => {
                         compatible = preview.compatible;
-                        if !orbit {
-                            ui.small(format!(
-                                "{}: {} · {}: {} · {}",
-                                tr(lang, "Штрихов", "Strokes"),
-                                preview.strokes,
-                                tr(lang, "Цветов", "Colors"),
-                                preview.colors,
-                                format_eta(preview.seconds, lang)
-                            ));
+                        ui.small(format!(
+                            "{}: {} · {}: {} · {}",
+                            if orbit {
+                                tr(lang, "Штрихов на этом кадре", "Strokes for this capture")
+                            } else {
+                                tr(lang, "Штрихов по плану", "Planned strokes")
+                            },
+                            preview.strokes,
+                            tr(lang, "Цветов", "Colors"),
+                            preview.colors,
+                            format_eta(preview.seconds, lang)
+                        ));
+                        if let Some(reason) = preview.blocker {
+                            ui.colored_label(widgets::WARN, reason);
+                        } else if preview.needs_confirmation() {
+                            ui.colored_label(
+                                widgets::WARN,
+                                if orbit {
+                                    tr(
+                                        lang,
+                                        "План рассчитан только для текущего кадра. Для каждого ракурса он изменится. Общее время неизвестно и может быть значительно больше.",
+                                        "This estimate covers the current capture only. Each view is replanned. Total time is unknown and may be much longer.",
+                                    )
+                                } else {
+                                    tr(
+                                        lang,
+                                        "Длительное нанесение. Фактическое время может быть больше оценки. Не оставляйте процесс без присмотра.",
+                                        "Long run. Actual time may exceed the estimate. Do not leave painting unattended.",
+                                    )
+                                },
+                            );
+                            ui.checkbox(
+                                &mut preview.confirmed,
+                                tr(
+                                    lang,
+                                    "Я проверил план и буду следить за нанесением",
+                                    "I reviewed this plan and will monitor the run",
+                                ),
+                            );
                         }
-                        true
+                        preview.can_start()
                     }
                     Some(Err(error)) => {
-                        ui.colored_label(ACCENT, error);
+                        ui.colored_label(ACCENT, error_text(lang, error).as_ref());
                         false
                     }
                     None => {
@@ -3329,7 +3633,11 @@ impl Studio {
                 if let Some(error) = &session.checkpoint_error {
                     ui.colored_label(
                         ACCENT,
-                        format!("{}: {error}", tr(lang, "Чекпоинт", "Checkpoint")),
+                        format!(
+                            "{}: {}",
+                            tr(lang, "Чекпоинт", "Checkpoint"),
+                            error_text(lang, error)
+                        ),
                     );
                 }
                 if session.saved_checkpoint.is_some() || session.checkpoint_error.is_some() {
@@ -3343,7 +3651,7 @@ impl Studio {
                                 cp.total_strokes
                             );
                             if ui
-                                .add_enabled(compatible, egui::Button::new(label))
+                                .add_enabled(compatible && ready, egui::Button::new(label))
                                 .on_hover_text(&cp.label)
                                 .clicked()
                             {
@@ -3353,7 +3661,15 @@ impl Studio {
                                 }
                             }
                         }
-                        if ui.button(tr(lang, "Сбросить", "Discard")).clicked() {
+                        if ui
+                            .button(tr(lang, "Сбросить", "Discard"))
+                            .on_hover_text(tr(
+                                lang,
+                                "Удалить сохранённый прогресс нанесения.",
+                                "Delete saved painting progress.",
+                            ))
+                            .clicked()
+                        {
                             session.discard_checkpoint(lang);
                         }
                     });
@@ -3368,40 +3684,59 @@ impl Studio {
                 if orbit {
                     ui.small(tr(
                         lang,
-                        "Время рассчитывается отдельно для каждого ракурса.",
-                        "ETA is calculated per view, not for the entire orbit.",
-                    ));
-                    ui.small(tr(
-                        lang,
-                        "Авторакурсы: Rust отдалится, повернёт модель и нанесёт рисунок на видимую кожу с каждой стороны. Сохранение — только вручную.",
-                        "Multi-view painting: Rust zooms out, turns the model and paints each visible side. Save manually.",
+                        "Круговое нанесение меняет ракурс. Полное покрытие не гарантировано. Сохранение - только вручную.",
+                        "Orbit changes the camera view. Full coverage is not guaranteed. Save manually.",
                     ));
                 }
-                ui.add_enabled_ui(ready, |ui| {
+                if !touchup {
+                    ui.small(tr(
+                        lang,
+                        "Ctrl+Shift+F9: старт · Esc: стоп",
+                        "Ctrl+Shift+F9: start · Esc: stop",
+                    ));
+                }
+                let probing = session.probe_rx.is_some() || session.pending_start_after_probe;
+                ui.add_enabled_ui(ready && !probing, |ui| {
                     let btn = egui::Button::new(
-                        RichText::new(tr(
-                            lang,
-                            if orbit {
-                                "▶ ОБОЙТИ И НАНЕСТИ"
-                            } else {
-                                "▶ СТАРТ (Ctrl+Shift+F9)"
-                            },
-                            if orbit {
-                                "▶ ORBIT & PAINT"
-                            } else {
-                                "▶ START (Ctrl+Shift+F9)"
-                            },
-                        ))
+                        RichText::new(if probing {
+                            tr(lang, "Авто-замер кисти…", "Auto-probing brush…")
+                        } else if touchup {
+                            tr(lang, "Начать докраску", "Start touch-up")
+                        } else if orbit {
+                            tr(lang, "Круговое нанесение", "Orbit and paint")
+                        } else {
+                            tr(lang, "Старт", "Start")
+                        })
                         .size(16.5)
                         .strong()
                         .color(widgets::BASE),
                     )
                     .fill(ACCENT)
                     .min_size(Vec2::new(ui.available_width(), 42.0));
-                    if ui.add(btn).clicked() {
-                        *trigger_start = Some(false);
+                    if ui
+                        .add(btn)
+                        .on_hover_text(tr(
+                            lang,
+                            "Запустить план. Для остановки нажмите Esc.",
+                            "Start the plan. Press Esc to stop.",
+                        ))
+                        .on_disabled_hover_text(tr(
+                            lang,
+                            "Проверьте захват и план. Длительное нанесение требует подтверждения.",
+                            "Check the capture and plan. Long runs require confirmation.",
+                        ))
+                        .clicked()
+                    {
+                        *trigger_start = Some(touchup);
                     }
                 });
+                if touchup
+                    && ui
+                        .button(tr(lang, "Отменить докраску", "Cancel touch-up"))
+                        .clicked()
+                {
+                    session.preflight = preflight::Preflight::default();
+                }
             }
 
             let session = &mut self.external_paint;
@@ -3416,49 +3751,54 @@ impl Studio {
                 ui.horizontal_wrapped(|ui| {
                     ui.small(
                         RichText::new(format!(
-                            "🎬 {}: {file_name}",
+                            "{}: {file_name}",
                             tr(lang, "Таймлапс сохранён", "Timelapse saved")
                         ))
                         .color(SUCCESS),
                     );
                     if ui
-                        .small_button(tr(lang, "📂 Открыть папку", "📂 Open folder"))
+                        .small_button(tr(lang, "Открыть папку", "Open folder"))
+                        .on_hover_ui(|ui| {
+                            ui.label(gif_path.display().to_string());
+                        })
                         .clicked()
                     {
                         open_in_explorer(gif_path);
                     }
                 });
             }
-            if session.last_expected_target.is_some() && session.attached.is_some() {
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .button(tr(lang, "🔍 Проверить и докрасить", "🔍 Verify & Touch-up"))
-                        .clicked()
-                    {
-                        match session.verify_coverage(ctx, lang) {
-                            Ok(()) => {
-                                if session
-                                    .verification
-                                    .as_ref()
-                                    .is_some_and(|v| v.missed_pixels > 0)
-                                {
-                                    *trigger_start = Some(true);
-                                }
-                            }
-                            Err(err) => session.report(err, true),
-                        }
-                    }
-                });
+            if session.job.is_none()
+                && !session.preflight.is_touchup()
+                && session.last_expected_target.is_some()
+                && session.attached.is_some()
+                && ui
+                    .button(tr(
+                        lang,
+                        "Проверить перед докраской",
+                        "Check before touch-up",
+                    ))
+                    .on_hover_text(tr(
+                        lang,
+                        "Сравнить площадь ячеек с прогнозом. Докраска запускается отдельно.",
+                        "Check each cell against the predicted surface. Touch-up starts separately.",
+                    ))
+                    .clicked()
+                && let Err(err) = session.verify_coverage(ctx, lang)
+            {
+                session.report(err, true);
             }
 
-            if !self.external_paint.message.is_empty() {
-                ui.small(RichText::new(&self.external_paint.message).color(
-                    if self.external_paint.error {
-                        ACCENT
-                    } else {
-                        MUTED
-                    },
-                ));
+            if !session.message.is_empty() {
+                let text = if session.error {
+                    error_text(lang, &session.message)
+                } else {
+                    session.message.as_str().into()
+                };
+                ui.small(RichText::new(text.as_ref()).color(if session.error {
+                    widgets::WARN
+                } else {
+                    MUTED
+                }));
             }
         });
     }
@@ -3478,35 +3818,48 @@ impl Studio {
         }
     }
 
-    pub(super) fn start_external_painting(&mut self, ctx: &egui::Context, is_touchup: bool) {
-        let artwork = if is_touchup {
-            self.external_paint
-                .verification
-                .as_ref()
-                .map(|v| Arc::new(v.touchup_target.clone()))
-        } else if self.external_paint.solid {
+    fn refresh_paint_preflight(&mut self, ctx: &egui::Context) {
+        let artwork = if self.external_paint.solid || self.external_paint.preflight.is_touchup() {
             None
         } else {
             self.live_artwork()
         };
-        let session = &mut self.external_paint;
-        let quality = self.project.quality;
-        let radius = self.project.custom_radius;
-        let lang = self.prefs.lang;
-        let config = session.make_config(artwork, quality, radius, is_touchup, lang);
-        self.launch_paint_config(ctx, config, is_touchup);
+        self.external_paint.update_preflight(
+            ctx,
+            artwork,
+            self.project.quality,
+            self.project.custom_radius,
+            self.generation,
+            self.prefs.lang,
+        );
     }
 
-    fn launch_paint_config(
-        &mut self,
-        ctx: &egui::Context,
-        config: Result<Config, String>,
-        is_touchup: bool,
-    ) {
+    pub(super) fn start_external_painting(&mut self, ctx: &egui::Context, is_touchup: bool) {
+        // Global shortcuts can arrive before the panel has seen a target or
+        // project change. Revalidate the cache before consuming its approval.
+        self.refresh_paint_preflight(ctx);
+        let lang = self.prefs.lang;
+        if !is_touchup
+            && self.external_paint.should_auto_probe_on_start()
+            && matches!(
+                &self.external_paint.preflight.result,
+                Some(Ok(preview)) if preview.can_start()
+            )
+        {
+            let confirmed = matches!(
+                &self.external_paint.preflight.result,
+                Some(Ok(preview)) if preview.confirmed
+            );
+            self.external_paint.pending_start_confirmed = confirmed;
+            self.external_paint.start_auto_probe(ctx, lang, true);
+            return;
+        }
         let session = &mut self.external_paint;
-        session.preflight = preflight::Preflight::default();
-        match config.and_then(|config| session.launch(ctx, config, self.generation, is_touchup)) {
-            Ok(()) => self.monitor.open = !session.orbits_body(),
+        let config = session.preflight.take_ready(is_touchup, lang);
+        match config
+            .and_then(|config| session.launch(ctx, config, self.generation, is_touchup, lang))
+        {
+            Ok(()) => self.monitor.open = is_touchup || !session.orbits_body(),
             Err(error) => session.report(error, true),
         }
     }
@@ -3515,25 +3868,25 @@ impl Studio {
         let Some(progress) = self.external_paint.progress() else {
             return false;
         };
+        let lang = self.prefs.lang;
+        let target = target_name(&self.external_paint.job_target_label, lang);
         let state = match progress.state {
+            ExecutionState::Ready if progress.preparing => RunState::Preparing,
             ExecutionState::Ready => RunState::Idle,
             ExecutionState::Running => RunState::Running,
             ExecutionState::Paused => RunState::Paused,
-            ExecutionState::Completed | ExecutionState::Stopped => RunState::Finished,
+            ExecutionState::Completed => RunState::Finished,
+            ExecutionState::Stopped => RunState::Stopped,
         };
         let snapshot = Snapshot {
-            guidance: progress.detail.clone(),
+            guidance: progress.guidance(lang, target).into_owned(),
             progress: fraction(&progress),
             elapsed: progress.elapsed,
             eta: progress.orbit_fraction.is_none().then_some(progress.eta),
             color: progress
                 .color
                 .map(|[r, g, b, a]| Color32::from_rgba_unmultiplied(r, g, b, a)),
-            region: self
-                .external_paint
-                .attached
-                .as_ref()
-                .map(|target| target.target.label().to_owned()),
+            region: Some(target.to_owned()),
             state,
         };
         if let Some(action) = self.monitor.show(ctx, &snapshot) {
@@ -3698,6 +4051,41 @@ fn rect_corners(rect: PixelRect, origin: Point) -> [Option<Point>; 2] {
             origin[1] + rect.bottom as i32 - 1,
         ]),
     ]
+}
+
+fn sign_box_needs_snap(corners: [Option<Point>; 2], sign_corners: [Option<Point>; 2]) -> bool {
+    match (corners, sign_corners) {
+        ([Some(a), Some(b)], [Some(sa), Some(sb)]) => {
+            a[0] + 8 < sa[0] || a[1] + 8 < sa[1] || b[0] > sb[0] + 8 || b[1] > sb[1] + 8
+        }
+        _ => false,
+    }
+}
+
+fn target_name(label: &str, lang: Lang) -> &str {
+    match label {
+        "" | "External window" => tr(lang, "Внешнее окно", "External window"),
+        _ => label,
+    }
+}
+
+fn preferred_window(
+    windows: &[WindowCandidate],
+    previous: Option<&WindowCandidate>,
+) -> Option<isize> {
+    // An HWND can be reused after a window closes. Never silently switch to a
+    // different process just because it inherited the selected window's handle.
+    if let Some(old) = previous
+        && windows
+            .iter()
+            .any(|w| w.hwnd == old.hwnd && w.kind == old.kind && w.process_name == old.process_name)
+    {
+        return Some(old.hwnd);
+    }
+    windows
+        .iter()
+        .find(|w| w.kind == TargetKind::Rust)
+        .map(|w| w.hwnd)
 }
 
 fn no_body_message(lang: Lang) -> &'static str {
@@ -3896,6 +4284,41 @@ fn tile_artwork(image: &RgbaImage, repeat: u8) -> RgbaImage {
     out
 }
 
+fn validate_editor(kind: TargetKind, editor: Option<EditorKind>, lang: Lang) -> Result<(), String> {
+    if kind == TargetKind::Rust && editor.is_none() {
+        return Err(tr(
+            lang,
+            "Редактор Rust не распознан. Откройте редактор и повторите захват.",
+            "Rust editor not detected. Open the editor and capture the window again.",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn plan_detail(
+    quality: Quality,
+    custom: u8,
+    sign: bool,
+    orbit: bool,
+    multi: bool,
+) -> Result<(Quality, u8), wipeink_core::plan::PlanError> {
+    Ok(if !multi {
+        (Quality::Custom, 0)
+    } else if orbit {
+        (Quality::Custom, 4)
+    } else if sign {
+        // Fast normally discards short detail runs, leaving visible wood.
+        (Quality::Custom, quality.lossless_radius(custom)?)
+    } else {
+        (quality, custom)
+    })
+}
+
+fn show_body_controls(editor: Option<EditorKind>) -> bool {
+    editor != Some(EditorKind::SignEditor)
+}
+
 fn quality_label(quality: Quality, lang: Lang) -> &'static str {
     match (quality, lang) {
         (Quality::Turbo, Lang::Ru) => "Турбо",
@@ -3925,7 +4348,121 @@ fn calibration_path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wipeink_core::art;
     use wipeink_core::external::{self, BodyMask, MaskSpace, PrepareOptions};
+
+    #[test]
+    fn rust_requires_a_detected_editor_even_with_manual_calibration() {
+        assert!(validate_editor(TargetKind::Rust, None, Lang::En).is_err());
+        assert!(validate_editor(TargetKind::Rust, Some(EditorKind::SignEditor), Lang::En).is_ok());
+        assert!(validate_editor(TargetKind::Rust, Some(EditorKind::TattooChair), Lang::Ru).is_ok());
+        assert!(validate_editor(TargetKind::Paint, None, Lang::En).is_ok());
+        assert!(validate_editor(TargetKind::Custom, None, Lang::Ru).is_ok());
+    }
+
+    #[test]
+    fn fast_sign_keeps_sparse_detail_and_orbit_uses_a_nonzero_slider_position() {
+        let swatches = [
+            Swatch {
+                point: [400, 8],
+                color: [10, 130, 38],
+            },
+            Swatch {
+                point: [400, 40],
+                color: [50, 36, 25],
+            },
+        ];
+        let canvas = Canvas {
+            first: [0, 0],
+            last: [320, 540],
+        };
+        let mut profile = CalibrationProfile {
+            editor_kind: Some(EditorKind::SignEditor),
+            slider_track: Some([[400, 170], [580, 170]]),
+            ..Default::default()
+        };
+        let mut strokes = Vec::new();
+        let image = RgbaImage::from_fn(160, 270, |x, y| {
+            let [r, g, b] =
+                swatches[usize::from((x / 9 + y / 11) % 2 == 1 || (x + 3 * y) % 53 == 0)].color;
+            Rgba([r, g, b, 255])
+        });
+        for orbit in [false, true] {
+            if orbit {
+                profile.editor_kind = Some(EditorKind::TattooChair);
+            }
+            let pitch = profile.grid_pitch(1080, orbit);
+            let (quality, radius) = plan_detail(
+                if orbit {
+                    Quality::UltraDetail
+                } else {
+                    Quality::Fast
+                },
+                0,
+                !orbit,
+                orbit,
+                true,
+            )
+            .unwrap();
+            let mut opts = PrepareOptions::new(canvas, pitch, &swatches, Mode::Artwork, radius);
+            opts.artwork_fit = ArtworkFit::Stretch;
+            opts.quality = quality;
+            opts.overlap = OVERLAP;
+            opts.brush_range = Some(BrushRange {
+                min_diameter_px: 2.0,
+                max_diameter_px: 32.0,
+            });
+            let output = external::prepare_with_options(Some(&image), &opts).unwrap();
+            let ratio = output.slider_ratio_with_overlap(0, OVERLAP).unwrap();
+            assert!(ratio > 0. && ratio < 1.);
+            assert_eq!(
+                output.plan.metrics.painted_pixels,
+                output.plan.metrics.reference_pixels
+            );
+            strokes.push(output.plan.strokes.len());
+        }
+        assert!(strokes[1] < strokes[0]);
+    }
+
+    #[test]
+    fn sign_editor_excludes_body_controls_and_uses_the_single_view_grid() {
+        assert!(!show_body_controls(Some(EditorKind::SignEditor)));
+        assert!(show_body_controls(Some(EditorKind::TattooChair)));
+        let profile = CalibrationProfile {
+            editor_kind: Some(EditorKind::SignEditor),
+            brush_min_px: 3,
+            brush_max_px: 100,
+            slider_track: Some([[120, 10], [306, 10]]),
+            ..CalibrationProfile::default()
+        };
+        assert_eq!(profile.grid_pitch(1080, false), 2);
+        let orbit_pitch = profile.grid_pitch(1080, true);
+        assert!(orbit_pitch > profile.grid_pitch(1080, false));
+        assert!(profile.accepts_pitch(orbit_pitch));
+    }
+
+    #[test]
+    fn window_refresh_never_defaults_to_an_overlay_or_reused_handle() {
+        let window = |hwnd, kind, name: &str| WindowCandidate {
+            hwnd,
+            kind,
+            title: name.into(),
+            process_name: name.into(),
+            size: [800, 600],
+        };
+        let paint = window(1, TargetKind::Paint, "Paint");
+        let windows = [
+            window(2, TargetKind::Custom, "Overlay"),
+            window(1, TargetKind::Paint, "Paint"),
+            window(3, TargetKind::Rust, "Rust"),
+        ];
+        assert_eq!(preferred_window(&windows[..2], None), None);
+        assert_eq!(preferred_window(&windows, None), Some(3));
+        assert_eq!(preferred_window(&windows, Some(&paint)), Some(1));
+        let closed = window(2, TargetKind::Custom, "Notes");
+        assert_eq!(preferred_window(&windows[..2], Some(&closed)), None);
+        assert_eq!(preferred_window(&windows, Some(&closed)), Some(3));
+    }
 
     fn synthetic_rust_skin_deep_frame() -> (RgbaImage, Vec<[u8; 3]>) {
         let mut img = RgbaImage::from_pixel(1920, 1080, Rgba([59, 56, 49, 255]));
@@ -3952,7 +4489,7 @@ mod tests {
         // Right sidebar dark panel (x = 1440..1920)
         fill_rect(&mut img, 1440, 0, 1920, 1080, Rgba([38, 36, 32, 255]));
 
-        // 37x24 green header icon at (1870, 161) — must be ignored by detect_brush_slider!
+        // 37x24 green header icon at (1870, 161) - must be ignored by detect_brush_slider!
         fill_rect(&mut img, 1870, 161, 1907, 185, Rgba([82, 168, 56, 255]));
 
         // 3 stacked sliders (РАЗМЕР, ИНТЕРВАЛ, ПРОЗРАЧНОСТЬ) at x=1490..1870 (w=380), h=18
@@ -3987,6 +4524,79 @@ mod tests {
             }
         }
         (img, colors)
+    }
+
+    #[test]
+    fn resolution_scaled_defaults_work_out_of_the_box_without_manual_probe() {
+        let mut profile = CalibrationProfile {
+            slider_track: Some([[1648, 284], [1835, 284]]),
+            ..Default::default()
+        };
+
+        // Sign Editor 1080p: 3..100 px range (1.0..100.0 slider intercept), pitch 2, opacity 212.
+        profile.editor_kind = Some(EditorKind::SignEditor);
+        profile.apply_editor_calibration(EditorKind::SignEditor, [1920, 1080], 96);
+        assert!(!profile.is_fixed_brush());
+        assert_eq!(profile.brush_min_px, 3);
+        assert_eq!(profile.brush_max_px, 100);
+        assert_eq!(profile.ink_opacity(), 212);
+        assert_eq!(profile.skin_tint(), 0);
+        assert_eq!(profile.grid_pitch(1080, false), 2);
+        assert!(profile.accepts_pitch(2));
+
+        // 1440p scales proportionally (~1.333x).
+        profile.apply_editor_calibration(EditorKind::SignEditor, [2560, 1440], 96);
+        assert!(profile.brush_max_px >= 130);
+        assert!(profile.brush_min_px >= 4);
+
+        // Tattoo Chair 1080p: fixed 4x4 px brush, real skin opacity 153 + skin_tint 166.
+        profile.editor_kind = Some(EditorKind::TattooChair);
+        profile.apply_editor_calibration(EditorKind::TattooChair, [1920, 1080], 96);
+        assert!(profile.is_fixed_brush());
+        assert_eq!(profile.brush_min_px, 4);
+        assert_eq!(profile.brush_max_px, 4);
+        assert_eq!(profile.ink_opacity(), 153);
+        assert_eq!(profile.skin_tint(), 166);
+        assert_eq!(profile.grid_pitch(1080, false), 2);
+        assert_eq!(
+            profile.grid_pitch(1080, true),
+            profile.grid_pitch(1080, false)
+        );
+        assert!(profile.accepts_pitch(2));
+        assert!(profile.accepts_pitch(3));
+    }
+
+    #[test]
+    fn reopening_a_profile_preserves_saved_editor_calibration_across_restarts() {
+        let mut profile = CalibrationProfile {
+            editor_kind: Some(EditorKind::SignEditor),
+            slider_track: Some([[1648, 284], [1835, 284]]),
+            slider_min_px: 1.0,
+            brush_min_px: 3,
+            brush_max_px: 102,
+            opacity: 215,
+            ..Default::default()
+        };
+        profile.record_editor_calibration(EditorKind::SignEditor, [1920, 1080], 96, true);
+        let reopened: CalibrationProfile =
+            serde_json::from_slice(&serde_json::to_vec(&profile).unwrap()).unwrap();
+        assert!(reopened.is_probed_for(EditorKind::SignEditor, [1920, 1080], 96));
+
+        let mut restored = reopened;
+        restored.apply_editor_calibration(EditorKind::SignEditor, [1920, 1080], 96);
+        assert_eq!(restored.brush_min_px, 3);
+        assert_eq!(restored.brush_max_px, 102);
+        assert_eq!(restored.opacity, 215);
+        assert!(restored.auto_probe_on_start);
+    }
+
+    #[test]
+    fn sign_box_snaps_when_old_vertical_tattoo_box_extends_outside_sign_canvas() {
+        let sign = rect_corners(PixelRect::new(422, 372, 1070, 704), [0, 0]);
+        let old_vertical_tattoo = [Some([520, 210]), Some([845, 850])];
+        assert!(sign_box_needs_snap(old_vertical_tattoo, sign));
+        let sub_box_inside = [Some([480, 400]), Some([900, 660])];
+        assert!(!sign_box_needs_snap(sub_box_inside, sign));
     }
 
     #[test]

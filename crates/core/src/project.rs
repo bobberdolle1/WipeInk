@@ -88,6 +88,37 @@ pub struct Layer {
     pub asset: usize,
     pub settings: Adjustments,
     pub placement: Placement,
+    /// An empty override follows the original asset name.
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "visible")]
+    pub visible: bool,
+    #[serde(default = "opaque")]
+    pub opacity: f32,
+    #[serde(default)]
+    pub locked: bool,
+}
+
+fn visible() -> bool {
+    true
+}
+
+fn opaque() -> f32 {
+    1.0
+}
+
+impl Default for Layer {
+    fn default() -> Self {
+        Self {
+            asset: 0,
+            settings: Adjustments::default(),
+            placement: Placement::default(),
+            name: String::new(),
+            visible: visible(),
+            opacity: opaque(),
+            locked: false,
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -216,6 +247,10 @@ impl Manifest<'_> {
         if self.title.len() > MAX_NAME_BYTES
             || self.palette.name.len() > MAX_NAME_BYTES
             || self.assets.iter().any(|name| name.len() > MAX_NAME_BYTES)
+            || self
+                .layers
+                .iter()
+                .any(|layer| layer.name.len() > MAX_NAME_BYTES)
         {
             return Err(ProjectError::Limit("names must be at most 512 UTF-8 bytes"));
         }
@@ -229,6 +264,9 @@ impl Manifest<'_> {
         for layer in self.layers.iter() {
             if layer.asset >= self.assets.len() {
                 return Err(ProjectError::Invalid("a layer refers to a missing asset"));
+            }
+            if !(0.0..=1.0).contains(&layer.opacity) {
+                return Err(ProjectError::Invalid("invalid layer opacity"));
             }
             let placement = &layer.placement;
             if !placement.scale.is_finite()
@@ -690,12 +728,12 @@ mod tests {
                         rotation: -42.0,
                         offset: [0.1, -0.25],
                     },
+                    name: "Надпись".into(),
+                    visible: false,
+                    opacity: 0.35,
+                    locked: true,
                 },
-                Layer {
-                    asset: 0,
-                    settings: Adjustments::default(),
-                    placement: Placement::default(),
-                },
+                Layer::default(),
             ],
             selected: 1,
             source: Source::Flat,
@@ -756,11 +794,46 @@ mod tests {
         let fields = metadata.as_object_mut().unwrap();
         fields.remove("source");
         fields.remove("selected");
+        let layer = fields.get_mut("layers").unwrap()[0]
+            .as_object_mut()
+            .unwrap();
+        for field in ["name", "visible", "locked", "opacity"] {
+            layer.remove(field);
+        }
         let mut legacy: Manifest<'_> = serde_json::from_value(metadata).unwrap();
+        legacy.validate().unwrap();
+        assert_eq!(
+            legacy.layers[0],
+            Layer {
+                placement: design.layers[0].placement.clone(),
+                settings: design.layers[0].settings.clone(),
+                ..Layer::default()
+            }
+        );
         assert_eq!(legacy.source, Source::Selected);
         assert_eq!(legacy.selected, 0);
         legacy.selected = legacy.layers.len();
         assert!(matches!(legacy.validate(), Err(ProjectError::Invalid(_))));
+    }
+
+    #[test]
+    fn layer_limits_apply_even_to_hidden_layers() {
+        let mut design = example();
+        for invalid in [f32::NAN, -0.1, 1.2] {
+            design.layers[0].opacity = invalid;
+            assert!(matches!(
+                Manifest::from(&design).validate(),
+                Err(ProjectError::Invalid(_))
+            ));
+        }
+        design.layers[0].opacity = 0.0;
+        design.layers[0].name = "я".repeat(MAX_NAME_BYTES / 2);
+        Manifest::from(&design).validate().unwrap();
+        design.layers[0].name.push('!');
+        assert!(matches!(
+            Manifest::from(&design).validate(),
+            Err(ProjectError::Limit(_))
+        ));
     }
 
     #[test]

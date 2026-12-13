@@ -4,7 +4,15 @@
 
 ## English
 
-**Version:** This guide covers [v0.4.1](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.4.1), including automatic orbit and Solid color from the 0.4.0 pre-releases.
+**Version:** [Download v0.4.2 for Windows x64](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.4.2).
+
+### 0.4.2: Home, Library and Editor
+
+- **Home** opens tattoo and camo collections, image import and clan lettering. Drop a file on the window, or reopen a recent project. **Settings → Reopen the last project at startup** is optional. A recovery draft takes priority; opening a file explicitly takes precedence over both.
+- **Library** supports category filters, search, favorites, recently used designs and large previews. Import an image or `.wipeinkpack`, or save your current design as a local preset. Save your project before replacing it with a pack.
+- **Editor** replaces **Sketch**. Choose all layers for a flat composition. Move and scale with the mouse, use center snapping and guides, and compare the original with the processed result. Drag layers to reorder them. Rename, hide or lock layers and adjust their opacity. Hiding a layer does not remove its data from the project or pack.
+- `F11` switches the editor to fullscreen and back. `Ctrl+C` copies the rendered result, not an editable project. Change shortcuts in **Settings**. **Projects** contains PNG and pack export, recovery, palette and session history.
+- **Settings** lets you reset interface settings, shortcuts and calibration without deleting your designs. The optional update check contacts GitHub only when requested. It does not install software. **Help** reopens What's New.
 
 ### Design and share
 
@@ -19,23 +27,34 @@
 
 - Check the target window, capture, palette, brush controls, mask and bounds before starting. [Detection can be wrong](VISION.md). **Fit** keeps the whole image, **Fill** crops it and **Stretch** changes its proportions. A mural splits the artwork into tiles for separate placements.
 - `Ctrl+Shift+F8` captures a point under the cursor. `Ctrl+Shift+F9` starts or resumes painting. **Stop with `Ctrl+Shift+F10` or `Esc`** if focus or placement changes.
+- **0.4.2:** After capture, press **Start**. WipeInk selects the brush and colors, including hard brush #3 for signs. The Tattoo Chair uses a fixed brush. The preview estimates ink on the captured surface.
+- **Auto-probe brush & Advanced settings** are optional. By default, WipeInk automatically probes two dots on the first **Start** for each editor/window, measures diameters and opacity, undoes both dots cleanly, and saves the calibration across restarts. Toggle **Auto-probe brush on start**, trigger **Re-probe now**, or enter manual min/max/opacity values in the collapsed **Advanced brush settings** section.
+- **Simulate ink** shows estimated strokes on the capture, not a live result. The preview opacity control only fades the overlay. Signs require hard brush #3. Orbit uses four level views without dithering. If the editor, brush, palette or view cannot be verified, inspect the target before resuming. Old plans with different spacing require a new run.
 - **Single view:** Checkpoints and **Verify & Touch-up** apply to one view. **0.4.1:** Keep the saved plan and its separate progress file together. Reopen the same artwork, restore the same view and recapture the target. Resume checks the artwork and target against the saved plan. The preview is rebuilt from the strokes; it does not restore the external canvas. Check the actual canvas yourself. If the checkpoint is incompatible, start a new run instead. **Older checkpoints cannot resume.**
-- **Orbit & Paint** (0.4.0 pre-releases and later) projects the design separately on each view. Hidden areas can be missed; it is not a continuous wrap. **0.4.1:** ETA estimates the **current view only**. Timing depends on the target and system load.
+- **Full Body → Orbit & Paint (0.4.2):** WipeInk resets the view and paints from four sides at three heights: upper body, hips and legs. It uses the editor's Num1, Num3, Ctrl+Num1 and Ctrl+Num3 commands. If the view does not change, check Num Lock. Each pass projects the design separately. Check seams, hands and feet before saving. ETA covers only the current pass. Orbit does not save a resumable checkpoint.
 - Optional **Timelapse GIF** records the target area. Review recordings for private information. **0.4.1** reduces frames before storing them to limit memory use.
 
 ### Troubleshooting
 
-In **Settings → Shortcuts & Diagnostics**, review local diagnostics before sharing. Include the release tag or source revision, Windows version, display scaling, output source and error text. Remove private details. Do not post game captures, raw checkpoint files or private paths. For vulnerabilities use [private reporting](../SECURITY.md).
+In **Settings**, review local diagnostics before sharing. Include the release tag or source revision, Windows version, display scaling, output source and error text. Remove private details. Do not post game captures, raw checkpoint files or private paths. For vulnerabilities use [private reporting](../SECURITY.md).
 
 ## Русский
 
-**Версия:** руководство для [v0.4.1](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.4.1). В неё также вошли автоматический обход и заливка цветом из предварительных версий 0.4.0.
+**Версия:** [Скачать v0.4.2 для Windows x64](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.4.2).
+
+### 0.4.2: главная, библиотека и редактор
+
+- На **главной** выберите татуировку, камуфляж, картинку или клановый тег. Можно перетащить файл в окно либо открыть недавний проект. В **Настройках** включите открытие последнего проекта при запуске. Если есть черновик, сначала появится кнопка восстановления. Явно указанный при запуске файл важнее обеих настроек.
+- В **Библиотеке** доступны категории, поиск, избранное, недавно использованные дизайны и крупный просмотр. Импортируйте рисунок или `.wipeinkpack` либо сохраните свою композицию как локальный пресет. Перед заменой проекта пакетом сохраните свою работу.
+- **Редактор** заменяет вкладку **Эскиз**. Чтобы совместить несколько рисунков, выберите все слои. Перемещайте и масштабируйте их мышью, включайте направляющие и привязку к центру, сравнивайте исходник с результатом обработки. Перетаскивайте слои в списке, меняйте имена и прозрачность, скрывайте и блокируйте слои. Скрытый слой остаётся в проекте и пакете.
+- `F11` переключает полноэкранный режим редактора. `Ctrl+C` копирует готовое изображение без отдельных слоёв. Сочетания меняются в **Настройках**. В разделе **Проекты** находятся экспорт PNG и пакетов, восстановление, палитра и история нанесений.
+- В **Настройках** можно сбросить параметры интерфейса, сочетания клавиш и калибровку, не удаляя рисунки. Проверка обновлений обращается к GitHub только по нажатию кнопки и ничего не устанавливает. Экран «Что нового» можно открыть повторно в разделе **Помощь**.
 
 ### Эскиз и обмен
 
 1. Во вкладке **Эскиз** откройте PNG, JPEG, BMP, WebP или [SVG с ограничениями](COMPATIBILITY.md#artwork-and-file-formats), вставьте изображение (`Ctrl+V`) или выберите трафарет либо камуфляж. Надпись можно сделать отдельным эскизом или добавить слоем поверх рисунка.
 2. Выберите слой для правки. Настройте обрезку, поворот, контраст и прозрачность. `Ctrl+Z` отменяет действие, `Ctrl+Y` повторяет его.
-3. **0.4.1:** Выберите источник для нанесения и экспорта PNG. **Выбранный слой** подходит для одного рисунка, **все слои** — для плоской композиции, например логотипа с надписью, а [манекен](BODY-STUDIO.md) обрезает слои по контурам участков тела на текущем виде. При редактировании одного слоя в результат могут входить и другие.
+3. **0.4.1:** Выберите источник для нанесения и экспорта PNG. **Выбранный слой** подходит для одного рисунка. **Все слои** дают плоскую композицию, например логотип с надписью. [Манекен](BODY-STUDIO.md) обрезает слои по контурам участков тела на текущем виде.
 4. Сохраните редактируемый проект `.wipeink` (`Ctrl+S`). В PNG слои объединены. **0.4.1:** Для обмена редактируемой композицией экспортируйте пакет `.wipeinkpack`. В него могут входить исходники, которых не видно в PNG. Перед отправкой откройте пакет как проект, проверьте содержимое и права на распространение материалов.
 
 ### Нанесение и восстановление
@@ -44,10 +63,13 @@ In **Settings → Shortcuts & Diagnostics**, review local diagnostics before sha
 
 - Проверьте выбранное окно, захваченный кадр, палитру, кисть, маску и границы рисунка. [Распознавание может ошибаться](VISION.md). **Вписать** сохраняет весь рисунок, **Заполнить** обрезает края, **Растянуть** меняет пропорции. Сетка мурала делит картинку на части для раздельного размещения.
 - `Ctrl+Shift+F8` захватывает точку под курсором. `Ctrl+Shift+F9` запускает или продолжает нанесение. При смене фокуса или смещении рисунка **остановите работу: `Ctrl+Shift+F10` или `Esc`**.
+- **0.4.2:** после захвата нажмите **Старт**. WipeInk сама выбирает цвета и кисть. Для картин и табличек используется твёрдая кисть №3, для тату-кресла кисть фиксированного размера. Предпросмотр показывает примерное покрытие.
+- **Авто-замер кисти и расширенные настройки** необязательны. По умолчанию при первом нажатии **Старт** для окна/редактора WipeInk сама ставит 2 пробные точки, измеряет диаметр и укрывистость, отменяет их через Undo, сохраняет замер между запусками и сразу начинает нанесение. В свёрнутом разделе **Расширенные настройки кисти** можно отключить **Авто-замер кисти при старте**, нажать **Повторить замер сейчас** или задать min/max/укрывистость вручную.
+- **Отпечатки** показывают прогноз на захваченном кадре. «Видимость эскиза» меняет только прозрачность предпросмотра. Для картин обязательна твёрдая кисть №3. Обход использует четыре ракурса без наклона и дизеринга. При потере редактора, кисти, палитры или ракурса проверьте окно перед продолжением. Старые планы с другим шагом сетки нужно пересчитать.
 - **Один ракурс:** доступны чекпоинт и **Проверить и докрасить**. **0.4.1:** Храните план и отдельный файл прогресса вместе. Откройте тот же рисунок, верните исходный ракурс и заново захватите окно. Перед продолжением программа сверяет рисунок и цель с сохранённым планом. Предпросмотр восстанавливается по штрихам, но содержимое внешнего холста не восстанавливается. Проверьте его самостоятельно. При несовместимости начните заново. **Старые чекпоинты не поддерживаются.**
-- **Обойти и нанести** (с предварительных версий 0.4.0) проецирует рисунок отдельно на каждый вид. Скрытые участки могут остаться незакрашенными, а края не всегда совпадают. **0.4.1:** время оценивается **только для текущего ракурса** и зависит от нагрузки на систему и работы целевого приложения.
+- **Всё тело → Круговое нанесение (0.4.2):** WipeInk выравнивает вид и обходит модель с четырёх сторон на уровне торса, бёдер и ног. Ракурсы переключаются командами редактора Num1, Num3, Ctrl+Num1 и Ctrl+Num3. Если вид не меняется, проверьте Num Lock. Рисунок проецируется заново на каждом проходе. Перед сохранением проверьте стыки, кисти рук и ступни. Оценка времени относится только к текущему проходу. Возобновить обход с диска нельзя.
 - **Таймлапс GIF** записывает область нанесения. Убедитесь, что в запись не попали личные данные. В **0.4.1** кадры уменьшаются до сохранения в памяти.
 
 ### Если возникла ошибка
 
-В разделе **Настройки → Горячие клавиши и диагностика** просмотрите локальный отчёт. Для сообщения об ошибке укажите точную версию, версию Windows, масштаб экрана, источник рисунка и текст ошибки. Удалите личные данные. Не публикуйте игровые снимки, файлы чекпоинтов и приватные пути. Об уязвимостях сообщайте [непублично](../SECURITY.md).
+В разделе **Настройки** просмотрите локальный диагностический отчёт. Для сообщения об ошибке укажите точную версию, версию Windows, масштаб экрана, источник рисунка и текст ошибки. Удалите личные данные. Не публикуйте игровые снимки, файлы чекпоинтов и приватные пути. Об уязвимостях сообщайте [непублично](../SECURITY.md).

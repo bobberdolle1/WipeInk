@@ -51,6 +51,11 @@ impl Quality {
         }
     }
 
+    /// Retain the preset's broad strokes, but require every detail cell.
+    pub fn lossless_radius(self, custom_radius: u8) -> Result<u8, PlanError> {
+        self.profile(custom_radius).map(|p| p.radius)
+    }
+
     fn profile(self, custom_radius: u8) -> Result<Profile, PlanError> {
         // Loss caps are percentages of nontransparent pixels, not of canvas area.
         let (radius, min_detail_run, loss_percent) = match self {

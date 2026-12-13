@@ -1,4 +1,4 @@
-//! Plan at the actual brush pitch, with the captured palette and clipping mask.
+//! Plan at the configured grid pitch, with the captured palette and clipping mask.
 //! Keep one request in flight. A stale result must never authorize Resume.
 use super::*;
 use crate::studio::external_job::prepare_view;
@@ -7,11 +7,59 @@ use wipeink_core::external::Prepared;
 #[derive(Default)]
 pub(super) struct Preflight {
     inputs: Option<Inputs>,
+    touchup: Option<Arc<RgbaImage>>,
     pending: Option<mpsc::Receiver<Result<Preview, String>>>,
     pub(super) result: Option<Result<Preview, String>>,
 }
 
 impl Preflight {
+    pub(super) fn for_touchup(image: RgbaImage) -> Self {
+        Self {
+            touchup: Some(Arc::new(image)),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn is_touchup(&self) -> bool {
+        self.touchup.is_some()
+    }
+
+    // Only the exact preview the user reviewed can authorize a launch. A start
+    // request during planning is rejected, never queued for the worker to finish.
+    pub(super) fn take_ready(&mut self, touchup: bool, lang: Lang) -> Result<Preview, String> {
+        if self.is_touchup() != touchup {
+            return Err(tr(
+                lang,
+                "Проверьте режим нанесения и запустите план из приложения.",
+                "Check the painting mode and start the plan from the app.",
+            )
+            .into());
+        }
+        let Some(result) = &self.result else {
+            return Err(tr(
+                lang,
+                "Дождитесь расчёта плана и повторите запуск.",
+                "Wait for the plan, then start again.",
+            )
+            .into());
+        };
+        let preview = result.as_ref().map_err(Clone::clone)?;
+        if let Some(reason) = preview.blocker {
+            return Err(reason.into());
+        }
+        if !preview.can_start() {
+            return Err(tr(
+                lang,
+                "Подтвердите длительное нанесение в разделе «Запуск».",
+                "Confirm the long run in the Paint section.",
+            )
+            .into());
+        }
+        let preview = self.result.take().unwrap()?;
+        *self = Self::default();
+        Ok(preview)
+    }
+
     pub(super) fn pending(&self) -> bool {
         self.pending.is_some()
     }
@@ -46,6 +94,9 @@ pub(super) struct Preview {
     pub colors: usize,
     pub seconds: f64,
     pub compatible: bool,
+    pub confirmed: bool,
+    pub blocker: Option<&'static str>,
+    pub simulation: Option<simulation::Simulation>,
 }
 
 impl ExternalPaint {
@@ -63,14 +114,20 @@ impl ExternalPaint {
             match rx.try_recv() {
                 Ok(result) => cache.result = Some(result),
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    cache.result = Some(Err("Planning worker stopped".into()))
+                    cache.result = Some(Err(tr(
+                        lang,
+                        "Планирование штрихов прервано.",
+                        "Planning worker stopped.",
+                    )
+                    .into()))
                 }
                 Err(mpsc::TryRecvError::Empty) => return,
             }
             cache.pending = None;
         }
+        let is_touchup = self.preflight.is_touchup();
         if !self.is_prepared()
-            || (!self.solid && artwork.is_none())
+            || (!is_touchup && !self.solid && artwork.is_none())
             || self.rect_drag.is_some()
             || self.rotate_rx.is_some()
             || self.job.is_some()
@@ -79,6 +136,10 @@ impl ExternalPaint {
             return;
         }
         let attached = self.attached.as_ref().unwrap();
+        if self.selected_hwnd != Some(attached.target.hwnd()) {
+            self.preflight = Preflight::default();
+            return;
+        }
         let view = View {
             generation,
             hwnd: attached.target.hwnd(),
@@ -111,20 +172,31 @@ impl ExternalPaint {
             mask: self.body_mask.clone(),
         });
         self.preflight.result = None;
-        let config = match self.make_config(artwork, quality, radius, false, lang) {
+        let artwork = self.preflight.touchup.clone().or(artwork);
+        let config = match self.make_config(artwork, quality, radius, is_touchup, lang) {
             Ok(config) => config,
             Err(error) => {
                 self.preflight.result = Some(Err(error));
                 return;
             }
         };
+        let blocker = self.calibration_issue(lang, config.brush);
+        let frame = config
+            .editor
+            .map(|_| (Arc::clone(&attached.capture), self.profile.ink_opacity()));
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         let checkpoint = self.saved_checkpoint.clone();
         match thread::Builder::new()
             .name("paint-preflight".into())
             .spawn(move || {
-                let _ = tx.send(Preview::build(config, checkpoint.as_deref()));
+                let _ = tx.send(Preview::build(
+                    config,
+                    checkpoint.as_deref(),
+                    &ctx,
+                    frame,
+                    blocker,
+                ));
                 ctx.request_repaint();
             }) {
             Ok(_) => self.preflight.pending = Some(rx),
@@ -133,29 +205,33 @@ impl ExternalPaint {
     }
 }
 
+// Orbit re-plans after moving the camera. Even a small plan for the
+// captured view places no upper bound on the cost of the full run.
+fn needs_confirmation(strokes: usize, seconds: f64, orbit: bool) -> bool {
+    orbit || strokes >= 50_000 || seconds >= 600.0
+}
+
 impl Preview {
-    fn build(mut config: Config, checkpoint: Option<&PaintCheckpoint>) -> Result<Self, String> {
+    pub(super) fn needs_confirmation(&self) -> bool {
+        needs_confirmation(self.strokes, self.seconds, self.config.orbit.is_some())
+    }
+
+    pub(super) fn can_start(&self) -> bool {
+        self.blocker.is_none() && (!self.needs_confirmation() || self.confirmed)
+    }
+
+    fn build(
+        mut config: Config,
+        checkpoint: Option<&PaintCheckpoint>,
+        ctx: &egui::Context,
+        frame: Option<(Arc<RgbaImage>, u8)>,
+        blocker: Option<&'static str>,
+    ) -> Result<Self, String> {
         let prepared = prepare_view(&config)?;
         let plan = &prepared.plan;
         let mut colors = std::collections::HashSet::new();
         colors.extend(plan.strokes.iter().map(|s| s.color));
-        let mut timing = paint_timing(
-            config.speed_preset,
-            prepared.mapping.pitch(),
-            config.bucket_prefill,
-        );
-        timing.delay_ms = config.delay.as_secs_f64() * 1000.0;
-        timing.brush_on_color_change = config.verify_brush_slider;
-        if config.brush_slider.is_none() {
-            timing.brush_ms = if config.brush_points[0].is_some() {
-                timing.swatch_ms
-            } else {
-                0.0
-            };
-        }
-        if config.select_hard_brush {
-            timing.initial_ms += timing.swatch_ms;
-        }
+        let timing = plan_timing(&config, prepared.mapping.pitch());
         let seconds = execution::estimate_paint_seconds(plan, timing);
         let strokes = plan.strokes.len();
         let compatible = checkpoint.is_some_and(|cp| {
@@ -163,13 +239,19 @@ impl Preview {
                 compatible_plan(&prepared, cp, target, config.artwork_sig, config.canvas)
             })
         });
+        let simulation = frame.map(|(image, opacity)| {
+            simulation::Simulation::build(ctx, &config, &prepared, &image, opacity)
+        });
         config.prepared = Some(prepared);
         Ok(Self {
             config,
+            simulation,
+            blocker,
             strokes,
             colors: colors.len(),
             seconds,
             compatible,
+            confirmed: false,
         })
     }
 }
@@ -199,6 +281,23 @@ fn compatible_plan(
         && prepared.plan.preview() == cp.plan.preview()
 }
 
+pub(in crate::studio) fn plan_timing(config: &Config, pitch: u32) -> execution::PaintTiming {
+    let mut timing = paint_timing(config.speed_preset, pitch, config.bucket_prefill);
+    timing.delay_ms = config.delay.as_secs_f64() * 1000.0;
+    timing.brush_on_color_change = config.verify_brush_slider;
+    if config.brush_slider.is_none() {
+        timing.brush_ms = if config.brush_points[0].is_some() {
+            timing.swatch_ms
+        } else {
+            0.0
+        };
+    }
+    if config.select_hard_brush {
+        timing.initial_ms += timing.swatch_ms;
+    }
+    timing
+}
+
 pub(super) fn paint_timing(
     preset: SpeedPreset,
     pitch_px: u32,
@@ -224,6 +323,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn high_cost_or_unknown_total_requires_confirmation() {
+        assert!(!needs_confirmation(49_999, 599.9, false));
+        assert!(needs_confirmation(50_000, 30.0, false));
+        assert!(needs_confirmation(187_475, 30.0, false));
+        assert!(needs_confirmation(100, 600.0, false));
+        assert!(needs_confirmation(100, 1.0, true));
+    }
+
+    #[test]
     fn checkpoint_requires_matching_window_artwork_canvas_palette_and_plan() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("wipeink_checkpoint.json");
@@ -235,6 +343,7 @@ mod tests {
             target_label: "Practice".into(),
             editor_mode: "manual".into(),
             brush_slider: None,
+            overlapping_disks: false,
             view_sig: Some(31),
         };
         let canvas = Canvas {

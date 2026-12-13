@@ -1,4 +1,6 @@
-//! Calibrates a fixed opaque brush and plans its strokes in a logical grid.
+//! Calibrates a physical brush and plans its strokes in a logical grid.
+
+pub mod surface;
 
 use std::sync::Arc;
 
@@ -64,10 +66,24 @@ pub struct Mapping {
     pitch: u32,
 }
 
+fn brush_diameter(pitch: u32, radius: u8, overlap: f32) -> f64 {
+    let overlap = if overlap.is_finite() {
+        overlap.clamp(1.0, 1.5)
+    } else {
+        1.0
+    };
+    (f64::from(overlap) + 2.0 * f64::from(radius)) * f64::from(pitch)
+}
+
 impl Mapping {
     /// `diameter` is the actual brush diameter measured in physical screen pixels.
     pub fn new(canvas: Canvas, diameter: u32) -> Result<Self, ExternalError> {
-        if diameter == 0 {
+        Self::with_overlap(canvas, diameter, 1.0)
+    }
+
+    /// Keep the grid pitch but reserve margins for the full base brush footprint.
+    pub fn with_overlap(canvas: Canvas, pitch: u32, overlap: f32) -> Result<Self, ExternalError> {
+        if pitch == 0 {
             return Err(ExternalError::ZeroDiameter);
         }
         // Widen before subtracting because corners can span the signed screen range.
@@ -78,23 +94,23 @@ impl Mapping {
             return Err(ExternalError::InvertedCanvas);
         }
         // Reserve a full rounded-up radius on both sides, even for an even diameter.
-        let margin = i64::from(diameter.div_ceil(2));
+        let margin = (brush_diameter(pitch, 0, overlap) / 2.0).ceil() as i64;
         let available = spans.map(|span| span - 2 * margin);
         if available.iter().any(|&span| span < 0) {
             return Err(ExternalError::BrushDoesNotFit);
         }
-        let pitch = i64::from(diameter);
-        let size = available.map(|span| (span / pitch + 1) as u32);
+        let size = available.map(|span| (span / i64::from(pitch) + 1) as u32);
         if u64::from(size[0]) * u64::from(size[1]) > MAX_GRID_CELLS {
             return Err(ExternalError::GridTooLarge);
         }
         let origin = std::array::from_fn(|axis| {
-            (i64::from(canvas.first[axis]) + margin + (available[axis] % pitch) / 2) as i32
+            let slack = available[axis] % i64::from(pitch);
+            (i64::from(canvas.first[axis]) + margin + slack / 2) as i32
         });
         Ok(Self {
             origin,
             size,
-            pitch: diameter,
+            pitch,
         })
     }
 
@@ -134,23 +150,46 @@ impl BrushRange {
 
     /// Maps a planned `Stroke.radius` to a normalized `[0.0, 1.0]` slider ratio.
     pub fn slider_ratio(self, grid_pitch: u32, radius: u8) -> f32 {
+        self.ratio_for_diameter(self.physical_diameter(grid_pitch, radius) as f32)
+    }
+
+    fn ratio_for_diameter(self, target: f32) -> f32 {
+        self.ratio_for_diameter_gamma(target, 1.0)
+    }
+
+    /// Maps a target physical diameter to `[0.0, 1.0]` using power-law `gamma` (`1.0` = linear).
+    pub fn ratio_for_diameter_gamma(self, target: f32, gamma: f32) -> f32 {
         let span = self.max_diameter_px - self.min_diameter_px;
         if !span.is_finite() || span <= f32::EPSILON {
             return 0.0;
         }
-        let target = self.physical_diameter(grid_pitch, radius) as f32;
-        ((target - self.min_diameter_px) / span).clamp(0.0, 1.0)
+        let linear = ((target - self.min_diameter_px) / span).clamp(0.0, 1.0);
+        if gamma.is_finite() && gamma > 0.0 && (gamma - 1.0).abs() > 1e-4 {
+            linear.powf(1.0 / gamma).clamp(0.0, 1.0)
+        } else {
+            linear
+        }
+    }
+
+    /// True when the brush size does not vary across the slider range.
+    pub fn is_fixed(self) -> bool {
+        let span = self.max_diameter_px - self.min_diameter_px;
+        !span.is_finite() || span <= f32::EPSILON
     }
 
     /// Largest `coarse_radius` whose physical diameter fits within `max_diameter_px`.
     pub fn max_coarse_radius(self, grid_pitch: u32) -> u8 {
-        let pitch = grid_pitch.max(1) as f32;
-        if !self.max_diameter_px.is_finite() || self.max_diameter_px < pitch {
+        self.max_coarse_radius_with_overlap(grid_pitch, 1.0)
+    }
+
+    pub fn max_coarse_radius_with_overlap(self, grid_pitch: u32, overlap: f32) -> u8 {
+        if !self.max_diameter_px.is_finite() {
             return 0;
         }
-        let max_cells = (self.max_diameter_px / pitch).floor() as i32;
-        let radius = ((max_cells - 1) / 2).clamp(0, i32::from(plan::MAX_BRUSH_RADIUS));
-        radius as u8
+        let pitch = grid_pitch.max(1);
+        let spare = f64::from(self.max_diameter_px) - brush_diameter(pitch, 0, overlap);
+        let radius = (spare / (2.0 * f64::from(pitch))).floor();
+        radius.clamp(0.0, f64::from(plan::MAX_BRUSH_RADIUS)) as u8
     }
 }
 
@@ -185,7 +224,14 @@ pub struct BodyMask<'a> {
 #[derive(Clone, Debug)]
 pub struct PrepareOptions<'a> {
     pub canvas: Canvas,
+    /// Spacing of adjacent brush centers in physical pixels.
     pub diameter: u32,
+    /// Base brush diameter divided by spacing (1.0 to 1.5).
+    pub overlap: f32,
+    /// Mean background RGB and effective ink opacity for artwork color matching.
+    pub substrate: Option<([u8; 3], u8)>,
+    /// Multiplicative skin modulation (`0` = pure alpha blend, `166` = Rust Tattoo Chair skin).
+    pub skin_tint: u8,
     pub swatches: &'a [Swatch],
     pub mode: Mode,
     pub quality: plan::Quality,
@@ -208,6 +254,9 @@ impl<'a> PrepareOptions<'a> {
         Self {
             canvas,
             diameter,
+            overlap: 1.0,
+            substrate: None,
+            skin_tint: 0,
             swatches,
             mode,
             quality: plan::Quality::Custom,
@@ -227,6 +276,7 @@ pub struct Prepared {
     pub plan: Arc<plan::Plan>,
     pub swatches: Vec<Swatch>,
     pub brush_range: Option<BrushRange>,
+    pub skin_tint: u8,
 }
 
 impl Prepared {
@@ -235,8 +285,13 @@ impl Prepared {
     }
 
     pub fn slider_ratio(&self, radius: u8) -> Option<f32> {
-        self.brush_range
-            .map(|range| range.slider_ratio(self.mapping.pitch, radius))
+        self.slider_ratio_with_overlap(radius, 1.0)
+    }
+
+    pub fn slider_ratio_with_overlap(&self, radius: u8, overlap: f32) -> Option<f32> {
+        self.brush_range.map(|range| {
+            range.ratio_for_diameter(brush_diameter(self.mapping.pitch, radius, overlap) as f32)
+        })
     }
 
     pub fn brush_radii(&self) -> Vec<u8> {
@@ -263,12 +318,8 @@ pub fn prepare_with_options(
     image: Option<&RgbaImage>,
     options: &PrepareOptions<'_>,
 ) -> Result<Prepared, ExternalError> {
-    let mapping = Mapping::new(options.canvas, options.diameter)?;
+    let mapping = Mapping::with_overlap(options.canvas, options.diameter, options.overlap)?;
     let swatches = unique_swatches(options.swatches)?;
-    let palette = art::Palette {
-        name: String::new(),
-        colors: swatches.iter().map(|swatch| swatch.color).collect(),
-    };
     let [width, height] = mapping.size();
     let mut target = match options.mode {
         Mode::Artwork => {
@@ -276,18 +327,11 @@ pub fn prepare_with_options(
             if image.width() == 0 || image.height() == 0 {
                 return Err(ExternalError::EmptyArtwork);
             }
-            fit_artwork(
-                image,
-                mapping.size(),
-                &palette,
-                options.dither,
-                options.alpha_threshold,
-                options.artwork_fit,
-            )
+            fit_artwork(image, mapping.size(), &swatches, options)
         }
         Mode::Solid([r, g, b]) => {
             let sample = RgbaImage::from_pixel(1, 1, Rgba([r, g, b, 255]));
-            let matched = art::quantize(&sample, &palette, false);
+            let matched = surface::quantize(&sample, &swatches, None, 0, false);
             RgbaImage::from_pixel(width, height, *matched.get_pixel(0, 0))
         }
     };
@@ -296,7 +340,7 @@ pub fn prepare_with_options(
     }
     let max_radius = options
         .brush_range
-        .map(|range| range.max_coarse_radius(options.diameter));
+        .map(|range| range.max_coarse_radius_with_overlap(options.diameter, options.overlap));
     let plan = Arc::new(plan::plan_with_radius_limit(
         &target,
         options.quality,
@@ -308,6 +352,7 @@ pub fn prepare_with_options(
         plan,
         swatches,
         brush_range: options.brush_range,
+        skin_tint: options.skin_tint,
     })
 }
 
@@ -409,13 +454,11 @@ pub fn place_artwork(image: &RgbaImage, [width, height]: [u32; 2], fit: ArtworkF
 fn fit_artwork(
     image: &RgbaImage,
     size: [u32; 2],
-    palette: &art::Palette,
-    dither: bool,
-    alpha_threshold: u8,
-    fit: ArtworkFit,
+    swatches: &[Swatch],
+    options: &PrepareOptions<'_>,
 ) -> RgbaImage {
-    let mut fitted = place_artwork(image, size, fit);
-    let threshold = alpha_threshold.max(1);
+    let mut fitted = place_artwork(image, size, options.artwork_fit);
+    let threshold = options.alpha_threshold.max(1);
     for pixel in fitted.pixels_mut() {
         if pixel[3] >= threshold {
             pixel[3] = 255;
@@ -423,7 +466,13 @@ fn fit_artwork(
             *pixel = Rgba([0; 4]);
         }
     }
-    art::quantize(&fitted, palette, dither)
+    surface::quantize(
+        &fitted,
+        swatches,
+        options.substrate,
+        options.skin_tint,
+        options.dither,
+    )
 }
 
 #[cfg(test)]
@@ -456,6 +505,66 @@ mod tests {
         assert_eq!(coarse.size(), [2, 2]);
         assert_eq!(coarse.screen([0, 0]), Some([-10, -8]));
         assert_eq!(coarse.screen([1, 1]), Some([-5, -3]));
+    }
+
+    #[test]
+    fn overlap_reserves_margins_and_limits_coarse_strokes_to_the_slider_range() {
+        let canvas = Canvas {
+            first: [-100; 2],
+            last: [0; 2],
+        };
+        let mut options = PrepareOptions::new(canvas, 4, &[BLACK], Mode::Solid([0; 3]), 4);
+        options.overlap = 1.5;
+        options.brush_range = Some(BrushRange {
+            min_diameter_px: 2.0,
+            max_diameter_px: 20.0,
+        });
+        let prepared = prepare_with_options(None, &options).unwrap();
+        assert_eq!(prepared.mapping.size(), [24; 2]);
+        assert_eq!(prepared.mapping.screen([0; 2]), Some([-96; 2]));
+        assert_eq!(prepared.mapping.screen([23; 2]), Some([-4; 2]));
+        // Radius 2 needs 22 px, not the 20 px that would fit without overlap.
+        assert_eq!(prepared.brush_radii(), [0, 1]);
+        assert_eq!(prepared.slider_ratio_with_overlap(0, 1.5), Some(4.0 / 18.0));
+        assert_eq!(
+            prepared.slider_ratio_with_overlap(1, 1.5),
+            Some(12.0 / 18.0)
+        );
+    }
+
+    #[test]
+    fn artwork_matches_surface_green_but_dispatches_the_original_swatch() {
+        let raw = Swatch {
+            point: [1, 0],
+            color: [80, 152, 32],
+        };
+        let saturated = Swatch {
+            point: [2, 0],
+            color: [0, 224, 16],
+        };
+        let swatches = [raw, saturated];
+        let image = RgbaImage::from_pixel(7, 5, Rgba([80, 152, 32, 255]));
+        let mut options = PrepareOptions::new(CANVAS, 2, &swatches, Mode::Artwork, 0);
+        let direct = prepare_with_options(Some(&image), &options).unwrap();
+        assert_eq!(direct.plan.preview(), &image);
+
+        options.substrate = Some(([160, 80, 48], 128));
+        options.dither = true;
+        let calibrated = prepare_with_options(Some(&image), &options).unwrap();
+        assert!(
+            calibrated
+                .plan
+                .strokes
+                .iter()
+                .all(|s| s.color[..3] == saturated.color)
+        );
+        let background = RgbaImage::from_pixel(15, 12, Rgba([160, 80, 48, 255]));
+        let preview = surface::simulate(&calibrated, &background, CANVAS.first, 128, 1.0);
+        assert_eq!(preview.get_pixel(1, 1), image.get_pixel(0, 0));
+
+        options.mode = Mode::Solid(raw.color);
+        let solid = prepare_with_options(None, &options).unwrap();
+        assert_eq!(solid.plan.preview(), &image);
     }
 
     #[test]
@@ -743,5 +852,23 @@ mod tests {
             }
         }
         assert!(has_black && has_white);
+    }
+
+    #[test]
+    fn brush_range_handles_fixed_size_and_gamma_curves() {
+        let fixed = BrushRange {
+            min_diameter_px: 4.0,
+            max_diameter_px: 4.0,
+        };
+        assert!(fixed.is_fixed());
+        assert_eq!(fixed.ratio_for_diameter_gamma(4.0, 1.0), 0.0);
+
+        let linear = BrushRange {
+            min_diameter_px: 1.0,
+            max_diameter_px: 100.0,
+        };
+        assert!(!linear.is_fixed());
+        assert!((linear.ratio_for_diameter_gamma(50.5, 1.0) - 0.5).abs() < 1e-5);
+        assert!((linear.ratio_for_diameter_gamma(25.75, 2.0) - 0.5).abs() < 1e-5);
     }
 }

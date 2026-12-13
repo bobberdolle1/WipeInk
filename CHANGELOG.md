@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.2 (Experience Update)
+
+- **Home:** Start a tattoo, camo design, image or clan tag. Open a recent project or recover a draft. The sidebar separates editing, the library, painting, projects, settings and help.
+- **Library:** Browse original designs by category, search, preview, favorite and reuse designs. Import your own art or packs and save a composition as a local preset.
+- **Editor:** Move and scale layers on the canvas, align to center, compare before and after, reorder by dragging and control names, opacity, visibility and locks. Use 0.4.2 or newer for files with these layer settings. Keep a backup when upgrading.
+- **Shortcuts:** Toggle fullscreen with `F11`, copy the rendered result with `Ctrl+C` and customize editor shortcuts in Settings.
+- **Preferences:** Optionally reopen the last project, reset studio preferences without deleting projects or the library, and review What's New. A manual update check contacts GitHub Releases without downloading or installing anything.
+- **Windows:** Paint no longer defaults to an unrelated window when no matching target is found.
+- **Paint:** Start selects the brush and colors automatically. The first run measures and undoes two test marks. Signs use hard brush #3. The Tattoo Chair uses a fixed brush and matches colors against the expected result on skin. Preview ink on the capture and check for missed areas. Rebuild plans made with different calibration or spacing.
+- **Orbit:** Four native camera angles cover the upper body, hips and legs. Each pass uses a fresh silhouette. Inspect seams, hands and feet before saving. Only single-view runs support checkpoint recovery, including the fixed tattoo brush.
+- **Interruption:** Painting checks editor visibility and tool selection. Review long plans before starting. The monitor reports the next planned color, not a measurement.
+
 ## 0.4.1 (Stability Update)
 
 - **Single-view recovery:** Resume checks the saved plan, progress, artwork and target before continuing. Verification uses a preview reconstructed from the saved strokes instead of a blank image. Progress is written separately so updates no longer rewrite the entire plan.

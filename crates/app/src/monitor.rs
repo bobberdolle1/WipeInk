@@ -3,9 +3,8 @@ use std::time::Duration;
 
 use eframe::egui::{self, Color32, RichText, Ui};
 
-const EMBER: Color32 = Color32::from_rgb(238, 119, 72);
-const MUTED: Color32 = Color32::from_rgb(199, 186, 181);
-const TITLE: &str = "WipeInk Monitor";
+use crate::widgets::{ACCENT, BASE, ERROR, MUTED, SUCCESS};
+
 const CLICK_THROUGH: bool = cfg!(any(target_os = "windows", target_os = "macos"));
 
 pub(crate) fn window_icon() -> Arc<egui::IconData> {
@@ -30,22 +29,28 @@ pub(crate) fn window_icon() -> Arc<egui::IconData> {
 pub(crate) enum RunState {
     #[default]
     Idle,
+    Preparing,
     Running,
     Paused,
     Finished,
+    Stopped,
 }
 
 impl RunState {
     fn label(self, ru: bool) -> &'static str {
         match (self, ru) {
             (Self::Idle, true) => "Готов",
+            (Self::Preparing, true) => "Подготовка",
             (Self::Running, true) => "Рисует",
             (Self::Paused, true) => "Пауза",
             (Self::Finished, true) => "Готово",
+            (Self::Stopped, true) => "Остановлено",
             (Self::Idle, false) => "Ready",
+            (Self::Preparing, false) => "Preparing",
             (Self::Running, false) => "In progress",
             (Self::Paused, false) => "Paused",
             (Self::Finished, false) => "Complete",
+            (Self::Stopped, false) => "Stopped",
         }
     }
 }
@@ -95,12 +100,17 @@ impl Monitor {
         ui.checkbox(
             &mut self.open,
             if ru {
-                "Показывать мини-окно монитора поверх игры"
+                "Монитор поверх окон"
             } else {
-                "Show monitor window"
+                "Always-on-top monitor"
             },
-        );
-        ui.horizontal(|ui| {
+        )
+        .on_hover_text(if ru {
+            "Показывать ход нанесения и управление в отдельном окне."
+        } else {
+            "Show progress and controls in a separate window."
+        });
+        ui.horizontal_wrapped(|ui| {
             ui.selectable_value(
                 &mut self.expanded,
                 false,
@@ -109,7 +119,12 @@ impl Monitor {
                 } else {
                     "Compact"
                 },
-            );
+            )
+            .on_hover_text(if ru {
+                "Краткий статус в одну строку."
+            } else {
+                "One-line status."
+            });
             ui.selectable_value(
                 &mut self.expanded,
                 true,
@@ -118,22 +133,24 @@ impl Monitor {
                 } else {
                     "Expanded"
                 },
-            );
+            )
+            .on_hover_text(if ru {
+                "Показать полный текст статуса."
+            } else {
+                "Show full session guidance."
+            });
         });
-        ui.add(
-            egui::Slider::new(&mut self.opacity, 65..=100)
-                .suffix("%")
-                .text(if ru {
-                    "Прозрачность окна"
-                } else {
-                    "Panel opacity"
-                }),
-        )
-        .on_hover_text(if ru {
-            "Зависит от поддержки прозрачности видеодрайвером."
+        ui.label(if ru {
+            "Непрозрачность окна"
         } else {
-            "Transparency depends on desktop and graphics support."
+            "Panel opacity"
         });
+        ui.add(egui::Slider::new(&mut self.opacity, 65..=100).suffix("%"))
+            .on_hover_text(if ru {
+                "Зависит от поддержки прозрачности видеодрайвером."
+            } else {
+                "Transparency depends on desktop and graphics support."
+            });
         ui.add_enabled(
             CLICK_THROUGH,
             egui::Checkbox::new(
@@ -145,6 +162,11 @@ impl Monitor {
                 },
             ),
         )
+        .on_hover_text(if ru {
+            "Клики будут попадать в окно под монитором. Управление в мониторе отключится."
+        } else {
+            "Pass clicks to the window underneath. This disables monitor controls."
+        })
         .on_disabled_hover_text(if ru {
             "Недоступно на этой платформе."
         } else {
@@ -174,13 +196,18 @@ impl Monitor {
         }
 
         let size = if self.expanded {
-            [446.0, 226.0]
+            [446.0, 262.0]
         } else {
-            [336.0, 158.0]
+            [356.0, 186.0]
         };
         let builder = egui::ViewportBuilder::default()
-            .with_title(TITLE)
+            .with_title(if self.ru {
+                "Монитор WipeInk"
+            } else {
+                "WipeInk Monitor"
+            })
             .with_icon(window_icon())
+            .with_position([16.0, 112.0])
             .with_inner_size(size)
             .with_resizable(false)
             .with_maximize_button(false)
@@ -211,15 +238,26 @@ impl Monitor {
         let ru = self.ru;
         let alpha = (u16::from(self.opacity) * 255 / 100) as u8;
         let frame = egui::Frame::new()
-            .fill(Color32::from_rgba_unmultiplied(25, 25, 28, alpha))
+            .fill(Color32::from_rgba_unmultiplied(
+                BASE.r(),
+                BASE.g(),
+                BASE.b(),
+                alpha,
+            ))
             .inner_margin(12);
         egui::CentralPanel::no_frame()
             .frame(frame)
             .show(ui, |ui| {
-                *ui.visuals_mut() = egui::Visuals::dark();
+                ui.spacing_mut().item_spacing.y = 4.0;
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("WIPEINK").strong().color(EMBER));
-                    ui.label(RichText::new(snapshot.state.label(ru)).color(MUTED));
+                    ui.label(RichText::new("WIPEINK").strong().color(ACCENT));
+                    let state_color = match snapshot.state {
+                        RunState::Finished => SUCCESS,
+                        RunState::Stopped => ERROR,
+                        RunState::Running => ACCENT,
+                        RunState::Idle | RunState::Paused | RunState::Preparing => MUTED,
+                    };
+                    ui.label(RichText::new(snapshot.state.label(ru)).color(state_color));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let label = if self.expanded {
                             if ru { "Свернуть" } else { "Compact" }
@@ -230,6 +268,11 @@ impl Monitor {
                         };
                         if ui
                             .add_enabled(!self.click_through, egui::Button::new(label))
+                            .on_hover_text(if ru {
+                                "Изменить размер окна монитора."
+                            } else {
+                                "Switch monitor size."
+                            })
                             .clicked()
                         {
                             self.expanded = !self.expanded;
@@ -240,18 +283,17 @@ impl Monitor {
 
                 ui.add(
                     egui::ProgressBar::new(snapshot.progress)
-                        .fill(EMBER)
+                        .fill(ACCENT)
                         .show_percentage(),
                 );
-                let eta = snapshot.eta.map_or_else(|| "—".to_owned(), clock);
-                ui.label(
-                    RichText::new(if ru {
-                        format!("Прошло {}    Осталось ~{eta}", clock(snapshot.elapsed))
-                    } else {
-                        format!("Elapsed {}    ETA {eta}", clock(snapshot.elapsed))
-                    })
-                    .monospace(),
-                );
+                let eta = snapshot.eta.map_or_else(|| "-".to_owned(), clock);
+                ui.horizontal_wrapped(|ui| {
+                    ui.small(if ru { "Прошло" } else { "Elapsed" });
+                    ui.monospace(clock(snapshot.elapsed));
+                    ui.separator();
+                    ui.small(if ru { "Осталось" } else { "ETA" });
+                    ui.monospace(eta);
+                });
                 ink_and_region(ui, snapshot, ru);
 
                 let guidance = if snapshot.guidance.is_empty() {
@@ -275,7 +317,8 @@ impl Monitor {
                         .max_height(61.0)
                         .show(ui, |ui| ui.label(guidance));
                 } else {
-                    ui.add(egui::Label::new(guidance).truncate());
+                    ui.add(egui::Label::new(guidance).truncate())
+                        .on_hover_text(guidance);
                 }
                 ui.add_enabled_ui(!self.click_through, |ui| {
                     controls_ui(ui, snapshot.state, ru)
@@ -290,11 +333,28 @@ fn controls_ui(ui: &mut Ui, state: RunState, ru: bool) -> Option<Action> {
     let (label, action) = match state {
         RunState::Running => (if ru { "Пауза" } else { "Pause" }, Action::Pause),
         RunState::Paused => (if ru { "Продолжить" } else { "Resume" }, Action::Resume),
-        RunState::Idle | RunState::Finished => return None,
+        RunState::Idle | RunState::Preparing | RunState::Finished | RunState::Stopped => {
+            return None;
+        }
     };
-    ui.horizontal(|ui| {
-        let clicked = ui.button(label).clicked();
-        let cancel = ui.button(if ru { "Стоп" } else { "Cancel" }).clicked();
+    ui.horizontal_wrapped(|ui| {
+        let clicked = ui
+            .button(label)
+            .on_hover_text(match (action, ru) {
+                (Action::Pause, true) => "Приостановить нанесение.",
+                (Action::Pause, false) => "Pause painting.",
+                (_, true) => "Вернитесь в окно нанесения в течение 10 секунд.",
+                (_, false) => "Return to the target window within 10 seconds.",
+            })
+            .clicked();
+        let cancel = ui
+            .button(RichText::new(if ru { "Стоп" } else { "Stop" }).color(ERROR))
+            .on_hover_text(if ru {
+                "Остановить текущий сеанс."
+            } else {
+                "Stop this session."
+            })
+            .clicked();
         if clicked {
             Some(action)
         } else {
@@ -306,7 +366,12 @@ fn controls_ui(ui: &mut Ui, state: RunState, ru: bool) -> Option<Action> {
 
 fn ink_and_region(ui: &mut Ui, snapshot: &Snapshot, ru: bool) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(if ru { "Цвет:" } else { "Ink:" }).color(MUTED));
+        ui.label(RichText::new(if ru { "План:" } else { "Plan:" }).color(MUTED))
+            .on_hover_text(if ru {
+                "Цвет следующего штриха по плану, не замер на холсте."
+            } else {
+                "Next planned stroke color, not a reading from the canvas."
+            });
         if let Some(color) = snapshot.color {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
             ui.painter().rect_filled(rect, 3_u8, color);
@@ -317,11 +382,13 @@ fn ink_and_region(ui: &mut Ui, snapshot: &Snapshot, ru: bool) {
                 color.b()
             ));
         } else {
-            ui.label("—");
+            ui.label("-");
         }
         ui.separator();
-        ui.label(RichText::new(if ru { "Окно:" } else { "Region:" }).color(MUTED));
-        ui.add(egui::Label::new(snapshot.region.as_deref().unwrap_or("—")).truncate());
+        ui.label(RichText::new(if ru { "Окно:" } else { "Window:" }).color(MUTED));
+        let region = snapshot.region.as_deref().unwrap_or("-");
+        ui.add(egui::Label::new(region).truncate())
+            .on_hover_text(region);
     });
 }
 

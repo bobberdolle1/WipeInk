@@ -4,7 +4,7 @@ Body Studio previews artwork on original, fixed-pose **Front**, **Rear**, **Left
 
 ## Place and adjust a design
 
-1. Import artwork in [Sketch](USAGE.md#english) or use a built-in preset. Select a layer to edit.
+1. Import artwork in [Editor](USAGE.md#english) (**Sketch** in 0.4.1) or use a built-in preset. Select an unlocked layer to edit.
 2. Choose the mannequin composition as the output source. Choose a view and click a visible body region or select it from the list.
 3. Adjust scale, rotation and X/Y offsets. Compare views and check details near edges and occlusions.
 4. Save the editable project. Use PNG export for the current output only. To combine layers without clipping them to the figure, choose the flat composition instead.

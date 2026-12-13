@@ -20,19 +20,18 @@ impl Studio {
         widgets::heading(
             ui,
             tr(lang, "НАСТРОЙКИ", "SETTINGS"),
-            tr(lang, "Настройки и проекты", "Settings & Projects"),
+            tr(lang, "Параметры студии", "Studio preferences"),
             tr(
                 lang,
-                "Язык, масштаб, оверлей-монитор, история сессий и палитра.",
-                "Language, UI scale, monitor overlay, session history, and palette.",
+                "Интерфейс, сочетания клавиш, обновления и диагностика.",
+                "Interface, shortcuts, updates and diagnostics.",
             ),
         );
 
-        // 1. Language, scale, autosave
         widgets::card(ui, |ui| {
             ui.heading(tr(lang, "Интерфейс и язык", "Interface & Language"));
             let mut new_lang = self.prefs.lang;
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(tr(lang, "Язык / Language:", "Language / Язык:"));
                 ui.selectable_value(&mut new_lang, Lang::Ru, "Русский (RU)");
                 ui.selectable_value(&mut new_lang, Lang::En, "English (EN)");
@@ -66,9 +65,26 @@ impl Studio {
             {
                 self.prefs_write();
             }
+            if ui
+                .checkbox(
+                    &mut self.local.prefs.reopen_last,
+                    tr(
+                        lang,
+                        "Открывать последний проект при запуске",
+                        "Reopen the last project at startup",
+                    ),
+                )
+                .on_hover_text(tr(
+                    lang,
+                    "Если остался черновик, сначала откроется главная с кнопкой восстановления.",
+                    "An available recovery draft takes priority and opens Home instead.",
+                ))
+                .changed()
+            {
+                self.prefs_write();
+            }
         });
-
-        // 2. Monitor overlay
+        self.controls_ui(ui);
         widgets::card(ui, |ui| {
             ui.heading(tr(
                 lang,
@@ -79,123 +95,167 @@ impl Studio {
             self.monitor.settings_ui(ui);
         });
 
-        // 3. Projects, Packs, Recovery & Session History
-        ui.columns(2, |cols| {
-            widgets::card(&mut cols[0], |ui| {
-                ui.heading(tr(lang, "Проекты и черновики", "Projects & Drafts"));
+        self.diagnostics(ui);
+        widgets::card(ui, |ui| {
+            ui.heading(tr(lang, "Сброс настроек", "Restore defaults"));
+            ui.label(tr(lang,"Интерфейс, горячие клавиши и калибровка вернутся к исходным значениям. Проекты, история и библиотека сохранятся.","Reset the interface, shortcuts and calibration. Projects, history and the library will be kept."));
+            if ui
+                .button(tr(lang, "Сбросить настройки…", "Reset settings…"))
+                .clicked()
+            {
+                self.shell.confirm_reset = true;
+            }
+        });
+        if self.shell.confirm_reset {
+            let modal = egui::Modal::new(egui::Id::unique("reset-studio")).show(&ctx, |ui| {
+                ui.set_max_width((ctx.content_rect().width() - 60.).min(380.));
+                ui.heading(tr(lang, "Сбросить настройки?", "Reset settings?"));
+                ui.label(tr(
+                    lang,
+                    "Придётся заново настроить сочетания клавиш и калибровку нанесения.",
+                    "You will need to reconfigure shortcuts and paint calibration.",
+                ));
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button(tr(lang, "Новый проект", "New project")).clicked() {
-                        self.ask_replace(Replace::New, &ctx);
+                    if widgets::action(ui, tr(lang, "Сбросить", "Reset")).clicked() {
+                        self.shell.confirm_reset = false;
+                        self.reset_settings(&ctx);
                     }
-                    if ui
-                        .button(tr(lang, "Открыть .wipeink", "Open project"))
-                        .clicked()
-                    {
-                        self.choose_open(&ctx);
-                    }
-                    if ui.button(tr(lang, "Сохранить как…", "Save As…")).clicked() {
-                        self.save(true);
-                    }
-                    if ui.button(tr(lang, "Экспорт PNG", "Export PNG")).clicked() {
-                        self.export_png();
-                    }
-                    if ui
-                        .button(tr(lang, "Экспорт пакета", "Export pack"))
-                        .clicked()
-                    {
-                        self.export_pack();
+                    if ui.button(tr(lang, "Отмена", "Cancel")).clicked() {
+                        self.shell.confirm_reset = false;
                     }
                 });
-                if let Some(path) = self.local.recovery().filter(|p| p.is_file())
-                    && widgets::action(ui, tr(lang, "Восстановить черновик", "Recover draft"))
-                        .clicked()
-                {
-                    self.ask_replace(Replace::Recover(path), &ctx);
-                }
-                if !self.local.prefs.recent.is_empty() {
-                    ui.separator();
-                    ui.small(tr(lang, "Недавние проекты:", "Recent projects:"));
-                    let mut open = None;
-                    for path in &self.local.prefs.recent {
-                        if ui.button(display_file(path)).clicked() {
-                            open = Some(path.clone());
-                        }
-                    }
-                    if let Some(path) = open {
-                        self.ask_replace(Replace::Open(path), &ctx);
-                    }
-                }
             });
+            if modal.should_close() {
+                self.shell.confirm_reset = false;
+            }
+        }
+    }
 
-            widgets::card(&mut cols[1], |ui| {
-                ui.heading(tr(lang, "История нанесений", "Session History"));
-                if self.local.prefs.history.is_empty() {
-                    ui.label(
-                        RichText::new(tr(lang, "Пока нет завершённых сессий.", "No sessions yet."))
-                            .color(MUTED),
-                    );
-                } else {
-                    egui::ScrollArea::vertical()
-                        .id_salt("settings-history-scroll")
-                        .max_height(180.0)
-                        .show(ui, |ui| {
-                            egui::Grid::new("history-grid")
-                                .num_columns(4)
-                                .striped(true)
-                                .spacing([12.0, 6.0])
-                                .show(ui, |ui| {
-                                    for title in [
-                                        tr(lang, "Окно", "Target"),
-                                        tr(lang, "Итог", "Status"),
-                                        tr(lang, "Штрихи", "Strokes"),
-                                        tr(lang, "Время", "Time"),
-                                    ] {
-                                        ui.strong(title);
-                                    }
-                                    ui.end_row();
-                                    for entry in &self.local.prefs.history {
-                                        ui.label(&entry.plan);
-                                        ui.colored_label(
-                                            if entry.finished { SUCCESS } else { ACCENT },
-                                            if entry.finished {
-                                                tr(lang, "Готово", "Done")
-                                            } else {
-                                                tr(lang, "Стоп", "Stopped")
-                                            },
-                                        );
-                                        ui.label(entry.strokes.to_string());
-                                        ui.label(format!(
-                                            "{:.1}s",
-                                            entry.elapsed_ms as f64 / 1000.0
-                                        ));
-                                        ui.end_row();
-                                    }
-                                });
-                        });
-                }
-            });
-        });
+    fn reset_settings(&mut self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        if !self.external_paint.reset_preferences() {
+            self.fail(tr(self.prefs.lang,"Не удалось сбросить калибровку. Завершите нанесение и проверьте доступ к папке настроек.","Could not reset calibration. Finish painting and check access to the settings directory."));
+            return;
+        }
+        let prefs = &mut self.local.prefs;
+        *prefs = crate::state::Preferences {
+            recent: std::mem::take(&mut prefs.recent),
+            recent_info: std::mem::take(&mut prefs.recent_info),
+            history: std::mem::take(&mut prefs.history),
+            ..Default::default()
+        };
+        self.prefs = Default::default();
+        self.prefs.save();
+        self.monitor = Default::default();
+        self.monitor.ru = self.prefs.lang.is_ru();
+        ctx.set_zoom_factor(self.local.prefs.ui_scale);
+        self.tell(tr(
+            self.prefs.lang,
+            "Восстановлены исходные настройки",
+            "Defaults restored",
+        ));
+        self.reset_controls(ctx);
+        self.prefs_write();
+    }
 
-        // 5. Optional Mannequin (Body Studio) toggle
-        widgets::card(ui, |ui| {
-            ui.heading(tr(
+    pub(in super::super) fn projects_tab(&mut self, ui: &mut Ui) {
+        let lang = self.prefs.lang;
+        let ctx = ui.ctx().clone();
+        widgets::heading(
+            ui,
+            "WIPEINK",
+            tr(lang, "Проекты", "Projects"),
+            tr(
                 lang,
-                "Дополнительно: манекен (Body Studio)",
-                "Advanced: Mannequin Layout (Body Studio)",
-            ));
-            self.source_selector(ui);
-            self.body_mannequin_section(ui);
+                "Сохраните слои в проекте или пакете. Экспорт PNG объединяет их в одно изображение.",
+                "Projects and packs keep your layers. PNG exports a single flat image.",
+            ),
+        );
+        widgets::card(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.heading(tr(lang, "Проекты и черновики", "Projects & Drafts"));
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(tr(lang, "Новый проект", "New project")).clicked() {
+                    self.ask_replace(Replace::New, &ctx);
+                }
+                if ui
+                    .button(tr(lang, "Открыть .wipeink", "Open project"))
+                    .clicked()
+                {
+                    self.choose_open(&ctx);
+                }
+                if ui.button(tr(lang, "Сохранить как…", "Save As…")).clicked() {
+                    self.save(true);
+                }
+                if ui.button(tr(lang, "Экспорт PNG", "Export PNG")).clicked() {
+                    self.export_png();
+                }
+                if ui
+                    .button(tr(lang, "Экспорт пакета", "Export pack"))
+                    .clicked()
+                {
+                    self.export_pack();
+                }
+            });
+            self.recover_button(ui);
+            ui.separator();
+            ui.strong(tr(lang, "Недавние проекты", "Recent projects"));
+            self.recent_projects(ui, usize::MAX);
         });
 
-        // 6. Palette editor (collapsible so Settings stays crisp)
+        widgets::card(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.heading(tr(lang, "История нанесений", "Session History"));
+            if self.local.prefs.history.is_empty() {
+                ui.label(
+                    RichText::new(tr(lang, "Пока нет завершённых сессий.", "No sessions yet."))
+                        .color(MUTED),
+                );
+            } else {
+                egui::ScrollArea::both()
+                    .id_salt("projects-history-scroll")
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new("history-grid")
+                            .num_columns(4)
+                            .striped(true)
+                            .spacing([12.0, 6.0])
+                            .show(ui, |ui| {
+                                for title in [
+                                    tr(lang, "Окно", "Target"),
+                                    tr(lang, "Итог", "Status"),
+                                    tr(lang, "Штрихи", "Strokes"),
+                                    tr(lang, "Время", "Time"),
+                                ] {
+                                    ui.strong(title);
+                                }
+                                ui.end_row();
+                                for entry in &self.local.prefs.history {
+                                    ui.label(&entry.plan);
+                                    ui.colored_label(
+                                        if entry.finished { SUCCESS } else { ACCENT },
+                                        if entry.finished {
+                                            tr(lang, "Готово", "Done")
+                                        } else {
+                                            tr(lang, "Стоп", "Stopped")
+                                        },
+                                    );
+                                    ui.label(entry.strokes.to_string());
+                                    ui.label(format!(
+                                        "{:.1} {}",
+                                        entry.elapsed_ms as f64 / 1000.0,
+                                        tr(lang, "с", "s")
+                                    ));
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            }
+        });
         let mut palette = self.project.palette.clone();
         widgets::card(ui, |ui| {
             ui.collapsing(
-                tr(
-                    lang,
-                    "🎨 Палитра проекта (редактор цветов)",
-                    "🎨 Project Palette Editor",
-                ),
+                tr(lang, "Палитра проекта", "Project palette"),
                 |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(tr(lang, "Профиль:", "Profile:"));
@@ -207,8 +267,15 @@ impl Studio {
                             && let Some(path) = self
                                 .dialog
                                 .clone()
-                                .set_title("WipeInk — Import palette")
-                                .add_filter("Palette profile", &["json"])
+                                .set_title(tr(
+                                    lang,
+                                    "WipeInk — Импорт палитры",
+                                    "WipeInk — Import palette",
+                                ))
+                                .add_filter(
+                                    tr(lang, "Профиль палитры", "Palette profile"),
+                                    &["json"],
+                                )
                                 .pick_file()
                         {
                             let mut bytes = Vec::new();
@@ -218,32 +285,63 @@ impl Studio {
                                 Ok(size) if size <= 65_536 => {
                                     match art::Palette::from_profile_json(&bytes) {
                                         Ok(profile) => palette = profile,
-                                        Err(error) => {
-                                            self.fail(format!("Palette profile rejected: {error}"))
-                                        }
+                                        Err(error) => self.fail(format!(
+                                            "{}: {error}",
+                                            tr(
+                                                lang,
+                                                "Недопустимый профиль палитры",
+                                                "Palette profile rejected"
+                                            )
+                                        )),
                                     }
                                 }
-                                Ok(_) => self.fail("Palette profile exceeds 64 KiB."),
-                                Err(error) => {
-                                    self.fail(format!("Cannot read palette profile: {error}"))
-                                }
+                                Ok(_) => self.fail(tr(
+                                    lang,
+                                    "Профиль палитры больше 64 КиБ.",
+                                    "Palette profile exceeds 64 KiB.",
+                                )),
+                                Err(error) => self.fail(format!(
+                                    "{}: {error}",
+                                    tr(
+                                        lang,
+                                        "Не удалось прочитать профиль палитры",
+                                        "Cannot read palette profile"
+                                    )
+                                )),
                             }
                         }
                         if ui.button(tr(lang, "Экспорт JSON", "Export")).clicked()
                             && let Some(path) = self
                                 .dialog
                                 .clone()
-                                .set_title("WipeInk — Export palette")
-                                .add_filter("Palette profile", &["json"])
+                                .set_title(tr(
+                                    lang,
+                                    "WipeInk — Экспорт палитры",
+                                    "WipeInk — Export palette",
+                                ))
+                                .add_filter(
+                                    tr(lang, "Профиль палитры", "Palette profile"),
+                                    &["json"],
+                                )
                                 .set_file_name("Palette.json")
                                 .save_file()
                         {
                             match palette.to_profile_json() {
                                 Ok(bytes) => match atomic_write(&extension(path, "json"), &bytes) {
-                                    Ok(()) => self.tell("Palette exported"),
-                                    Err(error) => self.fail(format!("Export failed: {error}")),
+                                    Ok(()) => self.tell(tr(
+                                        lang,
+                                        "Палитра экспортирована",
+                                        "Palette exported",
+                                    )),
+                                    Err(error) => self.fail(format!(
+                                        "{}: {error}",
+                                        tr(lang, "Ошибка экспорта", "Export failed")
+                                    )),
                                 },
-                                Err(error) => self.fail(format!("Export failed: {error}")),
+                                Err(error) => self.fail(format!(
+                                    "{}: {error}",
+                                    tr(lang, "Ошибка экспорта", "Export failed")
+                                )),
                             }
                         }
                     });
@@ -255,7 +353,10 @@ impl Studio {
                                 let response = ui.color_edit_button_srgb(color);
                                 response.context_menu(|ui| {
                                     if ui
-                                        .add_enabled(can_remove, egui::Button::new("Удалить"))
+                                        .add_enabled(
+                                            can_remove,
+                                            egui::Button::new(tr(lang, "Удалить", "Delete")),
+                                        )
                                         .clicked()
                                     {
                                         remove = Some(index);
@@ -288,14 +389,17 @@ impl Studio {
             self.project.palette = palette;
             self.changed();
         }
+    }
 
-        // 7. Hotkeys & Diagnostics
+    fn diagnostics(&mut self, ui: &mut Ui) {
+        let lang = self.prefs.lang;
+        let ctx = ui.ctx().clone();
         widgets::card(ui, |ui| {
             ui.collapsing(
                 tr(
                     lang,
-                    "⌨ Горячие клавиши и диагностика",
-                    "⌨ Shortcuts & Diagnostics",
+                    "Диагностика и клавиши нанесения",
+                    "Diagnostics & paint shortcuts",
                 ),
                 |ui| {
                     egui::Grid::new("shortcuts")
@@ -322,18 +426,6 @@ impl Studio {
                                         "Ручной захват точки под курсором",
                                         "Manual hover capture",
                                     ),
-                                ),
-                                (
-                                    "Ctrl+I / Ctrl+O / Ctrl+S",
-                                    tr(
-                                        lang,
-                                        "Импорт / Открыть / Сохранить",
-                                        "Import / Open / Save",
-                                    ),
-                                ),
-                                (
-                                    "Ctrl+Z / Ctrl+Y",
-                                    tr(lang, "Отмена / Повтор", "Undo / Redo"),
                                 ),
                             ] {
                                 ui.monospace(key);
@@ -384,12 +476,6 @@ impl Studio {
             );
         });
     }
-}
-
-fn display_file(path: &Path) -> &str {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("Project file")
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {

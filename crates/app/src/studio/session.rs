@@ -29,6 +29,8 @@ const MAX_CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_CHECKPOINT_STROKES: usize = 150_000;
 const TIMELAPSE_MAX_SIDE: u32 = 480;
 pub(super) const TIMELAPSE_MAX_FRAMES: usize = 80;
+// An isolated round stamp must span at least the diagonal of a square cell.
+pub(super) const OVERLAP: f32 = 1.5;
 
 pub(super) fn app_data_dir() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("WIPEINK_DATA_DIR").filter(|p| !p.is_empty()) {
@@ -59,6 +61,8 @@ pub(super) struct CheckpointTarget {
     pub target_label: String,
     pub editor_mode: String,
     pub brush_slider: Option<[[i32; 2]; 2]>,
+    #[serde(default)]
+    pub overlapping_disks: bool,
     pub view_sig: Option<u64>,
 }
 
@@ -121,21 +125,46 @@ impl<S: AsRef<[Stroke]>> SavedPlan<S> {
         if !inside(canvas.first) || !inside(canvas.last) {
             return Err("Saved canvas lies outside the target window.".into());
         }
-        let mapping = Mapping::new(canvas, self.brush_diameter).map_err(|e| e.to_string())?;
+        let overlap = if target.overlapping_disks {
+            OVERLAP
+        } else {
+            1.0
+        };
+        let mapping = Mapping::with_overlap(canvas, self.brush_diameter, overlap)
+            .map_err(|e| e.to_string())?;
         let valid_control = |point: [i32; 2]| {
             inside(point)
                 && !(0..2)
                     .all(|axis| (canvas.first[axis]..=canvas.last[axis]).contains(&point[axis]))
         };
         let range = match (target.brush_slider, self.brush_range) {
-            (None, None) => None,
+            (None, None) if !target.overlapping_disks => None,
+            // The chair has a visible slider, but its fixed nib has no adjustable range.
+            (Some([a, b]), None)
+                if !target.overlapping_disks
+                    && target.editor_mode
+                        == wipeink_core::vision::EditorKind::TattooChair.label()
+                    && a != b
+                    && valid_control(a)
+                    && valid_control(b)
+                    && strokes.iter().all(|stroke| stroke.radius == 0) =>
+            {
+                None
+            }
             (Some([a, b]), Some([min, max]))
                 if a != b
                     && valid_control(a)
                     && valid_control(b)
-                    && min == self.brush_diameter as f32
+                    && min >= 1.0
+                    && (if target.overlapping_disks {
+                        min <= self.brush_diameter as f32 * overlap
+                            || ((max - min).abs() <= f32::EPSILON
+                                && min >= self.brush_diameter as f32)
+                    } else {
+                        min == self.brush_diameter as f32
+                    })
                     && max.is_finite()
-                    && max >= min =>
+                    && max >= self.brush_diameter as f32 * overlap =>
             {
                 Some(BrushRange {
                     min_diameter_px: min,
@@ -156,7 +185,8 @@ impl<S: AsRef<[Stroke]>> SavedPlan<S> {
                 return Err("Invalid saved palette calibration.".into());
             }
         }
-        let max_radius = range.map(|r| r.max_coarse_radius(self.brush_diameter));
+        let max_radius =
+            range.map(|r| r.max_coarse_radius_with_overlap(self.brush_diameter, overlap));
         // Adjacent strokes generally share a palette entry and brush size.
         for batch in strokes.chunk_by(|a, b| a.color == b.color && a.radius == b.radius) {
             let stroke = batch[0];
@@ -552,6 +582,7 @@ mod tests {
             target_label: "Test window".into(),
             editor_mode: "Tattoo".into(),
             brush_slider: Some([[500, 250], [620, 250]]),
+            overlapping_disks: false,
             view_sig: Some(456),
         };
         let canvas = Canvas {
@@ -607,6 +638,49 @@ mod tests {
         assert_eq!(exec.cursor(), 1);
         assert_eq!(exec.total_strokes(), prepared.plan.strokes.len());
         assert_eq!(exec.status().elapsed, Duration::from_millis(1450));
+    }
+
+    #[test]
+    fn overlapping_brush_checkpoint_preserves_grid_and_slider_endpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CHECKPOINT_FILE);
+        let (mut target, canvas, sample) = fixture();
+        target.overlapping_disks = true;
+        let mut options = external::PrepareOptions::new(
+            canvas,
+            4,
+            &sample.swatches,
+            Mode::Solid(sample.swatches[0].color),
+            2,
+        );
+        options.brush_range = sample.brush_range;
+        options.overlap = super::OVERLAP;
+        let prepared = external::prepare_with_options(None, &options).unwrap();
+        let writer = PaintCheckpoint::begin_at(
+            &path,
+            target.clone(),
+            123,
+            "Overlap".into(),
+            canvas,
+            &prepared,
+        )
+        .unwrap();
+        writer.save_progress(1, 100).unwrap();
+        let loaded = PaintCheckpoint::load_from(&path).unwrap().unwrap();
+        assert_eq!(loaded.target, target);
+        assert_eq!(loaded.plan.preview(), prepared.plan.preview());
+        target.overlapping_disks = false;
+        assert!(
+            PaintCheckpoint::begin_at(
+                &path,
+                target,
+                123,
+                "Different footprint".into(),
+                canvas,
+                &prepared
+            )
+            .is_err()
+        );
     }
 
     #[test]

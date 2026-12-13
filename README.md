@@ -8,12 +8,16 @@ Design tattoos, signs, murals and clan lettering on Windows x64. The RU/EN edito
 
 [Downloads / Скачать](#downloads) · [English](#english) · [Русский](#русский) · [Guide / Руководство](docs/USAGE.md) · [Changelog](CHANGELOG.md) · [Build](#build-from-source)
 
+**0.4.2**: [Home / Главная](assets/home-042.png) · [Library / Библиотека](assets/library-042.png) · [Editor / Редактор](assets/editor-042.png) · [Demo / Видео (48 с)](https://github.com/bobberdolle1/WipeInk/releases/download/v0.4.2/WipeInk-0.4.2-demo.mp4)
+
+![WipeInk 0.4.2: choose a design and edit it locally / выбор дизайна и работа в редакторе](assets/studio-042.gif)
+
 ## Downloads
 
 | Windows x64 | Features / Возможности |
 | --- | --- |
-| **[v0.4.1 — Latest / Стабильная](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.4.1)** | Checked recovery, layer selection, editable packs, solid color and automatic orbit. / Проверка чекпоинтов, выбор слоёв, редактируемые пакеты, заливка цветом и автоматический обход. |
-| [v0.4.0-rc.2 — Pre-release / Предварительная](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.4.0-rc.2) | Earlier preview of orbit and solid color. / Ранняя версия обхода и заливки цветом. |
+| **[v0.4.2: Latest / Стабильная](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.4.2)** | Design library, canvas editing, automatic brush setup and camera controls. / Библиотека эскизов, редактирование на холсте, автоматическая настройка кисти и управление камерой. |
+| [v0.4.1: Previous / Предыдущая](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.4.1) | Checked recovery, layer selection and editable packs. / Проверка чекпоинтов, выбор слоёв и редактируемые пакеты. |
 
 [All releases / Все версии](https://github.com/bobberdolle1/WipeInk/releases)
 
@@ -37,21 +41,21 @@ Compare all 64 hex digits with the line for that filename in `SHA256SUMS.txt` (c
 
 **Rust account risk.** [Facepunch ToS §3.1(v)](https://facepunch.com/legal/tos) prohibits creating, using, making available or distributing automation software that interacts with or affects Facepunch Services. WipeInk sends mouse input. Using it with Rust may lead to suspension or a ban, even on a private server. This unofficial project claims neither approval nor anti-cheat safety. Do not automate Rust without authorization.
 
-1. In **Sketch**, import an image (`Ctrl+I`), paste (`Ctrl+V`), or choose a stencil, camo pattern or text.
+1. In **Sketch** (0.4.1) or **Home** (0.4.2), import an image (`Ctrl+I`), paste (`Ctrl+V`), or choose a stencil, camo pattern or text.
 2. Adjust the image, then save an editable `.wipeink` project (`Ctrl+S`) or export a PNG. You don't need a game to design artwork.
 3. For an authorized target only, review the [Paint controls and limits](docs/USAGE.md#english). **Stop with `Ctrl+Shift+F10` or `Esc`.**
 
-**Upgrading to 0.4.1:** Save your project separately. Older checkpoints cannot resume. The new ETA covers the current view, not an entire orbit.
+**0.4.2:** Start selects the brush and colors. Full Body projects the artwork separately from four angles at three heights. Check for seams and missed areas before saving. Only single-view runs support checkpoints. Save the editable project separately.
 
 ## Русский
 
 **Риск блокировки аккаунта Rust.** [Правила Facepunch, §3.1(v)](https://facepunch.com/legal/tos) запрещают создавать, использовать, предоставлять и распространять программы автоматизации, взаимодействующие с сервисами Facepunch или влияющие на них. WipeInk управляет мышью. Использование с Rust может привести к блокировке, в том числе на частном сервере. Проект неофициальный, одобрение Facepunch и безопасность для античита не подтверждены. Не автоматизируйте Rust без разрешения.
 
-1. Во вкладке **Эскиз** откройте изображение (`Ctrl+I`), вставьте его из буфера (`Ctrl+V`) или выберите трафарет, камуфляж либо текст.
+1. В разделе **Эскиз** (0.4.1) или **Главная** (0.4.2) откройте изображение (`Ctrl+I`), вставьте его из буфера (`Ctrl+V`) или выберите трафарет, камуфляж либо текст.
 2. Настройте рисунок и сохраните редактируемый проект `.wipeink` (`Ctrl+S`) или экспортируйте PNG. Для работы над эскизом игра не нужна.
 3. Только если автоматизация разрешена, изучите [управление и ограничения нанесения](docs/USAGE.md#русский). **Остановка: `Ctrl+Shift+F10` или `Esc`.**
 
-**При переходе на 0.4.1:** сохраните проект отдельно. Продолжить работу со старого чекпоинта нельзя. Новая оценка времени относится только к текущему ракурсу, а не ко всему обходу.
+**0.4.2:** при запуске программа сама выбирает кисть и цвета. В режиме «Всё тело» рисунок проецируется отдельно с четырёх сторон на трёх уровнях. Перед сохранением проверьте стыки и пропуски. Чекпоинты доступны только для одного ракурса. Сохраните редактируемый проект отдельно.
 
 ## Build from source
 
@@ -61,7 +65,7 @@ Windows x64. The workspace declares Rust 1.95 as its minimum; Windows CI and pac
 cargo +1.98.0-x86_64-pc-windows-msvc build --locked --release -p wipeink-app --bin WipeInk
 ```
 
-For a local MinGW-w64 build with `rust-lld` instead of MSVC, use a separate PowerShell session:
+The v0.4.2 download uses MinGW-w64 and `rust-lld` instead of MSVC. To build this target, put MinGW-w64 on `PATH` and use a separate PowerShell session:
 
 ```powershell
 $env:RUSTFLAGS = "-C linker=$env:USERPROFILE\.rustup\toolchains\stable-x86_64-pc-windows-gnu\lib\rustlib\x86_64-pc-windows-gnu\bin\rust-lld.exe -C linker-flavor=ld.lld"

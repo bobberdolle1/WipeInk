@@ -237,16 +237,9 @@ pub fn region_mask(view: View, region: Region) -> GrayImage {
 pub fn compose_flat<'a>(
     layers: impl IntoIterator<Item = (&'a RgbaImage, &'a Placement)>,
 ) -> RgbaImage {
-    let full = Rect {
-        left: 0.0,
-        top: 0.0,
-        right: WIDTH as f32,
-        bottom: HEIGHT as f32,
-    };
-    let chart = Chart { full, fit: full };
     let stack: Vec<_> = layers
         .into_iter()
-        .filter_map(|(art, placement)| ProjectedLayer::new(art, placement, chart))
+        .filter_map(|(art, placement)| ProjectedLayer::new(art, placement, FLAT))
         .collect();
     if stack.is_empty() {
         return RgbaImage::new(WIDTH, HEIGHT);
@@ -708,6 +701,75 @@ struct Chart {
     fit: Rect,
 }
 
+const CANVAS: Rect = Rect {
+    left: 0.0,
+    top: 0.0,
+    right: WIDTH as f32,
+    bottom: HEIGHT as f32,
+};
+const FLAT: Chart = Chart {
+    full: CANVAS,
+    fit: CANVAS,
+};
+
+impl Chart {
+    fn bounds(self, mode: Mode) -> Rect {
+        if mode == Mode::Fit {
+            self.fit
+        } else {
+            self.full
+        }
+    }
+}
+
+fn image_scale(mode: Mode, [width, height]: [f32; 2], [w, h]: [f32; 2], c: f32, s: f32) -> f32 {
+    match mode {
+        Mode::Fit => (width / (c * w + s * h)).min(height / (s * w + c * h)),
+        Mode::Fill => ((c * width + s * height) / w).max((s * width + c * height) / h),
+        Mode::Tile => 0.5 * (width / w).min(height / h),
+        Mode::Solid | Mode::Gradient => unreachable!(),
+    }
+}
+
+/// Canvas-space transform gizmo. For curved anatomy the frame is a local flat
+/// approximation at the middle of the chart; the raster still follows the surface.
+pub struct LayerFrame {
+    pub origin: [f32; 2],
+    pub extent: [f32; 2],
+    /// Unrotated size at the current scale (one repeat for tiled artwork).
+    pub size: [f32; 2],
+}
+
+pub fn layer_frame(view: Option<View>, placement: &Placement, art: [f32; 2]) -> Option<LayerFrame> {
+    let chart = view.map_or(FLAT, |view| map(view).charts[placement.region as usize]);
+    let rect = chart.bounds(placement.mode);
+    let [width, height] = rect.size();
+    if width <= 0.0 || height <= 0.0 || placement.mode == Mode::Solid {
+        return None;
+    }
+    let mut origin = rect.center();
+    if let Some(view) = view {
+        let span = pieces(view)
+            .iter()
+            .filter_map(|piece| piece.span(origin[1]))
+            .find(|span| span.region == placement.region)?;
+        origin[0] += span.center;
+    }
+    let (sin, cos) = placement.rotation.rem_euclid(360.0).to_radians().sin_cos();
+    let (s, c) = (sin.abs(), cos.abs());
+    let size = if placement.mode == Mode::Gradient {
+        [(c * width + s * height) * placement.scale, height]
+    } else {
+        let scale = placement.scale * image_scale(placement.mode, rect.size(), art, c, s);
+        art.map(|dimension| dimension * scale)
+    };
+    Some(LayerFrame {
+        origin,
+        extent: chart.full.size(),
+        size,
+    })
+}
+
 #[derive(Clone, Copy)]
 struct SurfaceSample {
     region: Region,
@@ -1025,11 +1087,7 @@ impl<'a> ProjectedLayer<'a> {
         if art.width() == 0 || art.height() == 0 {
             return None;
         }
-        let rect = if placement.mode == Mode::Fit {
-            chart.fit
-        } else {
-            chart.full
-        };
+        let rect = chart.bounds(placement.mode);
         let [width, height] = rect.size();
         if width <= 0.0 || height <= 0.0 {
             return None;
@@ -1068,13 +1126,7 @@ impl<'a> ProjectedLayer<'a> {
             });
         }
         let [w, h] = [art.width() as f32, art.height() as f32];
-        let size = placement.scale
-            * match placement.mode {
-                Mode::Fit => (width / (c * w + s * h)).min(height / (s * w + c * h)),
-                Mode::Fill => ((c * width + s * height) / w).max((s * width + c * height) / h),
-                Mode::Tile => 0.5 * (width / w).min(height / h),
-                Mode::Solid | Mode::Gradient => unreachable!(),
-            };
+        let size = placement.scale * image_scale(placement.mode, rect.size(), [w, h], c, s);
         let inverse = size.recip();
         if inverse <= 0.0 || !inverse.is_finite() {
             return None;
@@ -1183,6 +1235,23 @@ mod tests {
 
     fn solid(color: [u8; 4]) -> RgbaImage {
         RgbaImage::from_pixel(1, 1, Rgba(color))
+    }
+
+    #[test]
+    fn rotated_fit_handles_match_ink_after_translation() {
+        let placement = Placement {
+            rotation: 90.0,
+            scale: 0.5,
+            offset: [0.25, 0.0],
+            ..Placement::default()
+        };
+        let frame = layer_frame(None, &placement, [2.0, 1.0]).unwrap();
+        let image = RgbaImage::from_pixel(2, 1, Rgba([0, 0, 0, 255]));
+        let canvas = compose_flat([(&image, &placement)]);
+        let center = frame.origin[0] + placement.offset[0] * frame.extent[0];
+        let right = (center + frame.size[1] / 2.0).round() as u32;
+        assert_eq!(canvas[(right - 1, 240)][3], 255);
+        assert_eq!(canvas[(right, 240)][3], 0);
     }
 
     #[test]

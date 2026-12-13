@@ -322,36 +322,46 @@ pub struct PaintTiming {
     pub delay_ms: f64,
 }
 
+impl PaintTiming {
+    /// Cost of a contiguous range in its original plan, including tool changes
+    /// at the boundary. Initial setup belongs to the first stroke only.
+    pub fn range_seconds(self, plan: &Plan, range: std::ops::Range<usize>) -> f64 {
+        let mut total = 0.0;
+        for i in range {
+            let stroke = plan.strokes[i];
+            let previous = i.checked_sub(1).map(|p| plan.strokes[p]);
+            total += if i == 0 {
+                self.initial_ms
+            } else {
+                self.delay_ms
+            };
+            let color = previous.is_none_or(|last| last.color != stroke.color);
+            if color {
+                total += self.swatch_ms;
+            }
+            if previous.is_none_or(|last| last.radius != stroke.radius)
+                || (color && self.brush_on_color_change)
+            {
+                total += self.brush_ms;
+            }
+            let length = stroke.start[0]
+                .abs_diff(stroke.end[0])
+                .max(stroke.start[1].abs_diff(stroke.end[1]));
+            if length == 0 {
+                total += self.dot_ms;
+            } else {
+                // The final movement is already covered by release dwell.
+                let steps = (u64::from(length) * u64::from(self.pitch_px))
+                    .div_ceil(u64::from(self.step_px.max(1)));
+                total += self.drag_ms + steps.saturating_sub(1) as f64 * self.step_ms;
+            }
+        }
+        total / 1000.0
+    }
+}
+
 pub fn estimate_paint_seconds(plan: &Plan, timing: PaintTiming) -> f64 {
-    if plan.strokes.is_empty() {
-        return 0.0;
-    }
-    let mut total = timing.initial_ms + (plan.strokes.len() - 1) as f64 * timing.delay_ms;
-    let mut previous = None::<Stroke>;
-    for &stroke in &plan.strokes {
-        let color = previous.is_none_or(|last| last.color != stroke.color);
-        if color {
-            total += timing.swatch_ms;
-        }
-        if previous.is_none_or(|last| last.radius != stroke.radius)
-            || (color && timing.brush_on_color_change)
-        {
-            total += timing.brush_ms;
-        }
-        let length = stroke.start[0]
-            .abs_diff(stroke.end[0])
-            .max(stroke.start[1].abs_diff(stroke.end[1]));
-        if length == 0 {
-            total += timing.dot_ms;
-        } else {
-            // The final movement is already covered by release dwell.
-            let steps = (u64::from(length) * u64::from(timing.pitch_px))
-                .div_ceil(u64::from(timing.step_px.max(1)));
-            total += timing.drag_ms + steps.saturating_sub(1) as f64 * timing.step_ms;
-        }
-        previous = Some(stroke);
-    }
-    total / 1000.0
+    timing.range_seconds(plan, 0..plan.strokes.len())
 }
 
 #[cfg(test)]
@@ -716,6 +726,8 @@ mod tests {
         ];
         // Two dots, one 32px drag with three intermediate steps, two waits.
         assert_eq!(estimate_paint_seconds(&p, timing), 0.679);
+        assert_eq!(timing.range_seconds(&p, 1..2), 0.032);
+        assert_eq!(timing.range_seconds(&p, 2..3), 0.202);
         timing.initial_ms = 0.0;
         timing.pitch_px = 1;
         assert_eq!(estimate_paint_seconds(&p, timing), 0.419);
