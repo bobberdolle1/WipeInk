@@ -1,0 +1,61 @@
+name: Submit a Community Design
+description: Share an original SVG, image, or .wipeinkpack for the WipeInk Community Catalog.
+title: "[Community] "
+labels: ["community-design"]
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        Submit original tattoos, sleeves, signs, camo patterns, logos, or .wipeinkpack bundles.
+        You can attach your file directly below or follow community/README.md for a Pull Request.
+  - type: input
+    id: title_en
+    attributes:
+      label: Design Title (EN / RU)
+      description: Short name shown in the Community Catalog. Include Russian translation if available.
+      placeholder: "Example: Arctic Slate Camo / Арктический сланец"
+    validations:
+      required: true
+  - type: dropdown
+    id: category
+    attributes:
+      label: Category
+      options:
+        - tattoos
+        - sleeves
+        - signs
+        - camo
+        - logos
+        - packs
+    validations:
+      required: true
+  - type: input
+    id: author
+    attributes:
+      label: Author handle
+      description: Displayed as @author on the Community card.
+      placeholder: "@your_github_name"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Short description
+      description: 1 or 2 sentences describing the design, target surface, or camo biome.
+    validations:
+      required: false
+  - type: textarea
+    id: json_snippet
+    attributes:
+      label: Catalog JSON snippet (optional)
+      description: Paste output from the "Copy JSON" button on a Custom card in WipeInk 0.7.0, and drag-and-drop your .svg / .png / .wipeinkpack file here.
+      render: json
+    validations:
+      required: false
+  - type: checkboxes
+    id: license_confirm
+    attributes:
+      label: Confirmation
+      options:
+        - label: This artwork is my original work (or openly licensed) and contains no Facepunch or third-party proprietary assets.
+          required: true

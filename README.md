@@ -1,17 +1,56 @@
 <p align="center"><img src="assets/banner.svg" alt="WipeInk Tattoo Studio"></p>
 
+<p align="center">
+  <a href="https://github.com/bobberdolle1/WipeInk/releases/tag/v0.7.0"><img src="https://img.shields.io/github/v/release/bobberdolle1/WipeInk?color=f58b56&label=Release&style=flat-square" alt="Latest release"></a>
+  <a href="https://github.com/bobberdolle1/WipeInk/releases"><img src="https://img.shields.io/github/downloads/bobberdolle1/WipeInk/total?color=3d4048&label=Downloads&style=flat-square" alt="Total downloads"></a>
+  <img src="https://img.shields.io/badge/Platform-Windows%20x64-3d4048?style=flat-square" alt="Windows x64">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-3d4048?style=flat-square" alt="MIT License"></a>
+  <img src="https://img.shields.io/badge/Free%20%26%20Open%20Source-100%25-3fa36c?style=flat-square" alt="Free and Open Source">
+</p>
+
 # WipeInk
 
-Design tattoos, signs, murals and clan lettering on Windows x64. The RU/EN editor works with local artwork. **Paint** can capture a window and control the mouse, including in Rust's tattoo and sign editors.
+Free open-source RU/EN studio on Windows x64 for Rust tattoos, wooden and metal signs, murals, seamless full-body camo, and clan logos. Edit layered compositions locally, browse starter and community designs, generate custom camo textures, or run computer-vision mouse painting in Rust's Tattoo Chair and Sign editors.
 
-Эскизы татуировок, вывесок, муралов и клановых надписей для Windows x64. В редакторе можно работать локально. **Нанесение** умеет захватывать окно и управлять мышью, в том числе в редакторах тату и табличек Rust.
+Бесплатная открытая студия (RU/EN) для Windows x64: татуировки, деревянные и металлические таблички, муралы, бесшовный камуфляж на всё тело и клановые логотипы для Rust. Можно собирать проекты из слоёв локально, брать готовые дизайны из каталога, генерировать свой камуфляж или наносить рисунок в редакторе Rust через компьютерное зрение.
 
-[Downloads / Скачать](#downloads) · [English](#english) · [Русский](#русский) · [Guide / Руководство](docs/USAGE.md) · [Changelog](CHANGELOG.md) · [Build](#build-from-source)
+<p align="center">
+  <a href="#downloads">Downloads / Скачать</a> ·
+  <a href="#screenshots">Screenshots / Скриншоты</a> ·
+  <a href="#community-catalog">Community / Каталог</a> ·
+  <a href="#english">English</a> ·
+  <a href="#русский">Русский</a> ·
+  <a href="docs/USAGE.md">Guide / Руководство</a> ·
+  <a href="CHANGELOG.md">Changelog</a> ·
+  <a href="#build-from-source">Build</a>
+</p>
 
-**0.5.0**: [Library / Библиотека](assets/library-050.png) · [Camo Studio](assets/camo-studio-050.png) · [Symmetry / Симметрия](assets/symmetry-050.png) · [Sign / Табличка](assets/sign-050.png) · [Tattoo / Тату](assets/tattoo-050.png)
-**0.4.2**: [Home / Главная](assets/home-042.png) · [Library / Библиотека](assets/library-042.png) · [Editor / Редактор](assets/editor-042.png) · [Demo / Видео (48 с)](https://github.com/bobberdolle1/WipeInk/releases/download/v0.4.2/WipeInk-0.4.2-demo.mp4)
+<p align="center">
+  <img src="assets/showcase-070.gif" alt="WipeInk 0.7.0 walkthrough: Community Catalog, Camo Studio, Mannequin Kits and Custom Packs">
+</p>
 
-![WipeInk 0.5.0: Camo Studio live pattern generator / генератор камуфляжа Camo Studio](assets/camo-studio-050.png)
+## Highlights / Возможности
+
+- **Tattoos, Signs & Murals / Тату, таблички и муралы:** Multi-brush TSP stroke routing, adaptive `Shift+LMB` Line Tool, Square Brush #4 for signs/paintings, ordered 2x2 Bayer dithering, and automatic Tattoo Chair T-pose switching during 4-angle Orbit passes.
+- **Universal All-Biome Rust Camo & Camo Studio / Единый камуфляж и Camo Studio:** 7 procedural camouflage generators (`Rust Disruptive`, `Woodland`, `Digital EMR`, `MultiCam`, `Splinter`, `Tiger Stripe`, `Hex Tech`) matched directly to Rust's 32-swatch palette, with live `Core/Skin` tattoo blending preview and 512x512 seamless export.
+- **60 Built-in Presets & 6 Kits / 60 пресетов и 6 комплектов:** Ready-to-use chest pieces, back dragons, sleeves, full-body armor kits (`All-Biome Ghost`, `Bio-Mech Raider`, `Cyber Raider`, `Nordic Warrior`, `Storm Yakuza`, `Tactical Camo Kit`), plus **Live Symmetry**, **Full sleeve** auto-wrap, **Solo**, and **Flatten visible**.
+- **Community Catalog & Pack Sharing / Каталог сообщества (v0.7.0):** Browse starter vectors, refresh `community/catalog.json` from GitHub, install any entry directly into **Custom** in one click, or export `.wipeinkpack` files and catalog JSON snippets to share with other players.
+
+## Screenshots
+
+| Community Catalog (`v0.7.0`) | Camo Studio & All-Biome Rust (`v0.6.0+`) |
+| --- | --- |
+| ![WipeInk 0.7.0 Community Catalog](assets/community-070.png) | ![WipeInk Camo Studio All-Biome Rust preview](assets/camo-studio-070.png) |
+| **Mannequin Kits & Design Library** | **Editor Live Symmetry & Layer Controls** |
+| ![WipeInk 0.7.0 Design Library and Kits](assets/library-kits-070.png) | ![WipeInk Editor Live Symmetry](assets/symmetry-050.png) |
+
+Older captures and video demo (`v0.4.2` / `v0.5.0`): [Sign Paint](assets/sign-050.png) · [Tattoo Paint](assets/tattoo-050.png) · [v0.4.2 Video Demo (48s)](https://github.com/bobberdolle1/WipeInk/releases/download/v0.4.2/WipeInk-0.4.2-demo.mp4)
+
+## Community Catalog
+
+Want to add your own sign, tattoo, sleeve, camo pattern, or `.wipeinkpack` to **Library → Community**?
+- **No Git required:** [Submit a Community Design](https://github.com/bobberdolle1/WipeInk/issues/new?template=submit_community_design.yml) via GitHub Issues (use **Export pack** + **Copy JSON** in **Library → Custom** and attach your file).
+- **Via Pull Request:** Follow the step-by-step instructions in [community/README.md](community/README.md).
 
 ## Downloads
 
@@ -45,21 +84,21 @@ Compare all 64 hex digits with the line for that filename in `SHA256SUMS.txt` (c
 
 **Rust account risk.** [Facepunch ToS §3.1(v)](https://facepunch.com/legal/tos) prohibits creating, using, making available or distributing automation software that interacts with or affects Facepunch Services. WipeInk sends mouse input. Using it with Rust may lead to suspension or a ban, even on a private server. This unofficial project claims neither approval nor anti-cheat safety. Do not automate Rust without authorization.
 
-1. In **Sketch** (0.4.1) or **Home** (0.4.2), import an image (`Ctrl+I`), paste (`Ctrl+V`), or choose a stencil, camo pattern or text.
-2. Adjust the image, then save an editable `.wipeink` project (`Ctrl+S`) or export a PNG. You don't need a game to design artwork.
-3. For an authorized target only, review the [Paint controls and limits](docs/USAGE.md#english). **Stop with `Ctrl+Shift+F10` or `Esc`.**
+1. Pick a stencil, camo pattern, kit or community design in **Library**, import an image (`Ctrl+I`), or paste (`Ctrl+V`).
+2. Arrange layers, mirror sleeves, or tweak contrast/palette in **Editor**, then save a `.wipeink` project (`Ctrl+S`), `.wipeinkpack`, or PNG.
+3. For an authorized target only, review [Paint controls and limits](docs/USAGE.md#english). **Stop with `Ctrl+Shift+F10` or `Esc`.**
 
-**0.4.2:** Start selects the brush and colors. Full Body projects the artwork separately from four angles at three heights. Check for seams and missed areas before saving. Only single-view runs support checkpoints. Save the editable project separately.
+Start probes the active brush once, matches the 4x8 palette automatically, and routes strokes by brush size. Full Body Orbit switches into T-pose (when enabled) and projects the composition across four sides at three heights. Check seams before saving.
 
 ## Русский
 
 **Риск блокировки аккаунта Rust.** [Правила Facepunch, §3.1(v)](https://facepunch.com/legal/tos) запрещают создавать, использовать, предоставлять и распространять программы автоматизации, взаимодействующие с сервисами Facepunch или влияющие на них. WipeInk управляет мышью. Использование с Rust может привести к блокировке, в том числе на частном сервере. Проект неофициальный, одобрение Facepunch и безопасность для античита не подтверждены. Не автоматизируйте Rust без разрешения.
 
-1. В разделе **Эскиз** (0.4.1) или **Главная** (0.4.2) откройте изображение (`Ctrl+I`), вставьте его из буфера (`Ctrl+V`) или выберите трафарет, камуфляж либо текст.
-2. Настройте рисунок и сохраните редактируемый проект `.wipeink` (`Ctrl+S`) или экспортируйте PNG. Для работы над эскизом игра не нужна.
-3. Только если автоматизация разрешена, изучите [управление и ограничения нанесения](docs/USAGE.md#русский). **Остановка: `Ctrl+Shift+F10` или `Esc`.**
+1. Выберите эскиз, камуфляж, комплект или работу из каталога сообщества в **Библиотеке**, откройте картинку (`Ctrl+I`) или вставьте из буфера (`Ctrl+V`).
+2. Настройте слои, зеркальные рукава или цвета в **Редакторе**, затем сохраните проект `.wipeink` (`Ctrl+S`), пак `.wipeinkpack` или PNG.
+3. Только если автоматизация разрешена, изучите [руководство по нанесению](docs/USAGE.md#русский). **Остановка: `Ctrl+Shift+F10` или `Esc`.**
 
-**0.4.2:** при запуске программа сама выбирает кисть и цвета. В режиме «Всё тело» рисунок проецируется отдельно с четырёх сторон на трёх уровнях. Перед сохранением проверьте стыки и пропуски. Чекпоинты доступны только для одного ракурса. Сохраните редактируемый проект отдельно.
+При первом запуске программа сама замеряет кисть, находит палитру 4x8 и распределяет штрихи по размеру кисти. В режиме «Всё тело» (Orbit) перед стартом автоматически включается Т-поза, а модель прокрашивается с четырёх сторон.
 
 ## Build from source
 

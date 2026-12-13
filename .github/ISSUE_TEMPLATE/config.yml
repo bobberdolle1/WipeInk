@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions & Community Showcase (Discussions)
+    url: https://github.com/bobberdolle1/WipeInk/discussions
+    about: Ask questions, share finished Rust tattoos or signs, or suggest ideas.
