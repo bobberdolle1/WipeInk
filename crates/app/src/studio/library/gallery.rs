@@ -2,7 +2,7 @@ use eframe::egui::{self, Color32, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
 use image::RgbaImage;
 use wipeink_core::art;
 
-use super::{Category, Design, Lang, Preset, Studio, store, tr};
+use super::{Category, Design, KITS, Lang, Preset, PresetKit, Studio, store, tr};
 use crate::{
     studio::Replace,
     widgets::{self, ACCENT, BASE, Icon, MUTED, WARN},
@@ -185,6 +185,18 @@ impl Studio {
                 ui.spinner();
                 ui.label(tr(lang, "Сохранение…", "Saving…"));
             }
+            let camo_label = tr(lang, "Студия камуфляжа", "Camo Studio");
+            if ui
+                .selectable_label(self.library.camo.open, RichText::new(camo_label).strong())
+                .on_hover_text(tr(
+                    lang,
+                    "Открыть процедурный генератор бесшовного камуфляжа",
+                    "Open the procedural seamless camouflage generator",
+                ))
+                .clicked()
+            {
+                self.library.camo.open = !self.library.camo.open;
+            }
         });
         if let Err(error) = self.library.store.root() {
             ui.colored_label(
@@ -232,13 +244,14 @@ impl Studio {
             if library.refresh {
                 library.results();
             }
+            let found_count = if library.category == Category::Kits {
+                matching_kits(&library.query).len()
+            } else {
+                library.results.len()
+            };
             ui.small(
-                RichText::new(format!(
-                    "{}: {}",
-                    tr(lang, "Найдено", "Found"),
-                    library.results.len()
-                ))
-                .color(MUTED),
+                RichText::new(format!("{}: {}", tr(lang, "Найдено", "Found"), found_count))
+                    .color(MUTED),
             );
         });
         ui.horizontal_wrapped(|ui| {
@@ -454,6 +467,66 @@ impl Studio {
     pub(in crate::studio) fn preset_gallery(&mut self, ui: &mut Ui, jump_to_paint: bool) {
         self.library_filters(ui);
         let lang = self.prefs.lang;
+        if self.library.category == Category::Camo {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .selectable_label(
+                        self.library.camo.open,
+                        RichText::new(tr(lang, "Студия камуфляжа", "Camo Studio")).strong(),
+                    )
+                    .on_hover_text(tr(
+                        lang,
+                        "Создать свой бесшовный камуфляж по биому и сиду",
+                        "Create custom seamless camo by biome and seed",
+                    ))
+                    .clicked()
+                {
+                    self.library.camo.open = !self.library.camo.open;
+                }
+                ui.small(
+                    RichText::new(tr(
+                        lang,
+                        "Генератор бесшовных текстур 512x512 с палитрами биомов",
+                        "512x512 seamless texture generator with biome palettes",
+                    ))
+                    .color(MUTED),
+                );
+            });
+            ui.add_space(4.0);
+        }
+        self.show_camo_studio(ui);
+
+        if self.library.category == Category::Kits {
+            let kits = matching_kits(&self.library.query);
+            if kits.is_empty() {
+                ui.colored_label(
+                    MUTED,
+                    tr(
+                        lang,
+                        "Ничего не найдено. Попробуйте другое название.",
+                        "No matches. Try another name.",
+                    ),
+                );
+                if ui.button(tr(lang, "Все комплекты", "All kits")).clicked() {
+                    self.library.query.clear();
+                    self.library.refresh = true;
+                }
+            } else {
+                self.render_kits(ui, &kits, jump_to_paint);
+            }
+            return;
+        }
+
+        if self.library.category == Category::All && self.library.query.trim().is_empty() {
+            let kits = matching_kits("");
+            if !kits.is_empty() {
+                widgets::eyebrow(ui, tr(lang, "КОМПЛЕКТЫ ДЛЯ МАНЕКЕНА", "MANNEQUIN KITS"));
+                self.render_kits(ui, &kits, jump_to_paint);
+                ui.add_space(8.0);
+                widgets::eyebrow(ui, tr(lang, "ДИЗАЙНЫ", "DESIGNS"));
+            }
+        }
+
         let mut action = None;
         if self.library.results.is_empty() {
             let message = if !self.library.query.trim().is_empty() {
@@ -538,4 +611,112 @@ impl Studio {
             }
         }
     }
+
+    fn render_kits(&mut self, ui: &mut Ui, kits: &[&'static PresetKit], jump_to_paint: bool) {
+        let lang = self.prefs.lang;
+        let columns = ((ui.available_width() + 10.0) / 280.0)
+            .floor()
+            .clamp(1.0, 4.0) as usize;
+        let mut selected_kit: Option<(&'static PresetKit, bool)> = None;
+        for row in kits.chunks(columns) {
+            ui.columns(columns, |cols| {
+                for (col, kit) in cols.iter_mut().zip(row) {
+                    widgets::card(col, |ui| {
+                        let title = tr(lang, kit.title.0, kit.title.1);
+                        let desc = tr(lang, kit.description.0, kit.description.1);
+                        ui.horizontal(|ui| {
+                            let thumb_count = kit.layers.len().min(4);
+                            let avail = ui.available_width();
+                            let side = ((avail - (thumb_count.saturating_sub(1) as f32) * 6.0)
+                                / thumb_count.max(1) as f32)
+                                .clamp(40.0, 68.0);
+                            for (idx, layer) in kit.layers.iter().take(4).enumerate() {
+                                let key = format!("kit-{}-{idx}", kit.id);
+                                let (frame, _) =
+                                    ui.allocate_exact_size(vec2(side, side), Sense::hover());
+                                if ui.is_rect_visible(frame) {
+                                    if let Some(tex) = cached_thumbnail(ui.ctx(), &key, || {
+                                        let image = art::decode(layer.bytes).ok()?;
+                                        Some(if image.width().max(image.height()) > 128 {
+                                            store::thumbnail(&image, 128)
+                                        } else {
+                                            image
+                                        })
+                                    }) {
+                                        paint_image(ui, frame, &tex, PAPER);
+                                    } else {
+                                        ui.painter().rect_filled(frame, 6, BASE);
+                                    }
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.add(egui::Label::new(RichText::new(title).strong()).truncate())
+                            .on_hover_text(title);
+                        ui.small(
+                            RichText::new(format!(
+                                "{} {} · {}",
+                                kit.layers.len(),
+                                tr(lang, "слоёв", "layers"),
+                                tr(lang, "Манекен", "Mannequin")
+                            ))
+                            .color(MUTED),
+                        );
+                        ui.add(
+                            egui::Label::new(RichText::new(desc).small().color(MUTED)).truncate(),
+                        )
+                        .on_hover_text(desc);
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if jump_to_paint {
+                                if widgets::action(
+                                    ui,
+                                    tr(lang, "Применить и нанести", "Apply & Paint"),
+                                )
+                                .clicked()
+                                {
+                                    selected_kit = Some((*kit, true));
+                                }
+                            } else {
+                                if widgets::action(ui, tr(lang, "В редактор", "Open in Editor"))
+                                    .clicked()
+                                {
+                                    selected_kit = Some((*kit, false));
+                                }
+                                if ui.button(tr(lang, "Нанести", "Paint")).clicked() {
+                                    selected_kit = Some((*kit, true));
+                                }
+                            }
+                        });
+                    });
+                }
+            });
+        }
+        if let Some((kit, to_paint)) = selected_kit {
+            self.apply_kit(kit, to_paint);
+        }
+    }
+}
+
+fn matching_kits(query: &str) -> Vec<&'static PresetKit> {
+    let trimmed = query.trim().to_lowercase();
+    if trimmed.is_empty() {
+        return KITS.iter().collect();
+    }
+    KITS.iter()
+        .filter(|kit| {
+            let mut searchable = format!(
+                "{} {} {} {} Комплекты Kits Манекен Mannequin",
+                kit.title.0, kit.title.1, kit.description.0, kit.description.1
+            );
+            for layer in kit.layers {
+                searchable.push(' ');
+                searchable.push_str(layer.name.0);
+                searchable.push(' ');
+                searchable.push_str(layer.name.1);
+            }
+            let lower = searchable.to_lowercase();
+            trimmed.split_whitespace().all(|word| lower.contains(word))
+        })
+        .collect()
 }

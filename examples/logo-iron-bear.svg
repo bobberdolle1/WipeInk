@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+<defs>
+    <linearGradient id="ib_metal" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#e1e6ef"/>
+      <stop offset="50%" stop-color="#8b96a8"/>
+      <stop offset="100%" stop-color="#3c4452"/>
+    </linearGradient>
+  </defs>
+  <polygon fill="#161a22" stroke="#e54d36" stroke-width="10" stroke-linejoin="round" points="132,46 380,46 466,132 466,348 364,466 148,466 46,348 46,132"/>
+  <g stroke="#0e1015" stroke-width="6" stroke-linejoin="round">
+    <polygon fill="#525c6e" points="106,160 116,90 184,116 164,174"/>
+    <polygon fill="#353d4b" points="406,160 396,90 328,116 348,174"/>
+    <polygon fill="url(#ib_metal)" points="256,96 364,142 406,250 356,366 256,426 156,366 106,250 148,142"/>
+    <polygon fill="#465061" points="256,96 364,142 406,250 356,366 256,426 256,288 308,242 296,174"/>
+    <polygon fill="#e7ecf4" points="256,174 294,242 256,306 218,242"/>
+    <polygon fill="#232833" points="146,216 226,238 206,272 152,256"/>
+    <polygon fill="#232833" points="366,216 286,238 306,272 360,256"/>
+    <polygon fill="#f24e35" points="168,232 214,244 202,262 172,252"/>
+    <polygon fill="#f24e35" points="344,232 298,244 310,262 340,252"/>
+    <polygon fill="#14171f" points="224,296 288,296 256,336"/>
+    <polygon fill="#14171f" points="196,354 256,336 316,354 292,404 256,416 220,404"/>
+    <polygon fill="#e7ecf4" points="208,354 226,348 220,384"/>
+    <polygon fill="#e7ecf4" points="304,354 286,348 292,384"/>
+  </g>
+</svg>

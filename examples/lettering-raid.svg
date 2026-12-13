@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="256" viewBox="0 0 640 256">
+<defs>
+    <linearGradient id="lr_grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffbe3b"/>
+      <stop offset="50%" stop-color="#e8432b"/>
+      <stop offset="100%" stop-color="#9e1920"/>
+    </linearGradient>
+  </defs>
+  <polygon fill="#191b22" points="48,196 592,196 566,222 28,222"/>
+  <polygon fill="#e8432b" points="64,202 576,202 562,216 50,216"/>
+  <g transform="translate(54 0) skewX(-12)" fill="url(#lr_grad)" fill-rule="evenodd" stroke="#13151b" stroke-width="10" stroke-linejoin="round">
+    <path d="M24 44 H126 L146 64 V116 L124 136 L150 184 H104 L82 142 H64 V184 H24 Z M64 76 V112 H104 L110 106 V82 L104 76 Z"/>
+    <path d="M206 44 H258 L300 184 H256 L248 156 H216 L208 184 H164 Z M222 126 H242 L232 82 Z"/>
+    <path d="M320 44 H364 V184 H320 Z"/>
+    <path d="M388 44 H486 L516 74 V154 L486 184 H388 Z M428 76 V152 H466 L476 142 V86 L466 76 Z"/>
+  </g>
+  <g transform="translate(54 0) skewX(-12)" fill="none" stroke="#ffefc2" stroke-width="3.5" stroke-linecap="round">
+    <path d="M34 54 H120"/>
+    <path d="M214 54 H252"/>
+    <path d="M328 54 H356"/>
+    <path d="M398 54 H480"/>
+  </g>
+</svg>

@@ -4,7 +4,16 @@
 
 ## English
 
-**Version:** [Download v0.4.2 for Windows x64](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.4.2).
+**Version:** [Download v0.5.0 for Windows x64](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.5.0).
+
+### 0.5.0: Line Tool, Square Brush #4, Camo Studio, Kits & Symmetry
+
+- **Line Tool (`Shift+LMB`):** Enabled by default in **Advanced brush settings** (**Line Tool (Shift+LMB)**). Straight spans are drawn with a single `Shift+LMB` line stroke instead of stepped cursor drags, significantly speeding up signs and tattoos.
+- **Square Brush #4 (Signs & Paintings):** Enabled by default for Sign/Art editors (**Square brush #4 (Signs)**). WipeInk selects Rust's Square Brush (#4) for aligned rectangular fills, validates tool anchors before painting, and aligns the grid pitch to optional **Native canvas preset** dimensions (such as `256x128`, `512x512`, or `1024x512`).
+- **Ordered 2x2 Dithering & Skin Blending:** Enable **Ordered 2x2 dither (compact PNG)** in **Advanced brush settings** when painting Tattoo Chair Orbit runs to reduce PNG save size (`CheckSize` limit) compared to Floyd-Steinberg dithering. Tattoo skin simulation uses linear-RGB Core/Skin blending and a 0.95 close-up probe floor. Switch the character to T-pose (`CyclePose`) during Orbit runs so arms do not block the ribcage.
+- **Camo Studio:** Open **Camo Studio** from the **Library** toolbar or **Camo** category. Choose from 6 procedural patterns (`Woodland`, `Digital EMR`, `MultiCam`, `Splinter`, `Tiger Stripe`, `Hex Tech`), 6 biome presets (`Forest`, `Snow`, `Desert`, `Night`, `Swamp`, `Rust Metal`) or 4 custom color pickers, adjust **Scale** (`0.50` to `3.00`) and **Seed**, then click **Apply & Paint**, **Open in Editor**, or **Save to Library** (renders seamless `512x512` PNG).
+- **Sleeves & Tattoo Kits:** **Library** now includes 55 built-in presets, a **Sleeves** category for arm wraps, and a **Kits** category with 4 full-mannequin multi-layer kits (`Cyber Raider`, `Nordic Warrior`, `Storm Yakuza`, `Tactical Camo Kit`) that apply directly to the Editor or Paint in one click.
+- **Mirror Symmetry:** In **Editor** (Mannequin composition mode), click **Mirror pair** in the layer list or **Body placement** panel to duplicate the active layer onto its mirrored body region (for example `LeftUpperArm` to `RightUpperArm`) with horizontal flip and negated X offset. Use **Center** to reset X/Y offsets to zero.
 
 ### 0.4.2: Home, Library and Editor
 
@@ -40,7 +49,16 @@ In **Settings**, review local diagnostics before sharing. Include the release ta
 
 ## Русский
 
-**Версия:** [Скачать v0.4.2 для Windows x64](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.4.2).
+**Версия:** [Скачать v0.5.0 для Windows x64](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.5.0).
+
+### 0.5.0: Линии, квадратная кисть №4, Студия камуфляжа, комплекты и симметрия
+
+- **Линии `Shift+ЛКМ`:** Включено по умолчанию в разделе **Расширенные настройки кисти** (**Линии Shift+ЛКМ**). Прямые отрезки рисуются одним штрихом `Shift+ЛКМ` вместо пошагового ведения курсора, что заметно ускоряет нанесение табличек и татуировок.
+- **Квадратная кисть №4 (таблички и картины):** Включено по умолчанию для редактора картин (**Квадратная кисть №4 (таблички)**). WipeInk выбирает квадратную кисть №4 в Rust, проверяет индикатор инструмента перед стартом и при необходимости ограничивает шаг сетки через **Пресет текстуры холста** (`Auto`, `256x128`, `512x512`, `1024x512` и др.).
+- **Упорядоченный дизеринг 2x2 и кожа:** Включите **Упорядоченный дизеринг 2x2** в **Расширенных настройках кисти** для кругового нанесения в тату-кресле, чтобы итоговый PNG не превышал лимит сохранения Rust (`CheckSize`). Расчёт цвета на коже использует линейное RGB-смешивание и верхнюю границу замера `0.95`. Для обхода тела переключите модель в T-позу (`CyclePose`), чтобы руки не перекрывали рёбра.
+- **Студия камуфляжа:** Откройте **Студия камуфляжа** в панели **Библиотека** или в категории **Камуфляж**. Доступны 6 алгоритмов (`Woodland`, `Digital EMR`, `MultiCam`, `Splinter`, `Tiger Stripe`, `Hex Tech`), 6 биомов (`Forest`, `Snow`, `Desert`, `Night`, `Swamp`, `Rust Metal`) или 4 произвольных цвета, настройки **Масштаб** (`0.50..3.00`) и **Зерно (Seed)**. Кнопки **Нанести**, **В редактор** и **Сохранить в библиотеку** генерируют бесшовный `512x512` камуфляж.
+- **Рукава и комплекты:** В **Библиотеке** теперь 55 встроенных пресетов, отдельная категория **Рукава** и категория **Комплекты** с 4 многослойными наборами для манекена (`Кибер-рейдер`, `Северный воин`, `Шторм Якудза`, `Тактический камуфляж`), которые применяются в редактор или на нанесение в один клик.
+- **Зеркальная симметрия:** В **Редакторе** (режим манекена) кнопка **Зеркальная копия** в списке слоёв или блоке **Размещение на теле** создаёт парный слой на противоположной части тела (например, с левого плеча на правое) с отражением рисунка и инверсией смещения по X. Кнопка **По центру** сбрасывает смещение в `0`.
 
 ### 0.4.2: главная, библиотека и редактор
 

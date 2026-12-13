@@ -7,6 +7,14 @@ use super::super::{has_opaque_background, i18n::Lang, is_camo_name};
 use super::{Inspector, Studio, tr};
 use crate::widgets::{self, MUTED, WARN};
 
+pub(super) fn mirrored_placement(placement: &body::Placement) -> body::Placement {
+    let mut mirrored = placement.clone();
+    mirrored.region = placement.region.mirrored();
+    mirrored.mirror = !placement.mirror;
+    mirrored.offset[0] = -placement.offset[0];
+    mirrored
+}
+
 fn slider(ui: &mut Ui, label: &str, value: &mut f32, range: RangeInclusive<f32>) {
     ui.add(
         egui::Slider::new(value, range)
@@ -503,24 +511,88 @@ impl Studio {
                 tr(lang, "Отразить слой", "Mirror layer"),
             );
         }
-        if ui
-            .button(tr(lang, "Сбросить положение", "Reset placement"))
-            .on_hover_text(tr(
-                lang,
-                "Вписать в центр, сохранив участок тела",
-                "Fit to center, keeping the body region",
-            ))
-            .clicked()
-        {
-            placement = body::Placement {
-                region: placement.region,
-                ..Default::default()
-            };
-        }
+        let mut mirror_pair = false;
+        ui.horizontal_wrapped(|ui| {
+            if placement.mode != body::Mode::Solid
+                && ui
+                    .button(tr(lang, "По центру", "Center"))
+                    .on_hover_text(tr(
+                        lang,
+                        "Обнулить смещение X и Y, сохранив участок, масштаб и поворот",
+                        "Reset X and Y offset while keeping region, scale, and rotation",
+                    ))
+                    .clicked()
+            {
+                placement.offset = [0.0, 0.0];
+            }
+            if ui
+                .button(tr(lang, "Зеркальная копия", "Mirror pair"))
+                .on_hover_text(tr(
+                    lang,
+                    "Создать отражённый дубликат слоя на симметричной стороне",
+                    "Create a horizontally mirrored duplicate on the opposite region",
+                ))
+                .clicked()
+            {
+                mirror_pair = true;
+            }
+            if ui
+                .button(tr(lang, "Сбросить положение", "Reset placement"))
+                .on_hover_text(tr(
+                    lang,
+                    "Вписать в центр, сохранив участок тела",
+                    "Fit to center, keeping the body region",
+                ))
+                .clicked()
+            {
+                placement = body::Placement {
+                    region: placement.region,
+                    ..Default::default()
+                };
+            }
+        });
         if self.project.layers[selected].placement != placement {
             self.begin_edit(ui.input(|i| i.pointer.primary_down()));
             self.project.layers[selected].placement = placement;
             self.changed();
         }
+        if mirror_pair {
+            self.mirror_duplicate_layer();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mirrored_placement_flips_region_mirror_and_x_offset() {
+        let left = body::Placement {
+            region: body::Region::LeftUpperArm,
+            scale: 1.25,
+            rotation: 15.0,
+            offset: [0.35, -0.2],
+            mirror: false,
+            mode: body::Mode::Fit,
+        };
+        let right = mirrored_placement(&left);
+        assert_eq!(right.region, body::Region::RightUpperArm);
+        assert!(right.mirror);
+        assert_eq!(right.offset, [-0.35, -0.2]);
+        assert_eq!(right.scale, 1.25);
+        assert_eq!(right.rotation, 15.0);
+        assert_eq!(right.mode, body::Mode::Fit);
+
+        let chest = body::Placement {
+            region: body::Region::Chest,
+            offset: [-0.25, 0.1],
+            mirror: true,
+            ..Default::default()
+        };
+        let mirrored_chest = mirrored_placement(&chest);
+        assert_eq!(mirrored_chest.region, body::Region::Chest);
+        assert!(!mirrored_chest.mirror);
+        assert_eq!(mirrored_chest.offset, [0.25, 0.1]);
     }
 }

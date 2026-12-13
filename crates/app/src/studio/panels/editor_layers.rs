@@ -1,5 +1,5 @@
 use eframe::egui::{self, RichText, Ui};
-use wipeink_core::project::{Layer, MAX_NAME_BYTES};
+use wipeink_core::project::{self, Layer, MAX_NAME_BYTES};
 
 use super::{Studio, tr};
 use crate::widgets::{self, ACCENT, Icon, MUTED, WARN, icon_button};
@@ -31,6 +31,36 @@ impl Studio {
             self.project.selected = to;
             self.changed();
         }
+    }
+
+    pub(super) fn mirror_duplicate_layer(&mut self) {
+        let Some(layer) = self.project.layers.get(self.project.selected) else {
+            return;
+        };
+        if self.project.layers.len() >= project::MAX_LAYERS
+            || self
+                .project
+                .layers
+                .iter()
+                .map(|l| l.settings.mask.len())
+                .sum::<usize>()
+                + layer.settings.mask.len()
+                > project::MAX_MASK_STROKES
+        {
+            self.fail(tr(
+                self.prefs.lang,
+                "Достигнут лимит слоёв или масок.",
+                "Layer or mask limit reached.",
+            ));
+            return;
+        }
+        let mut copy = layer.clone();
+        copy.locked = false;
+        copy.placement = super::editor_properties::mirrored_placement(&copy.placement);
+        self.checkpoint();
+        self.project.selected += 1;
+        self.project.layers.insert(self.project.selected, copy);
+        self.changed();
     }
 
     fn edit_name(&mut self, index: usize) {
@@ -138,6 +168,15 @@ impl Studio {
                 {
                     self.duplicate_layer();
                 }
+                if icon_button(
+                    ui,
+                    Icon::Compare,
+                    tr(lang, "Зеркальная копия", "Mirror pair"),
+                )
+                .clicked()
+                {
+                    self.mirror_duplicate_layer();
+                }
                 if icon_button(ui, Icon::Delete, tr(lang, "Удалить слой", "Remove layer")).clicked()
                 {
                     self.remove_layer();
@@ -204,7 +243,7 @@ impl Studio {
                                 } else {
                                     tr(
                                         lang,
-                                        "Тяните для смены порядка. Двойной щелчок — переименовать.",
+                                        "Тяните для смены порядка. Двойной щелчок: переименовать.",
                                         "Drag to reorder. Double-click to rename.",
                                     )
                                 });

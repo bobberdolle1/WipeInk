@@ -277,6 +277,7 @@ fn compatible_plan(
             .iter()
             .map(|s| (s.point, s.color))
             .eq(cp.swatches.iter().map(|s| (s.point, s.color)))
+        && prepared.plan.brush_shape == cp.brush_shape
         && prepared.plan.strokes == cp.plan.strokes
         && prepared.plan.preview() == cp.plan.preview()
 }
@@ -285,6 +286,10 @@ pub(in crate::studio) fn plan_timing(config: &Config, pitch: u32) -> execution::
     let mut timing = paint_timing(config.speed_preset, pitch, config.bucket_prefill);
     timing.delay_ms = config.delay.as_secs_f64() * 1000.0;
     timing.brush_on_color_change = config.verify_brush_slider;
+    if config.use_line_tool && config.editor.is_some() && config.speed_preset == SpeedPreset::Safe {
+        timing.step_px = u32::MAX;
+        timing.drag_ms = 54.0;
+    }
     if config.brush_slider.is_none() {
         timing.brush_ms = if config.brush_points[0].is_some() {
             timing.swatch_ms

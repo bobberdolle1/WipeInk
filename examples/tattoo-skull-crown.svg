@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+<defs>
+    <linearGradient id="sc_bone" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f7efe0"/>
+      <stop offset="70%" stop-color="#dfcfb3"/>
+      <stop offset="100%" stop-color="#a89474"/>
+    </linearGradient>
+    <linearGradient id="sc_gold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffe17d"/>
+      <stop offset="55%" stop-color="#d8972c"/>
+      <stop offset="100%" stop-color="#875413"/>
+    </linearGradient>
+  </defs>
+  <g fill="url(#sc_bone)" stroke="#14151a" stroke-width="8" stroke-linejoin="round">
+    <path d="M84 360 C62 344 48 368 68 386 C52 402 68 426 94 410 L418 228 C440 244 454 220 434 202 C450 186 434 162 408 178 Z"/>
+    <path d="M428 360 C450 344 464 368 444 386 C460 402 444 426 418 410 L94 228 C72 244 58 220 78 202 C62 186 78 162 104 178 Z"/>
+  </g>
+  <g stroke="#14151a" stroke-width="8" stroke-linejoin="round">
+    <path fill="url(#sc_bone)" d="M138 226 C138 144 374 144 374 226 L382 296 L350 326 L336 426 Q256 462 176 426 L162 326 L130 296 Z"/>
+    <path fill="#b7a485" stroke="none" d="M150 282 L194 316 L176 344 L144 304 Z M362 282 L318 316 L336 344 L368 304 Z"/>
+    <path fill="#14151a" d="M168 258 Q202 232 232 256 L226 306 Q192 318 168 296 Z"/>
+    <path fill="#14151a" d="M344 258 Q310 232 280 256 L286 306 Q320 318 344 296 Z"/>
+    <polygon fill="#14151a" points="256,296 276,342 256,334 236,342"/>
+    <path fill="#f7efe0" d="M196 372 H316 V416 Q256 436 196 416 Z"/>
+    <path fill="none" stroke="#14151a" stroke-width="6" d="M196 394 H316 M220 372 V420 M244 372 V424 M268 372 V424 M292 372 V420"/>
+  </g>
+  <g stroke="#14151a" stroke-width="8" stroke-linejoin="round">
+    <path fill="url(#sc_gold)" d="M142 184 L120 74 L196 130 L256 42 L316 130 L392 74 L370 184 Q256 164 142 184 Z"/>
+    <path fill="#c82933" d="M256 122 L274 146 L256 168 L238 146 Z"/>
+    <circle cx="184" cy="156" r="10" fill="#c82933"/>
+    <circle cx="328" cy="156" r="10" fill="#c82933"/>
+  </g>
+</svg>

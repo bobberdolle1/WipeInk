@@ -9,6 +9,7 @@ const MOVED: &str = "The calibrated window moved, resized, or changed DPI. Revie
 const STALE: &str = "Rust editor capture is too old. Check window responsiveness before resuming.";
 const WRONG_COLOR: &str = "Cannot confirm the selected color. Check for one selection frame on the requested swatch and recapture the palette if needed.";
 const WRONG_BRUSH: &str = "Cannot confirm hard brush #3. Check for one selection frame on slot #3 and recapture the brush row if needed.";
+const WRONG_SQUARE_BRUSH: &str = "Cannot confirm square brush #4. Check for one selection frame on slot #4 and recapture the brush row if needed.";
 
 const MAX_AGE: Duration = Duration::from_millis(250);
 const MAX_STROKES: usize = 16;
@@ -109,6 +110,12 @@ pub(super) fn capture_editor(config: &Config, selection: Selection) -> Result<Rg
     if config.orbit.is_some() && editor != EditorKind::TattooChair {
         return Err(MISSING.into());
     }
+    let square_brush = editor == EditorKind::SignEditor && config.use_square_brush;
+    let wrong_brush = if square_brush {
+        WRONG_SQUARE_BRUSH
+    } else {
+        WRONG_BRUSH
+    };
     let anchors = Anchors {
         geometry: config.geometry,
         editor,
@@ -116,10 +123,11 @@ pub(super) fn capture_editor(config: &Config, selection: Selection) -> Result<Rg
         slider: config.brush_slider.ok_or(MISSING)?,
         bucket: config.bucket_tool.filter(|_| config.bucket_prefill),
         hard_brush: if config.select_hard_brush || editor == EditorKind::SignEditor {
-            Some(config.hard_brush_tool.ok_or(WRONG_BRUSH)?)
+            Some(config.hard_brush_tool.ok_or(wrong_brush)?)
         } else {
             None
         },
+        square_brush,
     };
     let captured = Instant::now();
     let frame = anchors.validate(config.target.capture_client_with_geometry(), selection)?;
@@ -136,6 +144,7 @@ struct Anchors<'a> {
     slider: [Point; 2],
     bucket: Option<Point>,
     hard_brush: Option<Point>,
+    pub square_brush: bool,
 }
 
 impl Anchors<'_> {
@@ -197,8 +206,27 @@ impl Anchors<'_> {
         {
             return Err(MISSING.into());
         }
+        let square_brush = self.editor == EditorKind::SignEditor && self.square_brush;
+        let wrong_brush = if square_brush {
+            WRONG_SQUARE_BRUSH
+        } else {
+            WRONG_BRUSH
+        };
         if !tool_matches(self.hard_brush, layout.hard_brush_tool) {
-            return Err(WRONG_BRUSH.into());
+            return Err(wrong_brush.into());
+        }
+        if square_brush
+            && let (Some(third), Some(pitch), Some(expected_third)) =
+                (layout.hard_brush_tool, layout.brush_pitch, self.hard_brush)
+        {
+            let expected_slot4 = [expected_third[0] + pitch.round() as i32, expected_third[1]];
+            let observed_slot4 = vision::Point {
+                x: third.x as f32 + pitch,
+                y: third.y as f32,
+            };
+            if !aligned(expected_slot4, observed_slot4) {
+                return Err(WRONG_SQUARE_BRUSH.into());
+            }
         }
         self.check_selection(
             &frame,
@@ -214,12 +242,23 @@ impl Anchors<'_> {
         brush_row: Option<(vision::PixelPoint, f32)>,
         selection: Selection,
     ) -> Result<(), String> {
+        let square_brush = self.editor == EditorKind::SignEditor && self.square_brush;
+        let wrong_brush = if square_brush {
+            WRONG_SQUARE_BRUSH
+        } else {
+            WRONG_BRUSH
+        };
         if matches!(selection, Selection::Brush | Selection::Stroke(_))
             && (self.hard_brush.is_some() || self.editor == EditorKind::SignEditor)
         {
-            let (third, pitch) = brush_row.ok_or(WRONG_BRUSH)?;
-            if !indicator::hard_brush(frame, third, pitch) {
-                return Err(WRONG_BRUSH.into());
+            let (third, pitch) = brush_row.ok_or(wrong_brush)?;
+            let active = if square_brush {
+                indicator::square_brush(frame, third, pitch)
+            } else {
+                indicator::hard_brush(frame, third, pitch)
+            };
+            if !active {
+                return Err(wrong_brush.into());
             }
         }
         if let Selection::Stroke(swatch) | Selection::Bucket(swatch) = selection
@@ -361,6 +400,7 @@ mod tests {
             slider: [[-219, 129], [-81, 129]],
             bucket: None,
             hard_brush: Some([-196, 94]),
+            square_brush: false,
         };
         let row = Some((vision::PixelPoint::new(804, 74), 25.0));
         let stroke = Selection::Stroke(swatches[0]);
@@ -404,6 +444,37 @@ mod tests {
     }
 
     #[test]
+    fn sign_square_brush_requires_slot4_halo_and_rejects_slot3() {
+        let (geometry, mut frame, swatches) = synthetic_editor(16);
+        let anchors = Anchors {
+            geometry,
+            editor: EditorKind::SignEditor,
+            swatches: &swatches,
+            slider: [[-219, 129], [-81, 129]],
+            bucket: None,
+            hard_brush: Some([-196, 94]),
+            square_brush: true,
+        };
+        let row = Some((vision::PixelPoint::new(804, 74), 25.0));
+        let stroke = Selection::Stroke(swatches[0]);
+
+        let mut slot3_only = frame.clone();
+        green_halo(&mut slot3_only, [804, 74], 11);
+        assert_eq!(
+            anchors
+                .check_selection(&slot3_only, row, stroke)
+                .unwrap_err(),
+            WRONG_SQUARE_BRUSH
+        );
+
+        green_halo(&mut frame, [829, 74], 11);
+        anchors
+            .check_selection(&frame, row, Selection::Brush)
+            .unwrap();
+        anchors.check_selection(&frame, row, stroke).unwrap();
+    }
+
+    #[test]
     fn stale_capture_after_a_tool_change_cannot_authorize_the_first_stroke() {
         let mut job = execution();
         let mut watchdog = Watchdog::default();
@@ -428,6 +499,7 @@ mod tests {
             slider: [[-219, 129], [-81, 129]],
             bucket: None,
             hard_brush: None,
+            square_brush: false,
         };
         assert_eq!(
             anchors
@@ -482,6 +554,7 @@ mod tests {
             slider: [[-219, 129], [-81, 129]],
             bucket: None,
             hard_brush: None,
+            square_brush: false,
         };
         let mut watchdog = Watchdog::default();
         let mut job = execution();
@@ -553,6 +626,7 @@ mod tests {
             slider: [[-219, 129], [-81, 129]],
             bucket: None,
             hard_brush: None,
+            square_brush: false,
         };
         let mut job = execution();
         let mut watchdog = Watchdog::default();
@@ -666,6 +740,7 @@ mod tests {
             ],
             bucket: None,
             hard_brush: Some([hb.x as i32, hb.y as i32]),
+            square_brush: false,
         };
         anchors
             .validate(Ok((geometry, sign)), Selection::Stroke(sign_swatches[0]))

@@ -8,16 +8,18 @@ Design tattoos, signs, murals and clan lettering on Windows x64. The RU/EN edito
 
 [Downloads / Скачать](#downloads) · [English](#english) · [Русский](#русский) · [Guide / Руководство](docs/USAGE.md) · [Changelog](CHANGELOG.md) · [Build](#build-from-source)
 
+**0.5.0**: [Library / Библиотека](assets/library-050.png) · [Camo Studio](assets/camo-studio-050.png) · [Symmetry / Симметрия](assets/symmetry-050.png) · [Sign / Табличка](assets/sign-050.png) · [Tattoo / Тату](assets/tattoo-050.png)
 **0.4.2**: [Home / Главная](assets/home-042.png) · [Library / Библиотека](assets/library-042.png) · [Editor / Редактор](assets/editor-042.png) · [Demo / Видео (48 с)](https://github.com/bobberdolle1/WipeInk/releases/download/v0.4.2/WipeInk-0.4.2-demo.mp4)
 
-![WipeInk 0.4.2: choose a design and edit it locally / выбор дизайна и работа в редакторе](assets/studio-042.gif)
+![WipeInk 0.5.0: Camo Studio live pattern generator / генератор камуфляжа Camo Studio](assets/camo-studio-050.png)
 
 ## Downloads
 
 | Windows x64 | Features / Возможности |
 | --- | --- |
-| **[v0.4.2: Latest / Стабильная](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.4.2)** | Design library, canvas editing, automatic brush setup and camera controls. / Библиотека эскизов, редактирование на холсте, автоматическая настройка кисти и управление камерой. |
-| [v0.4.1: Previous / Предыдущая](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.4.1) | Checked recovery, layer selection and editable packs. / Проверка чекпоинтов, выбор слоёв и редактируемые пакеты. |
+| **[v0.5.0: Latest / Стабильная](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.5.0)** | Camo Studio, 55 presets, Sleeves & Tattoo Kits, Mirror Symmetry, Square Brush #4, adaptive Line Tool (`Shift+LMB`), and linear `Core/Skin` tattoo model. / Студия камуфляжа, 55 пресетов, рукава и комплекты, зеркальная симметрия, квадратная кисть №4, адаптивный Line Tool (`Shift+ЛКМ`) и линейный шейдер `Core/Skin`. |
+| [v0.4.2: Previous / Предыдущая](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.4.2) | Design library, canvas editing, automatic brush setup and camera controls. / Библиотека эскизов, редактирование на холсте, автоматическая настройка кисти и управление камерой. |
+| [v0.4.1](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.4.1) | Checked recovery, layer selection and editable packs. / Проверка чекпоинтов, выбор слоёв и редактируемые пакеты. |
 
 [All releases / Все версии](https://github.com/bobberdolle1/WipeInk/releases)
 
@@ -65,7 +67,7 @@ Windows x64. The workspace declares Rust 1.95 as its minimum; Windows CI and pac
 cargo +1.98.0-x86_64-pc-windows-msvc build --locked --release -p wipeink-app --bin WipeInk
 ```
 
-The v0.4.2 download uses MinGW-w64 and `rust-lld` instead of MSVC. To build this target, put MinGW-w64 on `PATH` and use a separate PowerShell session:
+The v0.5.0 download uses MinGW-w64 and `rust-lld` instead of MSVC. To build this target, put MinGW-w64 on `PATH` and use a separate PowerShell session:
 
 ```powershell
 $env:RUSTFLAGS = "-C linker=$env:USERPROFILE\.rustup\toolchains\stable-x86_64-pc-windows-gnu\lib\rustlib\x86_64-pc-windows-gnu\bin\rust-lld.exe -C linker-flavor=ld.lld"

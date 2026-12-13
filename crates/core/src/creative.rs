@@ -1,9 +1,10 @@
-//! Creative generators for WipeInk: Mural tile splitting and RGBA text/clan-tag rendering.
+//! Creative generators for WipeInk: Mural tile splitting, RGBA text/clan-tag rendering, and seamless camo.
 
+use std::f32::consts::TAU;
 use std::fmt::Write as _;
 use std::sync::{Arc, LazyLock};
 
-use image::{RgbaImage, imageops};
+use image::{Rgba, RgbaImage, imageops};
 use resvg::{tiny_skia, usvg};
 use serde::{Deserialize, Serialize};
 
@@ -325,6 +326,365 @@ fn xml_escape(input: &str) -> String {
     escaped
 }
 
+/// Procedural camouflage pattern styles supported by [`generate_camo`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CamoPattern {
+    #[default]
+    Woodland,
+    DigitalEmr,
+    MultiCam,
+    Splinter,
+    TigerStripe,
+    HexTech,
+}
+
+impl CamoPattern {
+    pub const ALL: [Self; 6] = [
+        Self::Woodland,
+        Self::DigitalEmr,
+        Self::MultiCam,
+        Self::Splinter,
+        Self::TigerStripe,
+        Self::HexTech,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Woodland => "Woodland",
+            Self::DigitalEmr => "Digital EMR",
+            Self::MultiCam => "MultiCam",
+            Self::Splinter => "Splinter",
+            Self::TigerStripe => "Tiger Stripe",
+            Self::HexTech => "Hex Tech",
+        }
+    }
+}
+
+/// Biome preset palettes for [`CamoSpec`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CamoBiome {
+    #[default]
+    Forest,
+    Snow,
+    Desert,
+    Night,
+    Swamp,
+    RustMetal,
+    Custom,
+}
+
+impl CamoBiome {
+    pub const ALL: [Self; 7] = [
+        Self::Forest,
+        Self::Snow,
+        Self::Desert,
+        Self::Night,
+        Self::Swamp,
+        Self::RustMetal,
+        Self::Custom,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Forest => "Forest",
+            Self::Snow => "Snow",
+            Self::Desert => "Desert",
+            Self::Night => "Night",
+            Self::Swamp => "Swamp",
+            Self::RustMetal => "Rust Metal",
+            Self::Custom => "Custom",
+        }
+    }
+
+    /// Returns 4 sRGB colors tuned to realistic Rust Tattoo/Sign palette hues.
+    pub fn default_colors(self) -> [[u8; 3]; 4] {
+        match self {
+            Self::Forest => [[28, 34, 24], [48, 76, 40], [88, 114, 58], [156, 146, 108]],
+            Self::Snow => [
+                [52, 60, 72],
+                [116, 128, 140],
+                [182, 194, 206],
+                [234, 238, 242],
+            ],
+            Self::Desert => [
+                [74, 52, 36],
+                [136, 98, 66],
+                [192, 158, 112],
+                [228, 204, 166],
+            ],
+            Self::Night => [[16, 18, 24], [36, 42, 56], [64, 76, 98], [108, 122, 144]],
+            Self::Swamp => [[34, 32, 22], [62, 72, 38], [94, 104, 54], [142, 134, 88]],
+            Self::RustMetal => [[36, 30, 28], [118, 46, 28], [174, 82, 38], [134, 136, 140]],
+            Self::Custom => [[24, 24, 28], [76, 78, 84], [142, 144, 150], [214, 212, 206]],
+        }
+    }
+}
+
+/// Parameters for generating a deterministic, seamless tileable camouflage image.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CamoSpec {
+    pub pattern: CamoPattern,
+    pub biome: CamoBiome,
+    pub colors: [[u8; 3]; 4],
+    pub scale: f32,
+    pub seed: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Default for CamoSpec {
+    fn default() -> Self {
+        let biome = CamoBiome::default();
+        Self {
+            pattern: CamoPattern::default(),
+            biome,
+            colors: biome.default_colors(),
+            scale: 1.0,
+            seed: 1,
+            width: 512,
+            height: 512,
+        }
+    }
+}
+
+/// Generates a deterministic, seamless tileable, 100% opaque `RgbaImage` from [`CamoSpec`].
+pub fn generate_camo(spec: &CamoSpec) -> RgbaImage {
+    let width = spec.width.min(MAX_PROCESS_SIDE);
+    let height = spec.height.min(MAX_PROCESS_SIDE);
+    if width == 0 || height == 0 {
+        return RgbaImage::new(0, 0);
+    }
+    let scale = if spec.scale.is_finite() {
+        spec.scale.clamp(0.25, 8.0)
+    } else {
+        1.0
+    };
+    let aspect = height as f32 / width as f32;
+    let base_x = (4.0 * scale).round().max(2.0) as i32;
+    let base_y = (4.0 * scale * aspect).round().max(2.0) as i32;
+
+    RgbaImage::from_fn(width, height, |x, y| {
+        let u = x as f32 / width as f32;
+        let v = y as f32 / height as f32;
+        let idx = match spec.pattern {
+            CamoPattern::Woodland => camo_woodland(u, v, base_x, base_y, spec.seed),
+            CamoPattern::DigitalEmr => camo_digital_emr(u, v, base_x, base_y, spec.seed),
+            CamoPattern::MultiCam => camo_multicam(u, v, base_x, base_y, spec.seed),
+            CamoPattern::Splinter => camo_splinter(u, v, base_x, base_y, spec.seed),
+            CamoPattern::TigerStripe => camo_tiger_stripe(u, v, base_x, base_y, spec.seed),
+            CamoPattern::HexTech => camo_hex_tech(u, v, base_x, base_y, spec.seed),
+        };
+        let [r, g, b] = spec.colors[idx.min(3)];
+        Rgba([r, g, b, 255])
+    })
+}
+
+fn hash_u32(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7FEB_352D);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846C_A68B);
+    x ^= x >> 16;
+    x
+}
+
+fn hash_2d(ix: i32, iy: i32, seed: u32) -> u32 {
+    let x = (ix as u32).wrapping_mul(0x9E37_79B1);
+    let y = (iy as u32).wrapping_mul(0x85EB_CA77);
+    hash_u32(x ^ y ^ seed.wrapping_mul(0xC2B2_AE3D))
+}
+
+fn hash_unit(ix: i32, iy: i32, seed: u32) -> f32 {
+    (hash_2d(ix, iy, seed) >> 8) as f32 * (1.0 / 16_777_216.0)
+}
+
+fn periodic_value_noise(u: f32, v: f32, px: i32, py: i32, seed: u32) -> f32 {
+    let fx = u.rem_euclid(1.0) * px as f32;
+    let fy = v.rem_euclid(1.0) * py as f32;
+    let x0 = fx.floor() as i32;
+    let y0 = fy.floor() as i32;
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    let sx = tx * tx * (3.0 - 2.0 * tx);
+    let sy = ty * ty * (3.0 - 2.0 * ty);
+
+    let ix0 = x0.rem_euclid(px);
+    let ix1 = (ix0 + 1) % px;
+    let iy0 = y0.rem_euclid(py);
+    let iy1 = (iy0 + 1) % py;
+
+    let v00 = hash_unit(ix0, iy0, seed);
+    let v10 = hash_unit(ix1, iy0, seed);
+    let v01 = hash_unit(ix0, iy1, seed);
+    let v11 = hash_unit(ix1, iy1, seed);
+
+    let nx0 = v00 + (v10 - v00) * sx;
+    let nx1 = v01 + (v11 - v01) * sx;
+    nx0 + (nx1 - nx0) * sy
+}
+
+fn periodic_fbm(u: f32, v: f32, px: i32, py: i32, octaves: u32, seed: u32) -> f32 {
+    let mut sum = 0.0_f32;
+    let mut amp = 1.0_f32;
+    let mut norm = 0.0_f32;
+    for octave in 0..octaves {
+        let factor = 1_i32 << octave;
+        sum += amp
+            * periodic_value_noise(
+                u,
+                v,
+                px * factor,
+                py * factor,
+                seed.wrapping_add(octave.wrapping_mul(0x9E37_79B9)),
+            );
+        norm += amp;
+        amp *= 0.5;
+    }
+    sum / norm
+}
+
+fn quantize_band(val: f32, t0: f32, t1: f32, t2: f32) -> usize {
+    if val < t0 {
+        0
+    } else if val < t1 {
+        1
+    } else if val < t2 {
+        2
+    } else {
+        3
+    }
+}
+
+fn camo_woodland(u: f32, v: f32, px: i32, py: i32, seed: u32) -> usize {
+    let wx = (periodic_fbm(u, v, px, py, 3, seed ^ 0x1111_2222) - 0.5) * 0.22;
+    let wy = (periodic_fbm(u, v, px, py, 3, seed ^ 0x3333_4444) - 0.5) * 0.22;
+    let raw = periodic_fbm(u + wx, v + wy, px, py, 3, seed ^ 0x5555_6666);
+    let val = ((raw - 0.5) * 2.4 + 0.5).clamp(0.0, 1.0);
+    quantize_band(val, 0.28, 0.50, 0.72)
+}
+
+fn camo_digital_emr(u: f32, v: f32, px: i32, py: i32, seed: u32) -> usize {
+    let gx = (px * 6).max(16);
+    let gy = (py * 6).max(16);
+    let cx = ((u * gx as f32).floor() as i32).rem_euclid(gx);
+    let cy = ((v * gy as f32).floor() as i32).rem_euclid(gy);
+    let qu = cx as f32 / gx as f32;
+    let qv = cy as f32 / gy as f32;
+    let macro_val = (periodic_fbm(qu, qv, px, py, 3, seed ^ 0x2468_1357) - 0.5) * 2.2 + 0.5;
+    let micro = (hash_unit(cx, cy, seed ^ 0x1357_2468) - 0.5) * 0.30;
+    let val = (macro_val + micro).clamp(0.0, 1.0);
+    quantize_band(val, 0.27, 0.50, 0.73)
+}
+
+fn camo_multicam(u: f32, v: f32, px: i32, py: i32, seed: u32) -> usize {
+    let wx = (periodic_fbm(u, v, px, py, 2, seed ^ 0x1020_3040) - 0.5) * 0.14;
+    let wy = (periodic_fbm(u, v, px, py, 2, seed ^ 0x4030_2010) - 0.5) * 0.14;
+    let base = ((periodic_fbm(u + wx, v + wy, px, py, 3, seed ^ 0x6677_8899) - 0.5) * 2.4 + 0.5)
+        .clamp(0.0, 1.0);
+    let dark_spot = periodic_value_noise(u, v, px * 4, py * 4, seed ^ 0x7777_1111);
+    if dark_spot > 0.74 {
+        return 0;
+    }
+    let light_spot = periodic_value_noise(u + 0.17, v + 0.31, px * 4, py * 4, seed ^ 0x8888_2222);
+    if light_spot > 0.75 {
+        return 3;
+    }
+    quantize_band(base, 0.24, 0.52, 0.76)
+}
+
+fn camo_splinter(u: f32, v: f32, px: i32, py: i32, seed: u32) -> usize {
+    let nx = px.max(3);
+    let ny = py.max(3);
+    let fx = u.rem_euclid(1.0) * nx as f32;
+    let fy = v.rem_euclid(1.0) * ny as f32;
+    let bx = fx.floor() as i32;
+    let by = fy.floor() as i32;
+
+    let mut best_dist = f32::INFINITY;
+    let mut best_cell = (0_i32, 0_i32);
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let cx = bx + dx;
+            let cy = by + dy;
+            let wx = cx.rem_euclid(nx);
+            let wy = cy.rem_euclid(ny);
+            let jx = 0.15 + 0.70 * hash_unit(wx, wy, seed ^ 0x9191_0001);
+            let jy = 0.15 + 0.70 * hash_unit(wx, wy, seed ^ 0x9191_0002);
+            let px_c = cx as f32 + jx;
+            let py_c = cy as f32 + jy;
+            // Rotated L1/Chebyshev blend creates crisp straight-edged angular shards.
+            let rx = fx - px_c;
+            let ry = fy - py_c;
+            let dist = (rx * 0.866 + ry * 0.5).abs() + (ry * 0.866 - rx * 0.5).abs();
+            if dist < best_dist {
+                best_dist = dist;
+                best_cell = (wx, wy);
+            }
+        }
+    }
+    (hash_2d(best_cell.0, best_cell.1, seed ^ 0x9999_AAAA) % 4) as usize
+}
+
+fn camo_tiger_stripe(u: f32, v: f32, px: i32, py: i32, seed: u32) -> usize {
+    let sx = (px / 2).max(2);
+    let sy = (py * 2).max(4);
+    let warp = (periodic_fbm(u, v, sx * 2, sy, 3, seed ^ 0xAAAA_1111) - 0.5) * 0.50;
+    let wave = (TAU * (v * sy as f32 + u * 2.0 + warp * 3.5)).sin() * 0.28;
+    let base = (periodic_fbm(u, v, sx, sy, 2, seed ^ 0xBBBB_2222) - 0.5) * 2.0 + 0.5;
+    let val = (base + wave).clamp(0.0, 1.0);
+    quantize_band(val, 0.28, 0.52, 0.75)
+}
+
+fn camo_hex_tech(u: f32, v: f32, px: i32, py: i32, seed: u32) -> usize {
+    let cols = (px * 2).max(4);
+    // Even row count guarantees row 0 and row `rows` share the half-cell parity across the seam.
+    let rows = ((py * 2).max(4) + 1) & !1;
+    let fx = u.rem_euclid(1.0) * cols as f32;
+    let fy = v.rem_euclid(1.0) * rows as f32;
+    let bx = fx.floor() as i32;
+    let by = fy.floor() as i32;
+
+    let mut d1 = f32::INFINITY;
+    let mut d2 = f32::INFINITY;
+    let mut best_cell = (0_i32, 0_i32);
+    for dy in -2..=2 {
+        for dx in -2..=2 {
+            let cx = bx + dx;
+            let cy = by + dy;
+            let parity = if cy.rem_euclid(2) != 0 { 0.5 } else { 0.0 };
+            let px_c = cx as f32 + parity;
+            let py_c = cy as f32;
+            let hx = fx - px_c;
+            let hy = (fy - py_c) * 0.866_025_4;
+            let dist = hx.hypot(hy);
+            if dist < d1 {
+                d2 = d1;
+                d1 = dist;
+                best_cell = (cx.rem_euclid(cols), cy.rem_euclid(rows));
+            } else if dist < d2 {
+                d2 = dist;
+            }
+        }
+    }
+    if d2 - d1 < 0.09 {
+        return 0;
+    }
+    let cell_u = best_cell.0 as f32 / cols as f32;
+    let cell_v = best_cell.1 as f32 / rows as f32;
+    let macro_val = periodic_fbm(
+        cell_u,
+        cell_v,
+        (cols / 2).max(2),
+        (rows / 2).max(2),
+        2,
+        seed ^ 0xCCCC_3333,
+    );
+    let jitter = (hash_unit(best_cell.0, best_cell.1, seed ^ 0xDDDD_4444) - 0.5) * 0.35;
+    let val = ((macro_val - 0.5) * 2.2 + 0.5 + jitter).clamp(0.0, 1.0);
+    1 + quantize_band(val, 0.33, 0.67, 2.0).min(2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,5 +747,106 @@ mod tests {
 
         let empty = render_text_art(&TextRenderSpec::default()).unwrap();
         assert_eq!(empty.dimensions(), (0, 0));
+    }
+
+    #[test]
+    fn camo_generator_is_deterministic_opaque_seed_sensitive_and_multi_color() {
+        use std::collections::HashSet;
+
+        for pattern in CamoPattern::ALL {
+            let spec = CamoSpec {
+                pattern,
+                biome: CamoBiome::Forest,
+                colors: CamoBiome::Forest.default_colors(),
+                scale: 1.0,
+                seed: 42,
+                width: 96,
+                height: 96,
+            };
+            let first = generate_camo(&spec);
+            let second = generate_camo(&spec);
+            assert_eq!(first.dimensions(), (96, 96));
+            assert_eq!(first, second, "{pattern:?} must be deterministic");
+            assert!(
+                first.pixels().all(|p| p[3] == 255),
+                "{pattern:?} must be 100% opaque"
+            );
+
+            let distinct: HashSet<[u8; 3]> = first.pixels().map(|p| [p[0], p[1], p[2]]).collect();
+            assert!(
+                distinct.len() >= 3,
+                "{pattern:?} expected >= 3 palette colors, got {}",
+                distinct.len()
+            );
+            assert!(distinct.iter().all(|c| spec.colors.contains(c)));
+
+            let reseeded = generate_camo(&CamoSpec { seed: 99, ..spec });
+            assert_ne!(first, reseeded, "{pattern:?} should respond to seed");
+        }
+    }
+
+    #[test]
+    fn camo_generator_tiles_seamlessly_across_boundaries() {
+        for px in [3, 4, 8] {
+            for py in [3, 4, 8] {
+                for step in 0..16 {
+                    let t = step as f32 / 16.0;
+                    assert!(
+                        (periodic_fbm(0.0, t, px, py, 3, 7) - periodic_fbm(1.0, t, px, py, 3, 7))
+                            .abs()
+                            < 1e-6
+                    );
+                    assert!(
+                        (periodic_fbm(t, 0.0, px, py, 3, 7) - periodic_fbm(t, 1.0, px, py, 3, 7))
+                            .abs()
+                            < 1e-6
+                    );
+                }
+            }
+        }
+
+        for pattern in CamoPattern::ALL {
+            let spec = CamoSpec {
+                pattern,
+                biome: CamoBiome::RustMetal,
+                colors: CamoBiome::RustMetal.default_colors(),
+                scale: 1.0,
+                seed: 7,
+                width: 128,
+                height: 128,
+            };
+            let tile = generate_camo(&spec);
+            let h_seam_diffs = (0..128)
+                .filter(|&y| tile.get_pixel(0, y) != tile.get_pixel(127, y))
+                .count();
+            let v_seam_diffs = (0..128)
+                .filter(|&x| tile.get_pixel(x, 0) != tile.get_pixel(x, 127))
+                .count();
+            // Seam diffs must stay comparable to interior transitions (no full-edge hard cut).
+            let max_interior_h = (0..127)
+                .map(|x| {
+                    (0..128)
+                        .filter(|&y| tile.get_pixel(x, y) != tile.get_pixel(x + 1, y))
+                        .count()
+                })
+                .max()
+                .unwrap_or(0);
+            let max_interior_v = (0..127)
+                .map(|y| {
+                    (0..128)
+                        .filter(|&x| tile.get_pixel(x, y) != tile.get_pixel(x, y + 1))
+                        .count()
+                })
+                .max()
+                .unwrap_or(0);
+            assert!(
+                h_seam_diffs <= max_interior_h + 12 && h_seam_diffs < 100,
+                "{pattern:?} horizontal seam discontinuity too high: {h_seam_diffs}/128 (max interior {max_interior_h})"
+            );
+            assert!(
+                v_seam_diffs <= max_interior_v + 12 && v_seam_diffs < 100,
+                "{pattern:?} vertical seam discontinuity too high: {v_seam_diffs}/128 (max interior {max_interior_v})"
+            );
+        }
     }
 }

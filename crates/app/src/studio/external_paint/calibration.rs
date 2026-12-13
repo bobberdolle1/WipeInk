@@ -1,11 +1,12 @@
 use super::*;
 use crate::external_win::SpeedProfile;
 
-pub(super) const SIGN_OPACITY_DEFAULT: u8 = 212;
+pub(super) const SIGN_OPACITY_DEFAULT: u8 = 255;
 pub(super) const TATTOO_OPACITY_DEFAULT: u8 = 153;
 pub(super) const TATTOO_SKIN_TINT: u8 = 166;
 const PROBE_RATIO_LOW: f32 = 0.05;
 const PROBE_RATIO_HIGH: f32 = 0.45;
+const TATTOO_PROBE_RATIO_HIGH: f32 = 0.95;
 
 pub(super) struct ProbeOutcome {
     pub(super) editor: EditorKind,
@@ -14,6 +15,7 @@ pub(super) struct ProbeOutcome {
     pub(super) slider_min_px: f32,
     pub(super) brush_min_px: u32,
     pub(super) brush_max_px: u32,
+    pub(super) deadzone_ratio: f32,
     pub(super) opacity: u8,
     pub(super) fixed_brush: bool,
     pub(super) undo_clean: bool,
@@ -24,6 +26,7 @@ pub(super) struct ProbeMeasurement {
     pub(super) slider_min_px: f32,
     pub(super) small: u32,
     pub(super) large: u32,
+    pub(super) deadzone_ratio: f32,
     pub(super) opacity: u8,
     pub(super) fixed_brush: bool,
 }
@@ -33,8 +36,8 @@ impl CalibrationProfile {
         let scale = (height.max(432) as f32 / 1080.0).clamp(0.4, 4.0);
         match editor {
             EditorKind::SignEditor => {
-                // Real Rust 1920x1080 Hard Brush #3: RAZMER = 1.0 + 99.0 * r,
-                // solid core ~ RAZMER px, effective opacity on wood ~ 0.83 (212/255).
+                // Real Rust 1920x1080 Sign Editor: RAZMER = 1.0 + 99.0 * r,
+                // pure opaque Sign albedo (opacity = 255).
                 let slider_min = (1.0 * scale).max(1.0);
                 let min_px = (3.0 * scale).round().clamp(2.0, 64.0) as u32;
                 let max_px = (100.0 * scale).round().clamp(min_px as f32, 512.0) as u32;
@@ -161,6 +164,26 @@ impl CalibrationProfile {
         preferred.min((self.brush_max_px * 2 / 3).max(fine)).max(1)
     }
 
+    pub(super) fn grid_pitch_for_canvas(
+        &self,
+        height: u32,
+        orbit: bool,
+        canvas: Option<Canvas>,
+    ) -> u32 {
+        let mut pitch = self.grid_pitch(height, orbit);
+        if self.editor_kind == Some(EditorKind::SignEditor)
+            && let Some((tex_w, tex_h)) = self.native_canvas_preset.tex_size()
+            && let Some(canvas) = canvas
+        {
+            let canvas_w =
+                (i64::from(canvas.last[0]) - i64::from(canvas.first[0]) + 1).max(1) as u32;
+            let canvas_h =
+                (i64::from(canvas.last[1]) - i64::from(canvas.first[1]) + 1).max(1) as u32;
+            pitch = pitch.max(canvas_w / tex_w).max(canvas_h / tex_h);
+        }
+        pitch
+    }
+
     pub(super) fn accepts_pitch(&self, pitch: u32) -> bool {
         if pitch == 0 {
             return false;
@@ -183,12 +206,23 @@ impl ExternalPaint {
                 "Auto-probing brush…",
             ));
         }
-        if self.detected_editor == Some(EditorKind::SignEditor) && self.hard_brush_tool.is_none() {
-            return Some(tr(
-                lang,
-                "Твёрдая кисть №3 не найдена. Откройте панель кистей и обновите захват.",
-                "Hard brush #3 not found. Show the brushes and recapture.",
-            ));
+        if self.detected_editor == Some(EditorKind::SignEditor)
+            && (self.hard_brush_tool.is_none()
+                || (self.profile.prefer_square_brush && self.brush_pitch.is_none()))
+        {
+            return Some(if self.profile.prefer_square_brush {
+                tr(
+                    lang,
+                    "Ряд кистей (№3/№4) не найден. Откройте панель кистей и обновите захват.",
+                    "Brush row (#3/#4) not found. Show the brushes and recapture.",
+                )
+            } else {
+                tr(
+                    lang,
+                    "Твёрдая кисть №3 не найдена. Откройте панель кистей и обновите захват.",
+                    "Hard brush #3 not found. Show the brushes and recapture.",
+                )
+            });
         }
         if self.detected_editor.is_some()
             && self.profile.slider_track.is_some()
@@ -268,6 +302,7 @@ impl ExternalPaint {
         self.profile.slider_min_px = outcome.slider_min_px;
         self.profile.brush_min_px = outcome.brush_min_px;
         self.profile.brush_max_px = outcome.brush_max_px;
+        self.profile.brush_deadzone_ratio = outcome.deadzone_ratio;
         self.profile.opacity = outcome.opacity;
         self.profile.record_editor_calibration(
             outcome.editor,
@@ -427,6 +462,8 @@ impl ExternalPaint {
             .flatten();
         let fallback_undo = self.undo_tool;
         let fallback_hard_brush = self.hard_brush_tool;
+        let fallback_brush_pitch = self.brush_pitch;
+        let prefer_square_brush = self.profile.prefer_square_brush;
         let stop = Arc::clone(&self.stop);
         stop.store(false, Ordering::Release);
         let restore_hwnd = if then_start {
@@ -459,6 +496,8 @@ impl ExternalPaint {
                         &swatches,
                         slider_track,
                         fallback_hard_brush,
+                        fallback_brush_pitch,
+                        prefer_square_brush,
                         fallback_undo,
                         &stop,
                         restore_hwnd,
@@ -562,6 +601,82 @@ impl ExternalPaint {
                     p.record_editor_calibration(editor, geom.size, geom.dpi, false);
                     *save = true;
                 }
+                if ui
+                    .checkbox(
+                        &mut p.use_line_tool,
+                        tr(lang, "Линии Shift+ЛКМ", "Line Tool (Shift+LMB)"),
+                    )
+                    .on_hover_text(tr(
+                        lang,
+                        "Рисовать прямые линии через Shift+ЛКМ вместо пошагового перетаскивания.",
+                        "Draw straight spans using Shift+LMB instead of stepped cursor drags.",
+                    ))
+                    .changed()
+                {
+                    *save = true;
+                }
+                if editor == EditorKind::SignEditor
+                    && ui
+                        .checkbox(
+                            &mut p.prefer_square_brush,
+                            tr(
+                                lang,
+                                "Квадратная кисть №4 (таблички)",
+                                "Square brush #4 (Signs)",
+                            ),
+                        )
+                        .on_hover_text(tr(
+                            lang,
+                            "Использовать квадратную кисть №4 вместо круглой №3 на табличках и картинах.",
+                            "Use square brush #4 instead of circular brush #3 on Signs and paintings.",
+                        ))
+                        .changed()
+                {
+                    *save = true;
+                }
+                if ui
+                    .checkbox(
+                        &mut p.ordered_dither,
+                        tr(
+                            lang,
+                            "Упорядоченный дизеринг 2x2",
+                            "Ordered 2x2 dither (compact PNG)",
+                        ),
+                    )
+                    .on_hover_text(tr(
+                        lang,
+                        "Матрица Байера 2x2 даёт повторяющийся узор, который сильно уменьшает размер PNG при сохранении.",
+                        "Bayer 2x2 ordered dithering produces repeating patterns that compress much smaller in Rust PNG saves.",
+                    ))
+                    .changed()
+                {
+                    *save = true;
+                }
+                if editor == EditorKind::SignEditor {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(tr(
+                            lang,
+                            "Пресет текстуры холста:",
+                            "Native canvas preset:",
+                        ));
+                        egui::ComboBox::from_id_salt("native-canvas-preset")
+                            .selected_text(p.native_canvas_preset.label(lang))
+                            .show_ui(ui, |ui| {
+                                for preset in NativeCanvasPreset::ALL {
+                                    if ui
+                                        .selectable_value(
+                                            &mut p.native_canvas_preset,
+                                            preset,
+                                            preset.label(lang),
+                                        )
+                                        .changed()
+                                    {
+                                        *save = true;
+                                    }
+                                }
+                            });
+                    });
+                }
                 let mut trigger_reprobe = false;
                 ui.horizontal_wrapped(|ui| {
                     if ui
@@ -597,6 +712,8 @@ fn run_auto_probe_worker(
     swatches: &[SavedSwatch],
     slider_track: [Point; 2],
     fallback_hard_brush: Option<PixelPoint>,
+    fallback_brush_pitch: Option<f32>,
+    prefer_square_brush: bool,
     fallback_undo: Option<PixelPoint>,
     stop: &AtomicBool,
     restore_hwnd: Option<isize>,
@@ -641,8 +758,20 @@ fn run_auto_probe_worker(
                         "Hard brush #3 not found.",
                     )
                 })?;
-            let hb_screen = [geom.origin[0] + hb.x as i32, geom.origin[1] + hb.y as i32];
-            target.click_ui(geom, hb_screen, stop)?;
+            let target_x = if prefer_square_brush {
+                let pitch = layout.brush_pitch.or(fallback_brush_pitch).ok_or_else(|| {
+                    tr(
+                        lang,
+                        "Шаг ряда кистей для квадратной кисти №4 не найден.",
+                        "Brush row pitch not found for square brush #4.",
+                    )
+                })?;
+                hb.x as i32 + pitch.round() as i32
+            } else {
+                hb.x as i32
+            };
+            let brush_screen = [geom.origin[0] + target_x, geom.origin[1] + hb.y as i32];
+            target.click_ui(geom, brush_screen, stop)?;
             thread::sleep(Duration::from_millis(60));
         }
 
@@ -679,12 +808,18 @@ fn run_auto_probe_worker(
             geom.origin[1] + pt2_local[1] as i32,
         ];
 
+        let ratio_high = if editor == EditorKind::TattooChair {
+            TATTOO_PROBE_RATIO_HIGH
+        } else {
+            PROBE_RATIO_HIGH
+        };
+
         // Tap dot 1 at low slider ratio, then dot 2 at high slider ratio.
         target.set_slider_ratio(geom, slider_track, PROBE_RATIO_LOW, true, profile, stop)?;
         target.click_with_profile(geom, pt1_screen, profile, stop)?;
         thread::sleep(Duration::from_millis(50));
 
-        target.set_slider_ratio(geom, slider_track, PROBE_RATIO_HIGH, true, profile, stop)?;
+        target.set_slider_ratio(geom, slider_track, ratio_high, true, profile, stop)?;
         target.click_with_profile(geom, pt2_screen, profile, stop)?;
         thread::sleep(Duration::from_millis(50));
 
@@ -701,7 +836,7 @@ fn run_auto_probe_worker(
             pt1_local,
             pt2_local,
             PROBE_RATIO_LOW,
-            PROBE_RATIO_HIGH,
+            ratio_high,
         );
 
         // Undo both marks via top-bar undo_tool even if measurement needed fallback,
@@ -745,7 +880,12 @@ fn run_auto_probe_worker(
             slider_min_px: reading.slider_min_px,
             brush_min_px: reading.small,
             brush_max_px: reading.large,
-            opacity: reading.opacity,
+            deadzone_ratio: reading.deadzone_ratio,
+            opacity: if editor == EditorKind::SignEditor {
+                SIGN_OPACITY_DEFAULT
+            } else {
+                reading.opacity
+            },
             fixed_brush: reading.fixed_brush,
             undo_clean,
         })
@@ -898,6 +1038,7 @@ pub(super) fn measure_probe_marks(
             slider_min_px: fixed as f32,
             small: fixed,
             large: fixed,
+            deadzone_ratio: 0.0,
             opacity,
             fixed_brush: true,
         });
@@ -907,7 +1048,13 @@ pub(super) fn measure_probe_marks(
     }
     let span_r = (r2 - r1).max(0.1);
     let slope = (d2 as f32 - d1 as f32) / span_r;
-    let d0 = (d1 as f32 - slope * r1).clamp(1.0, 64.0);
+    let raw_d0 = d1 as f32 - slope * r1;
+    let d0 = raw_d0.clamp(1.0, 64.0);
+    let deadzone_ratio = if raw_d0 < 1.0 && slope > f32::EPSILON {
+        (r1 - (d1 as f32 - 1.0) / slope).clamp(0.0, 0.95)
+    } else {
+        0.0
+    };
     let d100 = (d1 as f32 + slope * (1.0 - r1))
         .round()
         .clamp(d2 as f32, 512.0) as u32;
@@ -920,6 +1067,7 @@ pub(super) fn measure_probe_marks(
         slider_min_px: d0,
         small: min_paint,
         large: d100,
+        deadzone_ratio,
         opacity: op2,
         fixed_brush: false,
     })

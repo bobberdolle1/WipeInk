@@ -910,6 +910,53 @@ impl DesktopTarget {
         release_mouse_hold(draw, button)
     }
 
+    /// Draws a straight segment in Rust using Shift+LMB (Line Tool) with LeftShift (0x2a).
+    pub fn line_tool_stroke(
+        &self,
+        geometry: Geometry,
+        from: Point,
+        to: Point,
+        profile: SpeedProfile,
+        stop: &AtomicBool,
+    ) -> Result<(), String> {
+        if from == to {
+            return self.click_with_profile(geometry, from, profile, stop);
+        }
+        let _dpi = DpiScope::physical()?;
+        let pacing = Pacing {
+            root: self.0.root.hwnd(),
+            stop,
+        };
+        self.check_ready(geometry, false)?;
+        if !geometry.contains(from) || !geometry.contains(to) {
+            return Err("Stroke endpoint is outside the calibrated client area.".into());
+        }
+        let desktop = VirtualScreen::read()?;
+        pacing.check(false)?;
+        pacing.move_and_settle(desktop, from, false, INITIAL_SETTLE_WAIT)?;
+
+        let shift = KeyHold::press(0x2a)?;
+        let check = |held| pacing.check_except(held, Some(VK_SHIFT));
+        wait_precise(profile.move_delay.max(Duration::from_millis(8)), || {
+            check(HeldButton::None)
+        })?;
+        let button = MouseHold::left()?;
+        let draw = (|| {
+            wait_precise(profile.press_dwell.max(Duration::from_millis(20)), || {
+                check(HeldButton::Left)
+            })?;
+            pacing.send_move(desktop, to)?;
+            wait_precise(profile.release_dwell.max(Duration::from_millis(18)), || {
+                check(HeldButton::Left)
+            })
+        })();
+        release_mouse_hold(draw, button)?;
+        wait_precise(Duration::from_millis(4), || check(HeldButton::None))?;
+        shift.release()?;
+        wait_precise(Duration::from_millis(4), || pacing.check(false))?;
+        pacing.check(false)
+    }
+
     /// Drags a UI slider smoothly from `from` to `to` with reliable press/release dwells.
     pub fn drag_slider(
         &self,
@@ -962,6 +1009,45 @@ impl DesktopTarget {
         }
         thread::sleep(INPUT_CHECK_INTERVAL);
         wait_precise(Duration::from_millis(350), || pacing.check(false))
+    }
+
+    /// Sends a keyboard shortcut (with optional LeftCtrl / LeftShift modifiers) to the target window.
+    #[allow(dead_code)]
+    pub fn send_hotkey(
+        &self,
+        geometry: Geometry,
+        ctrl: bool,
+        shift: bool,
+        scan_code: u16,
+        stop: &AtomicBool,
+    ) -> Result<(), String> {
+        let _dpi = DpiScope::physical()?;
+        self.check_ready(geometry, false)?;
+        let pacing = Pacing {
+            root: self.0.root.hwnd(),
+            stop,
+        };
+        pacing.check(false)?;
+        let ctrl_hold = ctrl.then(|| KeyHold::press(0x1d)).transpose()?;
+        let shift_hold = shift.then(|| KeyHold::press(0x2a)).transpose()?;
+        let check = || pacing.check_except_modifiers(HeldButton::None, ctrl, shift);
+        if ctrl || shift {
+            wait_precise(UI_POST_CLICK_SETTLE, check)?;
+        }
+        let key = KeyHold::press(scan_code)?;
+        wait_precise(UI_CLICK_HOLD, check)?;
+        key.release()?;
+        if ctrl || shift {
+            wait_precise(UI_POST_CLICK_SETTLE, check)?;
+        }
+        if let Some(key) = shift_hold {
+            key.release()?;
+        }
+        if let Some(key) = ctrl_hold {
+            key.release()?;
+        }
+        wait_precise(UI_POST_CLICK_SETTLE, || pacing.check(false))?;
+        pacing.check(false)
     }
 
     /// Shift + right drag pans vertically without changing the selected axis.
@@ -1376,6 +1462,19 @@ impl Pacing<'_> {
     }
 
     fn check_except(&self, held: HeldButton, modifier: Option<u16>) -> Result<(), String> {
+        self.check_except_modifiers(
+            held,
+            modifier == Some(VK_CONTROL),
+            modifier == Some(VK_SHIFT),
+        )
+    }
+
+    fn check_except_modifiers(
+        &self,
+        held: HeldButton,
+        allow_ctrl: bool,
+        allow_shift: bool,
+    ) -> Result<(), String> {
         if self.stop.load(Ordering::Acquire) {
             return Err("External drawing was stopped.".into());
         }
@@ -1387,9 +1486,15 @@ impl Pacing<'_> {
             return Err("Emergency stop requested.".into());
         }
         if mouse_buttons_down_with(held)
-            || [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
-                .into_iter()
-                .any(|key| Some(key) != modifier && key_down(key))
+            || [
+                (VK_SHIFT, allow_shift),
+                (VK_CONTROL, allow_ctrl),
+                (VK_MENU, false),
+                (VK_LWIN, false),
+                (VK_RWIN, false),
+            ]
+            .into_iter()
+            .any(|(key, allowed)| !allowed && key_down(key))
         {
             return Err("Release mouse buttons and modifier keys before drawing.".into());
         }

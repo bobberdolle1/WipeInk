@@ -22,7 +22,7 @@ use wipeink_core::{
         self, ArtworkFit, BodyMask, BrushRange, Canvas, MaskSpace, Mode, PrepareOptions, Prepared,
         Swatch,
     },
-    plan::Quality,
+    plan::{BrushShape, Quality},
     vision::{self, BodyZone, EditorKind, Mask, PixelRect},
 };
 
@@ -88,6 +88,9 @@ pub(super) struct Config {
     pub coarse_radius: u8,
     pub quality: Quality,
     pub dither: bool,
+    pub ordered_dither: bool,
+    pub use_line_tool: bool,
+    pub use_square_brush: bool,
     pub alpha_threshold: u8,
     pub body_mask: Option<Arc<Mask>>,
     pub artwork_fit: ArtworkFit,
@@ -101,6 +104,7 @@ pub(super) struct Config {
     pub bucket_tool: Option<Point>,
     pub select_hard_brush: bool,
     pub hard_brush_tool: Option<Point>,
+    pub brush_pitch: Option<f32>,
     pub brush_slot1: Option<Point>,
     pub record_timelapse: bool,
     pub artwork_sig: u64,
@@ -611,8 +615,16 @@ fn run(
                 }
                 if execution.status().state == ExecutionState::Running
                     && !hard_brush_done
-                    && let Some(pt) = config.hard_brush_tool
+                    && let Some(hb) = config.hard_brush_tool
                 {
+                    let pt = if config.editor == Some(EditorKind::SignEditor)
+                        && config.use_square_brush
+                    {
+                        let pitch = config.brush_pitch.unwrap_or(0.0);
+                        [hb[0] + pitch.round() as i32, hb[1]]
+                    } else {
+                        hb
+                    };
                     match click_ui(&config, pt, stop) {
                         Ok(()) => hard_brush_done = true,
                         Err(reason) => {
@@ -784,6 +796,13 @@ pub(super) fn prepare_view(config: &Config) -> Result<Prepared, String> {
     );
     options.quality = config.quality;
     options.dither = config.dither;
+    options.ordered_dither = config.ordered_dither;
+    options.brush_shape =
+        if config.use_square_brush && config.editor == Some(EditorKind::SignEditor) {
+            BrushShape::Square
+        } else {
+            BrushShape::Disk
+        };
     options.alpha_threshold = config.alpha_threshold.max(1);
     options.artwork_fit = config.artwork_fit;
     options.brush_range = config.brush_range;
@@ -867,7 +886,9 @@ impl OrbitFrame {
 
     fn for_pass(frame: &RgbaImage, sidebar_x: u32, band: Band) -> Result<Self, String> {
         if band == Band::Upper {
-            return Self::detect(frame, sidebar_x);
+            let mut fit = Self::detect(frame, sidebar_x)?;
+            erode_grazing_edges(&mut fit.mask);
+            return Ok(fit);
         }
         // The legs can be disconnected below the toolbar. Keep both, but never
         // include controls or the monitor in the paintable part of the frame.
@@ -878,7 +899,7 @@ impl OrbitFrame {
         } else {
             PixelRect::new(w / 4, h / 10, w * 3 / 4, h)
         };
-        let mask = vision::extract_body_mask(frame, bounds);
+        let mut mask = vision::extract_body_mask(frame, bounds);
         let rect =
             vision::suggest_mask_zone_placement(&mask, BodyZone::FullBody).ok_or(BAD_FRAMING)?;
         let area = mask.marked.iter().filter(|&&inside| inside).count();
@@ -892,6 +913,7 @@ impl OrbitFrame {
         {
             return Err(BAD_FRAMING.into());
         }
+        erode_grazing_edges(&mut mask);
         Ok(Self { mask, rect })
     }
 
@@ -929,6 +951,34 @@ impl OrbitFrame {
         let height_sq = (rect.height() as f32).powi(2);
         let body_area = area * width as f32 * height as f32;
         (area >= 0.02 && body_area <= height_sq * 0.5).then_some(Self { mask, rect })
+    }
+}
+
+/// Trims 6% (clamped to 2..=10 px) off left and right edges of each horizontal marked run
+/// of width >= 24 px so Orbit avoids grazing `dot(N, V)` fade at silhouette borders.
+fn erode_grazing_edges(mask: &mut Mask) {
+    let width = mask.size[0] as usize;
+    if width == 0 {
+        return;
+    }
+    for row in mask.marked.chunks_exact_mut(width) {
+        let mut x = 0;
+        while x < width {
+            if !row[x] {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < width && row[x] {
+                x += 1;
+            }
+            let run_w = x - start;
+            if run_w >= 24 {
+                let trim = ((run_w as f32 * 0.06).round() as usize).clamp(2, 10);
+                row[start..start + trim].fill(false);
+                row[x - trim..x].fill(false);
+            }
+        }
     }
 }
 
@@ -1254,9 +1304,39 @@ fn dispatch(
             check_resume_view(config, first_in_view, selection)
         })
     })?;
-    config
-        .target
-        .drag_with_profile(config.geometry, first, last, profile, stop)
+    let min_line_span = (prepared.physical_diameter(stroke.radius) / 2).max(6);
+    let span = first[0].abs_diff(last[0]).max(first[1].abs_diff(last[1]));
+    if config.use_line_tool
+        && config.editor.is_some()
+        && first != last
+        && should_use_line_tool(span, min_line_span, profile)
+    {
+        config
+            .target
+            .line_tool_stroke(config.geometry, first, last, profile, stop)
+    } else {
+        config
+            .target
+            .drag_with_profile(config.geometry, first, last, profile, stop)
+    }
+}
+
+fn should_use_line_tool(span: u32, min_line_span: u32, profile: SpeedProfile) -> bool {
+    if span < min_line_span {
+        return false;
+    }
+    let line_ms = profile.move_delay_ms().max(8)
+        + profile.press_dwell_ms().max(20)
+        + profile.release_dwell_ms().max(18)
+        + 8;
+    let step_px = u64::from(profile.step_px.max(1));
+    let steps = u64::from(span).div_ceil(step_px);
+    let step_ms = profile.step_dwell_ms().max(profile.move_delay_ms());
+    let drag_ms = profile.move_delay_ms()
+        + profile.press_dwell_ms()
+        + profile.release_dwell_ms()
+        + steps.saturating_sub(1) * step_ms;
+    drag_ms > line_ms
 }
 
 #[cfg(test)]
@@ -1411,5 +1491,61 @@ mod tests {
         assert_eq!(solid_canvas_color(&image), None);
         image.put_pixel(4, 8, Rgba([125, 60, 64, 255]));
         assert_eq!(solid_canvas_color(&image), None);
+    }
+
+    #[test]
+    fn erode_grazing_edges_trims_wide_runs_and_preserves_narrow_limbs() {
+        let width = 360_usize;
+        let height = 4_usize;
+        let mut marked = vec![false; width * height];
+        // Row 0: narrow 20 px run (10..30) must be preserved.
+        marked[10..30].fill(true);
+        // Row 1: threshold 24 px run (10..34) trims 2 px each side -> 12..32.
+        marked[width + 10..width + 34].fill(true);
+        // Row 2: 100 px run (20..120) trims 6 px each side -> 26..114.
+        marked[2 * width + 20..2 * width + 120].fill(true);
+        // Row 3: 300 px run (10..310) trims clamped 10 px each side -> 20..300.
+        marked[3 * width + 10..3 * width + 310].fill(true);
+
+        let mut mask = Mask {
+            bounds: PixelRect::new(0, 0, width as u32, height as u32),
+            size: [width as u32, height as u32],
+            marked,
+        };
+        erode_grazing_edges(&mut mask);
+
+        let row = |y: usize| &mask.marked[y * width..(y + 1) * width];
+        assert!(row(0)[10..30].iter().all(|&b| b));
+        assert!(!row(0)[9] && !row(0)[30]);
+
+        assert!(!row(1)[11] && row(1)[12]);
+        assert!(row(1)[31] && !row(1)[32]);
+
+        assert!(!row(2)[25] && row(2)[26]);
+        assert!(row(2)[113] && !row(2)[114]);
+
+        assert!(!row(3)[19] && row(3)[20]);
+        assert!(row(3)[299] && !row(3)[300]);
+    }
+
+    #[test]
+    fn line_tool_breakeven_skips_short_fast_runs_and_triggers_on_long_or_safe() {
+        let fast = SpeedProfile::preset(SpeedPreset::Fast);
+        let balanced = SpeedProfile::preset(SpeedPreset::Balanced);
+        let safe = SpeedProfile::preset(SpeedPreset::Safe);
+
+        // Below min_line_span always stays on drag/click.
+        assert!(!should_use_line_tool(4, 6, safe));
+
+        // Short runs on Fast/Turbo stay on stepped drag instead of paying 54ms Shift overhead.
+        assert!(!should_use_line_tool(40, 6, fast));
+        assert!(!should_use_line_tool(300, 6, fast));
+        // Long sign/frame runs on Fast cross the breakeven and use Line Tool.
+        assert!(should_use_line_tool(800, 6, fast));
+
+        // Safe and Balanced cross over earlier.
+        assert!(!should_use_line_tool(24, 6, safe));
+        assert!(should_use_line_tool(80, 6, safe));
+        assert!(should_use_line_tool(300, 6, balanced));
     }
 }

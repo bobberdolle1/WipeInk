@@ -171,6 +171,29 @@ impl BrushRange {
         }
     }
 
+    /// Maps a target physical diameter to `[0.0, 1.0]` with a lower slider deadzone and gamma curve.
+    pub fn ratio_for_diameter_deadzone(self, target: f32, deadzone_ratio: f32, gamma: f32) -> f32 {
+        let span = self.max_diameter_px - self.min_diameter_px;
+        if !span.is_finite() || span <= f32::EPSILON {
+            return 0.0;
+        }
+        let linear = ((target - self.min_diameter_px) / span).clamp(0.0, 1.0);
+        if linear <= 0.0 {
+            return 0.0;
+        }
+        let shaped = if gamma.is_finite() && gamma > 0.0 && (gamma - 1.0).abs() > 1e-4 {
+            linear.powf(1.0 / gamma).clamp(0.0, 1.0)
+        } else {
+            linear
+        };
+        let dz = if deadzone_ratio.is_finite() {
+            deadzone_ratio.clamp(0.0, 0.95)
+        } else {
+            0.0
+        };
+        (dz + shaped * (1.0 - dz)).clamp(0.0, 1.0)
+    }
+
     /// True when the brush size does not vary across the slider range.
     pub fn is_fixed(self) -> bool {
         let span = self.max_diameter_px - self.min_diameter_px;
@@ -237,10 +260,12 @@ pub struct PrepareOptions<'a> {
     pub quality: plan::Quality,
     pub coarse_radius: u8,
     pub dither: bool,
+    pub ordered_dither: bool,
     pub alpha_threshold: u8,
     pub artwork_fit: ArtworkFit,
     pub body_mask: Option<BodyMask<'a>>,
     pub brush_range: Option<BrushRange>,
+    pub brush_shape: plan::BrushShape,
 }
 
 impl<'a> PrepareOptions<'a> {
@@ -262,10 +287,12 @@ impl<'a> PrepareOptions<'a> {
             quality: plan::Quality::Custom,
             coarse_radius,
             dither: false,
+            ordered_dither: false,
             alpha_threshold: 128,
             artwork_fit: ArtworkFit::Contain,
             body_mask: None,
             brush_range: None,
+            brush_shape: plan::BrushShape::Disk,
         }
     }
 }
@@ -331,7 +358,8 @@ pub fn prepare_with_options(
         }
         Mode::Solid([r, g, b]) => {
             let sample = RgbaImage::from_pixel(1, 1, Rgba([r, g, b, 255]));
-            let matched = surface::quantize(&sample, &swatches, None, 0, false);
+            let matched =
+                surface::quantize_with_mode(&sample, &swatches, None, 0, art::DitherMode::None);
             RgbaImage::from_pixel(width, height, *matched.get_pixel(0, 0))
         }
     };
@@ -341,11 +369,12 @@ pub fn prepare_with_options(
     let max_radius = options
         .brush_range
         .map(|range| range.max_coarse_radius_with_overlap(options.diameter, options.overlap));
-    let plan = Arc::new(plan::plan_with_radius_limit(
+    let plan = Arc::new(plan::plan_with_options(
         &target,
         options.quality,
         options.coarse_radius,
         max_radius,
+        options.brush_shape,
     )?);
     Ok(Prepared {
         mapping,
@@ -466,12 +495,19 @@ fn fit_artwork(
             *pixel = Rgba([0; 4]);
         }
     }
-    surface::quantize(
+    let dither_mode = if !options.dither {
+        art::DitherMode::None
+    } else if options.ordered_dither {
+        art::DitherMode::OrderedBayer
+    } else {
+        art::DitherMode::FloydSteinberg
+    };
+    surface::quantize_with_mode(
         &fitted,
         swatches,
         options.substrate,
         options.skin_tint,
-        options.dither,
+        dither_mode,
     )
 }
 
@@ -870,5 +906,35 @@ mod tests {
         assert!(!linear.is_fixed());
         assert!((linear.ratio_for_diameter_gamma(50.5, 1.0) - 0.5).abs() < 1e-5);
         assert!((linear.ratio_for_diameter_gamma(25.75, 2.0) - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn deadzone_ratio_keeps_zero_at_min_and_rescales_above_min() {
+        let range = BrushRange {
+            min_diameter_px: 10.0,
+            max_diameter_px: 110.0,
+        };
+        assert_eq!(range.ratio_for_diameter_deadzone(10.0, 0.2, 1.0), 0.0);
+        assert_eq!(range.ratio_for_diameter_deadzone(5.0, 0.2, 1.0), 0.0);
+        assert!((range.ratio_for_diameter_deadzone(60.0, 0.2, 1.0) - 0.6).abs() < 1e-5);
+        assert!((range.ratio_for_diameter_deadzone(110.0, 0.2, 1.0) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn prepare_options_wires_square_brush_and_ordered_dither() {
+        let canvas = Canvas {
+            first: [0, 0],
+            last: [49, 49],
+        };
+        let gray = RgbaImage::from_pixel(40, 40, Rgba([108, 108, 108, 255]));
+        let mut opts = PrepareOptions::new(canvas, 1, &[BLACK, WHITE], Mode::Artwork, 4);
+        opts.dither = true;
+        opts.ordered_dither = true;
+        opts.brush_shape = plan::BrushShape::Square;
+        let prepared = prepare_with_options(Some(&gray), &opts).unwrap();
+        assert_eq!(prepared.plan.brush_shape, plan::BrushShape::Square);
+        let preview = prepared.plan.preview();
+        assert!(preview.pixels().any(|p| p.0 == [0, 0, 0, 255]));
+        assert!(preview.pixels().any(|p| p.0 == [255, 255, 255, 255]));
     }
 }

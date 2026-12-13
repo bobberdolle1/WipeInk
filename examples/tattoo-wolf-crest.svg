@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+<defs>
+    <linearGradient id="wc_fur" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#5a6578"/>
+      <stop offset="100%" stop-color="#222733"/>
+    </linearGradient>
+    <linearGradient id="wc_crest" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#d93b35"/>
+      <stop offset="100%" stop-color="#7d161b"/>
+    </linearGradient>
+  </defs>
+  <g stroke="#13151b" stroke-width="8" stroke-linejoin="round">
+    <path fill="url(#wc_crest)" d="M96 76 L256 42 L416 76 L432 292 L256 472 L80 292 Z"/>
+    <path fill="none" stroke="#e8b244" stroke-width="6" d="M116 94 L256 64 L396 94 L410 284 L256 446 L102 284 Z"/>
+  </g>
+  <g stroke="#13151b" stroke-width="7" stroke-linejoin="round">
+    <path fill="url(#wc_fur)" d="M148 64 L196 144 L256 128 L316 144 L364 64 L378 188 L434 238 L374 282 L404 334 L334 364 L256 436 L178 364 L108 334 L138 282 L78 238 L134 188 Z"/>
+    <path fill="#ece4d3" d="M256 156 L296 196 L354 242 L318 284 L338 324 L256 396 L174 324 L194 284 L158 242 L216 196 Z"/>
+    <path fill="#1e222c" d="M158 178 L256 226 L354 178 L334 248 L256 276 L178 248 Z"/>
+    <polygon fill="#c43430" points="158,92 186,144 152,158"/>
+    <polygon fill="#c43430" points="354,92 326,144 360,158"/>
+    <polygon fill="#f7be38" points="178,224 228,242 214,262 182,250"/>
+    <polygon fill="#f7be38" points="334,224 284,242 298,262 330,250"/>
+    <polygon fill="#13151b" points="228,302 284,302 256,336"/>
+    <path fill="#13151b" d="M204 352 Q256 334 308 352 L288 394 L256 406 L224 394 Z"/>
+    <polygon fill="#ece4d3" points="214,352 228,348 224,382"/>
+    <polygon fill="#ece4d3" points="298,352 284,348 288,382"/>
+  </g>
+</svg>

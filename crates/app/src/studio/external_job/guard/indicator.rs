@@ -65,6 +65,14 @@ pub(super) fn swatch(
 }
 
 pub(super) fn hard_brush(frame: &RgbaImage, third: vision::PixelPoint, pitch: f32) -> bool {
+    brush_slot(frame, third, pitch, 0)
+}
+
+pub(super) fn square_brush(frame: &RgbaImage, third: vision::PixelPoint, pitch: f32) -> bool {
+    brush_slot(frame, third, pitch, 1)
+}
+
+fn brush_slot(frame: &RgbaImage, third: vision::PixelPoint, pitch: f32, slot_offset: i32) -> bool {
     if pitch < 10.0 {
         return false;
     }
@@ -79,7 +87,7 @@ pub(super) fn hard_brush(frame: &RgbaImage, third: vision::PixelPoint, pitch: f3
             third.y as i32,
         ];
         let stats = halo_ring_stats(frame, center, r_in, r_out);
-        if offset == 0 {
+        if offset == slot_offset {
             if stats.total == 0
                 || stats.total * 2 < stats.expected
                 || stats.green * 100 < stats.total * 65
@@ -90,7 +98,7 @@ pub(super) fn hard_brush(frame: &RgbaImage, third: vision::PixelPoint, pitch: f3
             }
             found = true;
         } else if stats.total > 0 && stats.green * 4 >= stats.total {
-            // Reject when slot #2 or any other brush slot carries the active green halo.
+            // Reject when any other brush slot carries the active green halo.
             return false;
         }
     }
@@ -332,6 +340,44 @@ mod tests {
         // Flat green background without localized halo must reject.
         let flat_green = RgbaImage::from_pixel(420, 100, Rgba([115, 166, 69, 255]));
         assert!(!hard_brush(&flat_green, third, pitch));
+    }
+
+    #[test]
+    fn square_brush_accepts_slot4_halo_and_rejects_slot3_halo() {
+        let mut frame = RgbaImage::from_pixel(420, 100, Rgba([21, 21, 12, 255]));
+        let third = vision::PixelPoint::new(156, 50);
+        let pitch = 48.0;
+        for slot in 0..7 {
+            let cx = third.x as i32 + (slot - 2) * 48;
+            let color = if slot == 0 {
+                Rgba([96, 96, 95, 255])
+            } else {
+                Rgba([255, 255, 255, 255])
+            };
+            for dy in -9..=9 {
+                for dx in -9..=9 {
+                    if dx * dx + dy * dy <= 9 * 9 {
+                        frame.put_pixel((cx + dx) as u32, (50 + dy) as u32, color);
+                    }
+                }
+            }
+        }
+        assert!(!square_brush(&frame, third, pitch));
+
+        // Slot #3 halo must fail square_brush.
+        let mut slot3 = frame.clone();
+        draw_rust_brush_halo(&mut slot3, 156, 50);
+        assert!(!square_brush(&slot3, third, pitch));
+
+        // Slot #4 halo (third.x + pitch = 204) must pass square_brush.
+        let mut slot4 = frame.clone();
+        draw_rust_brush_halo(&mut slot4, 204, 50);
+        assert!(square_brush(&slot4, third, pitch));
+        assert!(!hard_brush(&slot4, third, pitch));
+
+        // Competing halo on slot #3 + #4 must fail.
+        draw_rust_brush_halo(&mut slot4, 156, 50);
+        assert!(!square_brush(&slot4, third, pitch));
     }
 
     #[test]

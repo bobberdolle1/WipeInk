@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="640" viewBox="0 0 240 640">
+<defs>
+    <linearGradient id="ow_wave" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#3c8d9e"/>
+      <stop offset="55%" stop-color="#1b4d68"/>
+      <stop offset="100%" stop-color="#12273a"/>
+    </linearGradient>
+    <linearGradient id="ow_oni" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#e3493b"/>
+      <stop offset="60%" stop-color="#a82026"/>
+      <stop offset="100%" stop-color="#5e1118"/>
+    </linearGradient>
+  </defs>
+  <g fill="#191e28" stroke="#0e1118" stroke-width="3.5">
+    <path d="M24 44 Q120 24 216 44 L216 596 Q120 616 24 596 Z"/>
+  </g>
+  <g stroke="#0e1118" stroke-width="4" stroke-linejoin="round">
+    <path fill="url(#ow_wave)" d="M22 184 Q56 122 104 134 Q78 148 92 164 Q138 110 198 134 Q166 154 176 174 Q216 144 220 196 L220 248 L22 248 Z"/>
+    <path fill="url(#ow_wave)" d="M20 434 Q68 380 124 402 Q96 420 112 438 Q160 390 218 418 L218 594 Q120 616 20 594 Z"/>
+  </g>
+  <g fill="#f5ead4" stroke="#0e1118" stroke-width="3.5" stroke-linejoin="round">
+    <path d="M36 164 Q66 116 114 132 Q84 140 86 154 Q112 146 130 158 Q96 162 76 176 Z"/>
+    <path d="M132 146 Q172 106 212 134 Q182 140 182 154 Q202 152 216 168 Q182 166 160 176 Z"/>
+    <path d="M28 456 Q72 396 134 406 Q98 420 104 438 Q134 430 150 446 Q104 452 72 472 Z"/>
+    <path d="M126 516 Q172 464 216 488 Q186 496 188 514 Q160 518 140 536 Z"/>
+    <circle cx="48" cy="108" r="7"/><circle cx="72" cy="92" r="5"/><circle cx="192" cy="96" r="6"/>
+    <circle cx="44" cy="542" r="7"/><circle cx="196" cy="456" r="6"/><circle cx="176" cy="566" r="5"/>
+  </g>
+  <g stroke="#0e1118" stroke-width="4.5" stroke-linejoin="round">
+    <path fill="#f5ead4" d="M84 226 Q54 176 62 128 Q84 166 100 214 Z"/>
+    <path fill="#f5ead4" d="M156 226 Q186 176 178 128 Q156 166 140 214 Z"/>
+    <path fill="url(#ow_oni)" d="M58 232 Q120 202 182 232 L194 294 L176 356 Q120 398 64 356 L46 294 Z"/>
+    <path fill="#6e1318" d="M60 250 L114 274 L120 260 L126 274 L180 250 L170 236 L120 252 L70 236 Z"/>
+    <polygon fill="#f7c844" points="68,266 106,280 96,298 68,288"/>
+    <polygon fill="#f7c844" points="172,266 134,280 144,298 172,288"/>
+    <circle cx="88" cy="282" r="5" fill="#0e1118"/><circle cx="152" cy="282" r="5" fill="#0e1118"/>
+    <path fill="#141318" d="M74 334 Q120 314 166 334 L156 364 Q120 374 84 364 Z"/>
+    <polygon fill="#f5ead4" points="80,334 94,330 88,358"/>
+    <polygon fill="#f5ead4" points="160,334 146,330 152,358"/>
+    <polygon fill="#f5ead4" points="98,364 108,342 118,364"/>
+    <polygon fill="#f5ead4" points="142,364 132,342 122,364"/>
+  </g>
+  <g fill="#f07167" stroke="#0e1118" stroke-width="3">
+    <path d="M120 56 Q132 70 120 86 Q108 70 120 56 Z"/>
+    <path d="M56 392 Q70 400 64 416 Q50 406 56 392 Z"/>
+    <path d="M180 548 Q194 556 188 572 Q174 562 180 548 Z"/>
+  </g>
+</svg>

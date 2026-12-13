@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="640" viewBox="0 0 240 640">
+<defs>
+    <radialGradient id="br_rose" cx="50%" cy="45%" r="55%">
+      <stop offset="0%" stop-color="#f26b6b"/>
+      <stop offset="55%" stop-color="#bf2332"/>
+      <stop offset="100%" stop-color="#5e0d17"/>
+    </radialGradient>
+    <linearGradient id="br_leaf" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#56a674"/>
+      <stop offset="100%" stop-color="#1e4b34"/>
+    </linearGradient>
+  </defs>
+  <path fill="none" stroke="#131618" stroke-width="14" stroke-linecap="round" d="M124 34 C56 120 184 220 116 320 C48 420 188 510 112 606"/>
+  <path fill="none" stroke="#366b4c" stroke-width="7" stroke-linecap="round" d="M124 34 C56 120 184 220 116 320 C48 420 188 510 112 606"/>
+  <g fill="none" stroke="#14161b" stroke-width="8" stroke-linecap="round">
+    <path d="M52 54 C194 128 46 218 190 296 C44 378 196 468 54 566"/>
+    <path d="M188 54 C46 128 194 218 50 296 C196 378 44 468 186 566"/>
+  </g>
+  <g fill="none" stroke="#9aa3b4" stroke-width="3.5" stroke-linecap="round">
+    <path d="M52 54 C194 128 46 218 190 296 C44 378 196 468 54 566"/>
+    <path d="M188 54 C46 128 194 218 50 296 C196 378 44 468 186 566"/>
+  </g>
+  <g fill="#c2cad8" stroke="#14161b" stroke-width="3" stroke-linejoin="round">
+    <path d="M104 79 L120 87 L136 79 L124 91 L136 103 L120 95 L104 103 L116 91 Z"/>
+    <path d="M104 161 L120 169 L136 161 L124 173 L136 185 L120 177 L104 185 L116 173 Z"/>
+    <path d="M104 243 L120 251 L136 243 L124 255 L136 267 L120 259 L104 267 L116 255 Z"/>
+    <path d="M104 325 L120 333 L136 325 L124 337 L136 349 L120 341 L104 349 L116 337 Z"/>
+    <path d="M104 407 L120 415 L136 407 L124 419 L136 431 L120 423 L104 431 L116 419 Z"/>
+    <path d="M104 502 L120 510 L136 502 L124 514 L136 526 L120 518 L104 526 L116 514 Z"/>
+  </g>
+  <g stroke="#13151a" stroke-width="4" stroke-linejoin="round">
+    <path fill="url(#br_leaf)" d="M78 138 Q44 116 52 86 Q84 98 88 126 Z"/>
+    <path fill="url(#br_leaf)" d="M158 138 Q192 116 184 86 Q152 98 148 126 Z"/>
+    <path fill="url(#br_rose)" d="M118 84 C151.0 84 162 114.8 155.4 143.4 C144.4 172 91.6 172 80.6 143.4 C74 114.8 85.0 84 118 84 Z"/>
+    <path fill="#df3b47" d="M91.6 128 C91.6 101.6 144.4 101.6 144.4 128 C144.4 150.44 102.16 153.07999999999998 98.2 133.28 Z"/>
+    <path fill="none" stroke="#13151a" stroke-width="3.5" stroke-linecap="round" d="M104.8 124.04 Q118 114.8 131.2 128 Q118 141.2 110.08 133.28"/>
+  </g>
+  <g stroke="#13151a" stroke-width="4" stroke-linejoin="round">
+    <path fill="url(#br_leaf)" d="M72 330 Q38 308 46 278 Q78 290 82 318 Z"/>
+    <path fill="url(#br_leaf)" d="M168 330 Q202 308 194 278 Q162 290 158 318 Z"/>
+    <path fill="url(#br_rose)" d="M120 268 C159.0 268 172 304.4 164.2 338.2 C151.2 372 88.8 372 75.80000000000001 338.2 C68 304.4 81.0 268 120 268 Z"/>
+    <path fill="#df3b47" d="M88.8 320 C88.8 288.8 151.2 288.8 151.2 320 C151.2 346.52 101.28 349.64 96.6 326.24 Z"/>
+    <path fill="none" stroke="#13151a" stroke-width="3.5" stroke-linecap="round" d="M104.4 315.32 Q120 304.4 135.6 320 Q120 335.6 110.64 326.24"/>
+  </g>
+  <g stroke="#13151a" stroke-width="4" stroke-linejoin="round">
+    <path fill="url(#br_leaf)" d="M78 516 Q44 494 52 464 Q84 476 88 504 Z"/>
+    <path fill="url(#br_leaf)" d="M158 516 Q192 494 184 464 Q152 476 148 504 Z"/>
+    <path fill="url(#br_rose)" d="M118 462 C151.0 462 162 492.8 155.4 521.4 C144.4 550 91.6 550 80.6 521.4 C74 492.8 85.0 462 118 462 Z"/>
+    <path fill="#df3b47" d="M91.6 506 C91.6 479.6 144.4 479.6 144.4 506 C144.4 528.44 102.16 531.08 98.2 511.28 Z"/>
+    <path fill="none" stroke="#13151a" stroke-width="3.5" stroke-linecap="round" d="M104.8 502.04 Q118 492.8 131.2 506 Q118 519.2 110.08 511.28"/>
+  </g>
+</svg>

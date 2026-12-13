@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="640" viewBox="0 0 240 640">
+<defs>
+    <linearGradient id="tf_fire" x1="0" y1="1" x2="0" y2="0">
+      <stop offset="0%" stop-color="#b8221e"/>
+      <stop offset="50%" stop-color="#e85826"/>
+      <stop offset="100%" stop-color="#f7c03e"/>
+    </linearGradient>
+  </defs>
+  <path fill="#15161c" stroke="#0c0d11" stroke-width="3" stroke-linejoin="round" d="M120 18 L142 96 L186 58 L166 156 L214 134 L178 238 L216 254 L174 344 L212 384 L168 456 L208 518 L152 560 L166 620 L120 584 L74 620 L88 560 L32 518 L72 456 L28 384 L66 344 L24 254 L62 238 L26 134 L74 156 L54 58 L98 96 Z"/>
+  <path fill="url(#tf_fire)" stroke="#15161c" stroke-width="4" stroke-linejoin="round" d="M120 62 L134 134 L164 114 L148 202 L188 184 L154 274 L184 294 L148 368 L178 408 L144 470 L168 514 L120 554 L72 514 L96 470 L62 408 L92 368 L56 294 L86 274 L52 184 L92 202 L76 114 L106 134 Z"/>
+  <g fill="#f9e287" stroke="#15161c" stroke-width="3.5" stroke-linejoin="round">
+    <path d="M120 132 L134 220 L120 310 L106 220 Z"/>
+    <path d="M120 330 L138 416 L120 508 L102 416 Z"/>
+  </g>
+  <g fill="#15161c">
+    <path d="M120 248 L142 276 L120 302 L98 276 Z"/>
+    <path d="M120 430 L144 460 L120 490 L96 460 Z"/>
+  </g>
+</svg>

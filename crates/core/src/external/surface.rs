@@ -6,7 +6,7 @@ use std::collections::hash_map::Entry;
 use image::{Rgba, RgbaImage};
 
 use super::{Prepared, Swatch, brush_diameter};
-use crate::art;
+use crate::{art, plan};
 
 /// One coat of ink over an opaque surface, in captured RGB channel values.
 pub fn blend(ink: [u8; 3], background: [u8; 3], opacity: u8) -> [u8; 3] {
@@ -17,44 +17,55 @@ pub fn blend(ink: [u8; 3], background: [u8; 3], opacity: u8) -> [u8; 3] {
     })
 }
 
-// Median painted / bare RGB at the same skin coordinates, scaled to 255.
-// Measured with a 4 px nib and 2 px pitch in the Tattoo Chair. Key by ink,
-// not palette index: selection borders and custom palettes can change the grid.
-fn chair_transmission(ink: [u8; 3]) -> Option<[u8; 3]> {
-    Some(match ink {
-        [34, 34, 38] => [88, 77, 89],
-        [106, 110, 112] => [134, 123, 120],
-        [179, 183, 183] => [198, 192, 190],
-        [73, 42, 28] => [110, 70, 65],
-        [106, 46, 34] => [140, 87, 78],
-        [164, 71, 28] => [192, 124, 112],
-        [192, 138, 79] => [212, 165, 133],
-        [110, 34, 88] => [137, 81, 111],
-        [110, 13, 34] => [137, 82, 90],
-        [163, 22, 28] => [186, 103, 102],
-        [227, 22, 34] => [237, 141, 137],
-        [240, 64, 42] => [246, 156, 148],
-        [238, 95, 13] => [245, 163, 143],
-        [242, 138, 13] => [247, 181, 144],
-        [246, 178, 28] => [249, 201, 144],
-        [249, 221, 13] => [250, 228, 143],
-        [201, 220, 42] => [218, 225, 123],
-        [125, 194, 66] => [168, 204, 119],
-        [46, 160, 66] => [123, 172, 106],
-        [13, 106, 42] => [95, 121, 80],
-        [28, 73, 42] => [87, 89, 72],
-        [22, 191, 160] => [140, 202, 180],
-        [13, 127, 134] => [116, 150, 160],
-        [22, 181, 201] => [151, 203, 222],
-        [86, 192, 255] => [182, 214, 255],
-        [28, 91, 198] => [141, 144, 214],
-        [28, 42, 106] => [99, 84, 125],
-        [59, 42, 143] => [129, 107, 166],
-        [95, 64, 158] => [144, 115, 177],
-        [154, 98, 201] => [196, 150, 216],
-        [194, 34, 138] => [221, 136, 177],
-        [212, 91, 136] => [234, 163, 185],
-        _ => return None,
+/// Decodes an 8-bit sRGB channel value to linear light in `[0.0, 1.0]` per IEC 61966-2-1.
+pub fn srgb_to_linear(channel: u8) -> f32 {
+    let v = f32::from(channel) / 255.0;
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Encodes a linear-light value in `[0.0, 1.0]` to 8-bit sRGB per IEC 61966-2-1.
+pub fn linear_to_srgb(linear: f32) -> u8 {
+    let c = if linear.is_finite() {
+        linear.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let srgb = if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (srgb * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// Multiplicative linear-light skin tattoo model with erythema irritation tint.
+pub fn blend_skin_linear(ink: [u8; 3], skin_srgb: [u8; 3], light_ink_opacity: f32) -> [u8; 3] {
+    let ink_lin = ink.map(srgb_to_linear);
+    let skin_lin = skin_srgb.map(srgb_to_linear);
+    let opacity = if light_ink_opacity.is_finite() {
+        light_ink_opacity.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let max_c = ink_lin[0].max(ink_lin[1]).max(ink_lin[2]);
+    let light_weight = opacity + (1.0 - max_c) * (1.0 - opacity);
+    let eff_ink: [f32; 3] = std::array::from_fn(|c| 1.0 + (ink_lin[c] - 1.0) * light_weight);
+    let skin_lum = 0.2126 * skin_lin[0] + 0.7152 * skin_lin[1] + 0.0722 * skin_lin[2];
+    let irrit_srgb = if skin_lum > 0.35 {
+        [0xBA, 0x10, 0x20]
+    } else {
+        [0xFF, 0x79, 0x86]
+    };
+    let irrit_tint: [f32; 3] =
+        std::array::from_fn(|c| 1.0 + (srgb_to_linear(irrit_srgb[c]) - 1.0) * (0.95 * 0.72));
+    std::array::from_fn(|c| {
+        let final_mul = 0.05 * irrit_tint[c] + 0.95 * eff_ink[c];
+        let visible_lin = (skin_lin[c] * final_mul).clamp(0.0, 1.0);
+        linear_to_srgb(visible_lin)
     })
 }
 
@@ -63,29 +74,32 @@ pub fn blend_with_skin(ink: [u8; 3], background: [u8; 3], opacity: u8, skin_tint
     if skin_tint == 0 {
         return blend(ink, background, opacity);
     }
-    // Keep the continuous model for custom calibration and unknown inks.
-    if skin_tint == 166
-        && opacity == 153
-        && let Some(scale) = chair_transmission(ink)
-    {
-        return std::array::from_fn(|i| {
-            ((u16::from(background[i]) * u16::from(scale[i]) + 127) / 255) as u8
-        });
-    }
-    let tint = u32::from(skin_tint);
-    let modulated = std::array::from_fn(|i| {
-        let scale = (255 - tint) * 255 + tint * u32::from(background[i]);
-        ((u32::from(ink[i]) * scale + 32_512) / 65_025) as u8
-    });
-    blend(modulated, background, opacity)
+    let light_ink_opacity = (f32::from(opacity) / 255.0).clamp(0.35, 0.95);
+    blend_skin_linear(ink, background, light_ink_opacity)
 }
 
+#[cfg(test)]
 pub(super) fn quantize(
     artwork: &RgbaImage,
     swatches: &[Swatch],
     substrate: Option<([u8; 3], u8)>,
     skin_tint: u8,
     dither: bool,
+) -> RgbaImage {
+    let dither_mode = if dither {
+        art::DitherMode::FloydSteinberg
+    } else {
+        art::DitherMode::None
+    };
+    quantize_with_mode(artwork, swatches, substrate, skin_tint, dither_mode)
+}
+
+pub(super) fn quantize_with_mode(
+    artwork: &RgbaImage,
+    swatches: &[Swatch],
+    substrate: Option<([u8; 3], u8)>,
+    skin_tint: u8,
+    dither_mode: art::DitherMode,
 ) -> RgbaImage {
     let mut palette = art::Palette {
         name: String::new(),
@@ -95,7 +109,7 @@ pub(super) fn quantize(
         substrate.filter(|&(_, opacity)| opacity < 255 || skin_tint > 0)
     else {
         palette.colors.extend(swatches.iter().map(|s| s.color));
-        return art::quantize(artwork, &palette, dither);
+        return art::quantize_with_mode(artwork, &palette, dither_mode);
     };
 
     // Rounding can collapse several swatches onto one color. Keep the first, just
@@ -108,7 +122,7 @@ pub(super) fn quantize(
             palette.colors.push(visible);
         }
     }
-    let mut matched = art::quantize(artwork, &palette, dither);
+    let mut matched = art::quantize_with_mode(artwork, &palette, dither_mode);
     for pixel in matched.pixels_mut() {
         let [r, g, b, alpha] = pixel.0;
         if alpha != 0 {
@@ -179,8 +193,13 @@ pub fn simulate_with_tint(
         // Each scanline cuts a single span through an axis-aligned sweep. Blend
         // once per stroke, not repeatedly at intermediate positions of a drag.
         for y in first..=last {
-            let dy = y as f64 - (y as f64).clamp(top, bottom);
-            let half = (radius * radius - dy * dy).sqrt();
+            let half = match prepared.plan.brush_shape {
+                plan::BrushShape::Disk => {
+                    let dy = y as f64 - (y as f64).clamp(top, bottom);
+                    (radius * radius - dy * dy).sqrt()
+                }
+                plan::BrushShape::Square => radius,
+            };
             let start = ((left - half).ceil() as i64).max(0);
             let end = ((right + half).floor() as i64).min(i64::from(width) - 1);
             let row = cell(y, 1);
@@ -325,5 +344,81 @@ mod tests {
             "expected vivid green swatch instead of muddy pine/grey, got {:?}",
             matched.get_pixel(1, 0).0
         );
+    }
+
+    #[test]
+    fn linear_skin_model_never_brightens_and_degrades_smoothly_across_opacities() {
+        for c in 0..=255 {
+            assert_eq!(linear_to_srgb(srgb_to_linear(c)), c);
+        }
+
+        let skins = [[70, 45, 36], [166, 110, 87], [230, 192, 168]];
+        let inks = [
+            [0, 0, 0],
+            [255, 255, 255],
+            [220, 40, 40],
+            [40, 180, 90],
+            [90, 140, 230],
+        ];
+        for skin in skins {
+            for ink in inks {
+                for opacity in [60, 120, 153, 200, 245] {
+                    let visible = blend_with_skin(ink, skin, opacity, 166);
+                    for ch in 0..3 {
+                        assert!(
+                            visible[ch] <= skin[ch],
+                            "skin brightened at ink={ink:?} skin={skin:?} opacity={opacity}: {visible:?}"
+                        );
+                    }
+                }
+            }
+            // Black ink darkens strongly.
+            let black_on_skin = blend_with_skin([0, 0, 0], skin, 153, 166);
+            assert!(
+                black_on_skin[0] * 3 < skin[0],
+                "expected black ink to darken strongly: {black_on_skin:?} on {skin:?}"
+            );
+            // Light ink stays semi-translucent (close to skin tone, not opaque white).
+            let white_on_skin = blend_with_skin([255, 255, 255], skin, 153, 166);
+            assert!(
+                white_on_skin[0] > white_on_skin[2] || skin[0] == skin[2],
+                "expected warm skin hue preserved under light ink: {white_on_skin:?} on {skin:?}"
+            );
+            // Smooth monotonic progression across probed opacities (not table-locked to 153).
+            let low_op = blend_with_skin([180, 180, 180], skin, 100, 166);
+            let mid_op = blend_with_skin([180, 180, 180], skin, 153, 166);
+            let high_op = blend_with_skin([180, 180, 180], skin, 230, 166);
+            assert!(low_op[0] >= mid_op[0] && mid_op[0] >= high_op[0]);
+        }
+    }
+
+    #[test]
+    fn square_brush_simulation_fills_square_corners() {
+        let canvas = Canvas {
+            first: [0, 0],
+            last: [20, 20],
+        };
+        let mapping = Mapping::new(canvas, 2).unwrap();
+        let stroke = Stroke {
+            start: [4, 4],
+            end: [4, 4],
+            radius: 2,
+            color: [0, 0, 0, 255],
+        };
+        let prepared = Prepared {
+            mapping,
+            plan: Arc::new(
+                Plan::replay_with_shape(mapping.size(), vec![stroke], 25, plan::BrushShape::Square)
+                    .unwrap(),
+            ),
+            swatches: SWATCHES.to_vec(),
+            brush_range: None,
+            skin_tint: 0,
+        };
+        let background = RgbaImage::from_pixel(21, 21, Rgba([255; 4]));
+        let sim = simulate(&prepared, &background, [0, 0], 255, 1.0);
+        // Center at (9, 9) with radius 2*pitch+1 = 5px (half = 2.5): corners at (7,7) and (11,11) are covered.
+        assert_eq!(sim.get_pixel(7, 7).0, [0, 0, 0, 255]);
+        assert_eq!(sim.get_pixel(11, 11).0, [0, 0, 0, 255]);
     }
 }

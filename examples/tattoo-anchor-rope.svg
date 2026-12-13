@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+<defs>
+    <linearGradient id="ar_steel" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#90adc4"/>
+      <stop offset="50%" stop-color="#48647d"/>
+      <stop offset="100%" stop-color="#223140"/>
+    </linearGradient>
+    <linearGradient id="ar_gold" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#fde082"/>
+      <stop offset="100%" stop-color="#bd8024"/>
+    </linearGradient>
+  </defs>
+  <path fill="none" stroke="#15171d" stroke-width="30" stroke-linecap="round" d="M256 76 C146 92 104 200 184 264 C244 312 374 300 374 378 C374 446 280 468 214 432"/>
+  <path fill="none" stroke="#d4a96a" stroke-width="18" stroke-linecap="round" d="M256 76 C146 92 104 200 184 264 C244 312 374 300 374 378 C374 446 280 468 214 432"/>
+  <g stroke="#15171d" stroke-width="8" stroke-linejoin="round">
+    <circle cx="256" cy="76" r="32" fill="none" stroke="#15171d" stroke-width="20"/>
+    <circle cx="256" cy="76" r="32" fill="none" stroke="url(#ar_gold)" stroke-width="10"/>
+    <rect x="148" y="138" width="216" height="28" rx="8" fill="url(#ar_steel)"/>
+    <circle cx="144" cy="152" r="18" fill="url(#ar_gold)"/>
+    <circle cx="368" cy="152" r="18" fill="url(#ar_gold)"/>
+    <path fill="url(#ar_steel)" d="M238 112 H274 V386 C322 384 364 358 388 312 L362 300 L424 246 L440 330 L414 318 C386 392 324 442 256 462 C188 442 126 392 98 318 L72 330 L88 246 L150 300 L124 312 C148 358 190 384 238 386 Z"/>
+    <line x1="256" y1="126" x2="256" y2="424" stroke="#cde0ee" stroke-width="4" stroke-linecap="round"/>
+  </g>
+  <g fill="none" stroke-linecap="round">
+    <path stroke="#15171d" stroke-width="28" d="M206 206 Q256 226 306 206"/>
+    <path stroke="#d4a96a" stroke-width="16" d="M206 206 Q256 226 306 206"/>
+    <path stroke="#15171d" stroke-width="28" d="M210 342 Q256 364 302 342"/>
+    <path stroke="#d4a96a" stroke-width="16" d="M210 342 Q256 364 302 342"/>
+  </g>
+</svg>

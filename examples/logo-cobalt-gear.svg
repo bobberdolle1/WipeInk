@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+<defs>
+    <linearGradient id="cg_blue" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#60a5fa"/>
+      <stop offset="50%" stop-color="#2563eb"/>
+      <stop offset="100%" stop-color="#1e3a8a"/>
+    </linearGradient>
+  </defs>
+  <polygon fill="url(#cg_blue)" stroke="#0f172a" stroke-width="9" stroke-linejoin="round" points="430.0,256.0 476.9,278.3 469.6,316.6 417.8,320.1 396.8,358.3 421.6,403.9 393.2,430.6 349.2,402.9 309.8,421.5 303.1,473.0 264.4,477.8 245.1,429.7 202.2,421.5 166.6,459.2 132.4,440.4 145.1,390.1 115.2,358.3 64.2,367.8 47.6,332.5 87.5,299.3 82.0,256.0 35.1,233.7 42.4,195.4 94.2,191.9 115.2,153.7 90.4,108.1 118.8,81.4 162.8,109.1 202.2,90.5 208.9,39.0 247.6,34.2 266.9,82.3 309.8,90.5 345.4,52.8 379.6,71.6 366.9,121.9 396.8,153.7 447.8,144.2 464.4,179.5 424.5,212.7"/>
+  <circle cx="256" cy="256" r="134" fill="#131c2e" stroke="#0f172a" stroke-width="8"/>
+  <g fill="#38bdf8" stroke="#0f172a" stroke-width="6" stroke-linejoin="round">
+    <polygon points="256.0,198.0 278.2,134.0 317.6,148.4 275.3,201.3"/>
+    <polygon points="311.2,238.1 378.9,239.4 377.4,281.3 314.0,257.5"/>
+    <polygon points="290.1,302.9 309.7,367.7 269.4,379.3 272.5,311.6"/>
+    <polygon points="221.9,302.9 166.3,341.6 142.9,306.8 208.2,288.9"/>
+    <polygon points="200.8,238.1 146.8,197.2 172.7,164.1 210.0,220.7"/>
+  </g>
+  <circle cx="256" cy="256" r="58" fill="url(#cg_blue)" stroke="#0f172a" stroke-width="8"/>
+  <circle cx="256" cy="256" r="28" fill="#e0f2fe" stroke="#0f172a" stroke-width="6"/>
+</svg>

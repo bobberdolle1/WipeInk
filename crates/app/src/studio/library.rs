@@ -1,15 +1,21 @@
+mod camo_studio;
 mod gallery;
 mod store;
 
 use std::path::Path;
+use std::sync::Arc;
 
 use eframe::egui;
-use wipeink_core::{art, body};
+use wipeink_core::{
+    art, body,
+    project::{self, Asset, Layer, Project, Source},
+};
 
 use super::{
     Page, Studio,
     i18n::{Lang, tr},
 };
+use camo_studio::CamoStudio;
 use store::Store;
 
 type Text = (&'static str, &'static str);
@@ -19,6 +25,8 @@ pub(super) enum Category {
     #[default]
     All,
     Tattoos,
+    Sleeves,
+    Kits,
     Patterns,
     Camo,
     Logos,
@@ -29,9 +37,11 @@ pub(super) enum Category {
 }
 
 impl Category {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 11] = [
         Self::All,
         Self::Tattoos,
+        Self::Sleeves,
+        Self::Kits,
         Self::Patterns,
         Self::Camo,
         Self::Logos,
@@ -45,6 +55,8 @@ impl Category {
         match self {
             Self::All => tr(lang, "Все", "All"),
             Self::Tattoos => tr(lang, "Татуировки", "Tattoos"),
+            Self::Sleeves => tr(lang, "Рукава", "Sleeves"),
+            Self::Kits => tr(lang, "Комплекты", "Kits"),
             Self::Patterns => tr(lang, "Узоры", "Patterns"),
             Self::Camo => tr(lang, "Камуфляж", "Camo"),
             Self::Logos => tr(lang, "Логотипы", "Logos"),
@@ -82,6 +94,10 @@ const fn design(
 
 pub(super) const fn tattoo(title: Text, description: Text, bytes: &'static [u8]) -> Preset {
     design(Category::Tattoos, title, description, bytes)
+}
+
+pub(super) const fn sleeve(title: Text, description: Text, bytes: &'static [u8]) -> Preset {
+    design(Category::Sleeves, title, description, bytes)
 }
 
 pub(super) const fn camo(
@@ -351,6 +367,429 @@ pub(super) const EXAMPLES: &[Preset] = &[
         ),
         include_bytes!("../../../../examples/wayfinder.svg"),
     ),
+    sleeve(
+        ("Чешуя дракона", "Dragon Scale Sleeve"),
+        (
+            "Алая и стальная чешуя дракона на весь рукав.",
+            "Crimson and steel dragon scale full-sleeve wrap.",
+        ),
+        include_bytes!("../../../../examples/sleeve-dragon-scale.svg"),
+    ),
+    sleeve(
+        ("Кибер-схема", "Cyber Circuit Sleeve"),
+        (
+            "Неоновые дорожки и бронепластины кибер-рукава.",
+            "Cyan circuit traces across dark cyber armor plates.",
+        ),
+        include_bytes!("../../../../examples/sleeve-cyber-circuit.svg"),
+    ),
+    sleeve(
+        ("Скандинавские руны", "Nordic Runes Sleeve"),
+        (
+            "Бронзовая вязь и рунический орнамент.",
+            "Bronze knotwork and carved Nordic runes.",
+        ),
+        include_bytes!("../../../../examples/sleeve-nordic-runes.svg"),
+    ),
+    sleeve(
+        ("Волны Они", "Oni Waves Sleeve"),
+        (
+            "Японские штормовые волны и лик демона.",
+            "Stormy Japanese waves paired with an Oni motif.",
+        ),
+        include_bytes!("../../../../examples/sleeve-oni-waves.svg"),
+    ),
+    sleeve(
+        ("Шипы и роза", "Barbed Rose Sleeve"),
+        (
+            "Алые розы в колючей проволоке.",
+            "Crimson roses entangled in barbed wire.",
+        ),
+        include_bytes!("../../../../examples/sleeve-barbed-rose.svg"),
+    ),
+    sleeve(
+        ("Трайбл-пламя", "Tribal Flame Sleeve"),
+        (
+            "Острые языки градиентного пламени.",
+            "Sharp tribal flames in amber and crimson.",
+        ),
+        include_bytes!("../../../../examples/sleeve-tribal-flame.svg"),
+    ),
+    tattoo(
+        ("Маска Они", "Oni Mask"),
+        (
+            "Алая маска демона с рогами и клыками.",
+            "Crimson demon mask with horns and fangs.",
+        ),
+        include_bytes!("../../../../examples/tattoo-oni-mask.svg"),
+    ),
+    tattoo(
+        ("Волчий герб", "Wolf Crest"),
+        (
+            "Симметричная голова волка в стальной палитре.",
+            "Symmetrical wolf emblem in slate steel tones.",
+        ),
+        include_bytes!("../../../../examples/tattoo-wolf-crest.svg"),
+    ),
+    tattoo(
+        ("Коронованный череп", "Crowned Skull"),
+        (
+            "Костяной череп под золотой короной.",
+            "Bone skull beneath a spiked golden crown.",
+        ),
+        include_bytes!("../../../../examples/tattoo-skull-crown.svg"),
+    ),
+    tattoo(
+        ("Феникс", "Phoenix"),
+        (
+            "Пылающая птица с расправленными крыльями.",
+            "Blazing phoenix rising with spread wings.",
+        ),
+        include_bytes!("../../../../examples/tattoo-phoenix.svg"),
+    ),
+    tattoo(
+        ("Якорь с канатом", "Anchor & Rope"),
+        (
+            "Стальной морской якорь, обвитый канатом.",
+            "Steel naval anchor wrapped in heavy rope.",
+        ),
+        include_bytes!("../../../../examples/tattoo-anchor-rope.svg"),
+    ),
+    tattoo(
+        ("Катана и луна", "Katana Moon"),
+        (
+            "Клинок катаны на фоне огненной луны.",
+            "Katana blade crossing a glowing crimson moon.",
+        ),
+        include_bytes!("../../../../examples/tattoo-katana-moon.svg"),
+    ),
+    tattoo(
+        ("Паутина", "Spider Web"),
+        (
+            "Графичная радиальная паутина.",
+            "Crisp blackwork radial spider web.",
+        ),
+        include_bytes!("../../../../examples/tattoo-spider-web.svg"),
+    ),
+    tattoo(
+        ("Роза ветров", "Compass Rose"),
+        (
+            "Золотая звезда навигатора.",
+            "Golden nautical compass star.",
+        ),
+        include_bytes!("../../../../examples/tattoo-compass-rose.svg"),
+    ),
+    design(
+        Category::Logos,
+        ("Щит опасности", "Hazard Shield"),
+        (
+            "Жёлто-чёрный тактический щит тревоги.",
+            "Yellow and black tactical hazard shield.",
+        ),
+        include_bytes!("../../../../examples/logo-hazard-shield.svg"),
+    ),
+    design(
+        Category::Logos,
+        ("Железный медведь", "Iron Bear"),
+        (
+            "Металлический профиль медведя.",
+            "Brushed steel bear emblem.",
+        ),
+        include_bytes!("../../../../examples/logo-iron-bear.svg"),
+    ),
+    design(
+        Category::Logos,
+        ("Молния Вольт", "Volt Bolt"),
+        (
+            "Ярко-золотой разряд молнии.",
+            "High-voltage golden lightning emblem.",
+        ),
+        include_bytes!("../../../../examples/logo-volt-bolt.svg"),
+    ),
+    design(
+        Category::Logos,
+        ("Спартанский шлем", "Spartan Helm"),
+        (
+            "Бронзовый шлем с гребнем.",
+            "Bronze crested spartan helmet.",
+        ),
+        include_bytes!("../../../../examples/logo-spartan-helm.svg"),
+    ),
+    design(
+        Category::Logos,
+        ("Кобальтовая шестерня", "Cobalt Gear"),
+        (
+            "Индустриальная шестерня в синих тонах.",
+            "Cobalt blue industrial gear crest.",
+        ),
+        include_bytes!("../../../../examples/logo-cobalt-gear.svg"),
+    ),
+    design(
+        Category::Patterns,
+        ("Гекса-броня", "Hex Armor"),
+        (
+            "Тёмные шестиугольные ячейки композитной брони.",
+            "Dark hexagonal composite armor plates.",
+        ),
+        include_bytes!("../../../../examples/pattern-hex-armor.svg"),
+    ),
+    design(
+        Category::Patterns,
+        ("Сэйгайха", "Seigaiha Waves"),
+        (
+            "Традиционные японские концентрические волны.",
+            "Traditional Japanese concentric wave pattern.",
+        ),
+        include_bytes!("../../../../examples/pattern-japanese-seigaiha.svg"),
+    ),
+    design(
+        Category::Patterns,
+        ("Опасные полосы", "Hazard Stripes"),
+        (
+            "Диагональная жёлто-чёрная предупреждающая разметка.",
+            "Diagonal yellow and charcoal hazard stripes.",
+        ),
+        include_bytes!("../../../../examples/pattern-hazard-stripes.svg"),
+    ),
+    design(
+        Category::Lettering,
+        ("Рейд · RAID", "RAID"),
+        (
+            "Огненная надпись для рейдового отряда.",
+            "Fiery stencil lettering for raid squads.",
+        ),
+        include_bytes!("../../../../examples/lettering-raid.svg"),
+    ),
+    design(
+        Category::Lettering,
+        ("Сейф · SAFE", "SAFE"),
+        (
+            "Изумрудная метка безопасной зоны.",
+            "Emerald tag for safe zones and bases.",
+        ),
+        include_bytes!("../../../../examples/lettering-safe.svg"),
+    ),
+    design(
+        Category::Lettering,
+        ("ГГ · GG", "GG"),
+        ("Неоновый градиентный тег.", "Neon cyan-to-magenta GG tag."),
+        include_bytes!("../../../../examples/lettering-gg.svg"),
+    ),
+];
+
+#[derive(Clone, Copy)]
+pub(super) struct KitLayer {
+    pub(super) name: Text,
+    pub(super) bytes: &'static [u8],
+    pub(super) region: body::Region,
+    pub(super) mode: body::Mode,
+    pub(super) scale: f32,
+    pub(super) offset: [f32; 2],
+    pub(super) mirror: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PresetKit {
+    pub(super) id: &'static str,
+    pub(super) title: Text,
+    pub(super) description: Text,
+    pub(super) layers: &'static [KitLayer],
+}
+
+pub(super) const KITS: &[PresetKit] = &[
+    PresetKit {
+        id: "cyber-raider",
+        title: ("Кибер-рейдер", "Cyber Raider"),
+        description: (
+            "Щит на грудь, тег RAID на спину и парные кибер-рукава.",
+            "Hazard shield chest, RAID back tag, and mirrored cyber sleeves.",
+        ),
+        layers: &[
+            KitLayer {
+                name: ("Щит опасности", "Hazard Shield"),
+                bytes: include_bytes!("../../../../examples/logo-hazard-shield.svg"),
+                region: body::Region::Chest,
+                mode: body::Mode::Fit,
+                scale: 0.9,
+                offset: [0.0, 0.0],
+                mirror: false,
+            },
+            KitLayer {
+                name: ("Рейд · RAID", "RAID"),
+                bytes: include_bytes!("../../../../examples/lettering-raid.svg"),
+                region: body::Region::UpperBack,
+                mode: body::Mode::Fit,
+                scale: 1.0,
+                offset: [0.0, -0.05],
+                mirror: false,
+            },
+            KitLayer {
+                name: ("Кибер-схема (Л)", "Cyber Circuit (L)"),
+                bytes: include_bytes!("../../../../examples/sleeve-cyber-circuit.svg"),
+                region: body::Region::LeftUpperArm,
+                mode: body::Mode::Fit,
+                scale: 1.0,
+                offset: [0.0, 0.0],
+                mirror: false,
+            },
+            KitLayer {
+                name: ("Кибер-схема (П)", "Cyber Circuit (R)"),
+                bytes: include_bytes!("../../../../examples/sleeve-cyber-circuit.svg"),
+                region: body::Region::LeftUpperArm.mirrored(),
+                mode: body::Mode::Fit,
+                scale: 1.0,
+                offset: [0.0, 0.0],
+                mirror: true,
+            },
+        ],
+    },
+    PresetKit {
+        id: "nordic-warrior",
+        title: ("Северный воин", "Nordic Warrior"),
+        description: (
+            "Волчий герб, ворон на спине и скандинавские руны на обеих руках.",
+            "Wolf crest chest, raven back piece, and mirrored rune sleeves.",
+        ),
+        layers: &[
+            KitLayer {
+                name: ("Волчий герб", "Wolf Crest"),
+                bytes: include_bytes!("../../../../examples/tattoo-wolf-crest.svg"),
+                region: body::Region::Chest,
+                mode: body::Mode::Fit,
+                scale: 0.95,
+                offset: [0.0, 0.0],
+                mirror: false,
+            },
+            KitLayer {
+                name: ("Ворон", "Raven"),
+                bytes: include_bytes!("../../../../examples/tattoo-raven.svg"),
+                region: body::Region::UpperBack,
+                mode: body::Mode::Fit,
+                scale: 1.0,
+                offset: [0.0, 0.0],
+                mirror: false,
+            },
+            KitLayer {
+                name: ("Скандинавские руны (Л)", "Nordic Runes (L)"),
+                bytes: include_bytes!("../../../../examples/sleeve-nordic-runes.svg"),
+                region: body::Region::LeftUpperArm,
+                mode: body::Mode::Fit,
+                scale: 1.0,
+                offset: [0.0, 0.0],
+                mirror: false,
+            },
+            KitLayer {
+                name: ("Скандинавские руны (П)", "Nordic Runes (R)"),
+                bytes: include_bytes!("../../../../examples/sleeve-nordic-runes.svg"),
+                region: body::Region::LeftUpperArm.mirrored(),
+                mode: body::Mode::Fit,
+                scale: 1.0,
+                offset: [0.0, 0.0],
+                mirror: true,
+            },
+        ],
+    },
+    PresetKit {
+        id: "storm-yakuza",
+        title: ("Шторм Якудза", "Storm Yakuza"),
+        description: (
+            "Маска Они, карп кои на спину, катана и парные рукава с волнами.",
+            "Oni mask chest, koi back, katana abdomen, and mirrored wave sleeves.",
+        ),
+        layers: &[
+            KitLayer {
+                name: ("Маска Они", "Oni Mask"),
+                bytes: include_bytes!("../../../../examples/tattoo-oni-mask.svg"),
+                region: body::Region::Chest,
+                mode: body::Mode::Fit,
+                scale: 0.9,
+                offset: [0.0, 0.0],
+                mirror: false,
+            },
+            KitLayer {
+                name: ("Карп кои", "Koi"),
+                bytes: include_bytes!("../../../../examples/tattoo-koi.svg"),
+                region: body::Region::UpperBack,
+                mode: body::Mode::Fit,
+                scale: 1.0,
+                offset: [0.0, 0.0],
+                mirror: false,
+            },
+            KitLayer {
+                name: ("Катана и луна", "Katana Moon"),
+                bytes: include_bytes!("../../../../examples/tattoo-katana-moon.svg"),
+                region: body::Region::Abdomen,
+                mode: body::Mode::Fit,
+                scale: 0.85,
+                offset: [0.0, 0.0],
+                mirror: false,
+            },
+            KitLayer {
+                name: ("Волны Они (Л)", "Oni Waves (L)"),
+                bytes: include_bytes!("../../../../examples/sleeve-oni-waves.svg"),
+                region: body::Region::LeftForearm,
+                mode: body::Mode::Fit,
+                scale: 1.0,
+                offset: [0.0, 0.0],
+                mirror: false,
+            },
+            KitLayer {
+                name: ("Волны Они (П)", "Oni Waves (R)"),
+                bytes: include_bytes!("../../../../examples/sleeve-oni-waves.svg"),
+                region: body::Region::LeftForearm.mirrored(),
+                mode: body::Mode::Fit,
+                scale: 1.0,
+                offset: [0.0, 0.0],
+                mirror: true,
+            },
+        ],
+    },
+    PresetKit {
+        id: "tactical-camo",
+        title: ("Тактический камуфляж", "Tactical Camo Kit"),
+        description: (
+            "Мультикам на торс и гекса-броня на оба предплечья.",
+            "MultiCam torso wrap with mirrored hex armor sleeves.",
+        ),
+        layers: &[
+            KitLayer {
+                name: ("Камуфляж MultiCam (грудь)", "MultiCam (Chest)"),
+                bytes: include_bytes!("../../../../examples/camo-multicam.svg"),
+                region: body::Region::Chest,
+                mode: body::Mode::Fill,
+                scale: 1.0,
+                offset: [0.0, 0.0],
+                mirror: false,
+            },
+            KitLayer {
+                name: ("Камуфляж MultiCam (спина)", "MultiCam (Back)"),
+                bytes: include_bytes!("../../../../examples/camo-multicam.svg"),
+                region: body::Region::UpperBack,
+                mode: body::Mode::Fill,
+                scale: 1.0,
+                offset: [0.0, 0.0],
+                mirror: false,
+            },
+            KitLayer {
+                name: ("Гекса-броня (Л)", "Hex Armor (L)"),
+                bytes: include_bytes!("../../../../examples/pattern-hex-armor.svg"),
+                region: body::Region::LeftUpperArm,
+                mode: body::Mode::Fill,
+                scale: 1.0,
+                offset: [0.0, 0.0],
+                mirror: false,
+            },
+            KitLayer {
+                name: ("Гекса-броня (П)", "Hex Armor (R)"),
+                bytes: include_bytes!("../../../../examples/pattern-hex-armor.svg"),
+                region: body::Region::LeftUpperArm.mirrored(),
+                mode: body::Mode::Fill,
+                scale: 1.0,
+                offset: [0.0, 0.0],
+                mirror: true,
+            },
+        ],
+    },
 ];
 
 // Only the two display languages vary; saved references never use a translated label or grid offset.
@@ -371,6 +810,7 @@ pub(super) struct Library {
     large: Option<Option<egui::TextureHandle>>,
     dark_preview: bool,
     pending: Option<store::Job>,
+    camo: CamoStudio,
 }
 
 impl Default for Library {
@@ -391,6 +831,7 @@ impl Library {
             large: None,
             dark_preview: false,
             pending: None,
+            camo: CamoStudio::default(),
         }
     }
 
@@ -540,6 +981,117 @@ impl Studio {
             )),
         }
     }
+
+    pub(super) fn apply_kit(&mut self, kit: &PresetKit, jump_to_paint: bool) {
+        let lang = self.prefs.lang;
+        if self.project.layers.len() + kit.layers.len() > project::MAX_LAYERS {
+            self.fail(tr(
+                lang,
+                "Достигнут лимит слоёв проекта. Удалите лишние слои.",
+                "Project layer limit reached.",
+            ));
+            return;
+        }
+        let mut decoded_assets: Vec<(*const u8, usize, Text, Arc<image::RgbaImage>)> = Vec::new();
+        let mut added_pixels: u64 = 0;
+        let mut layer_specs = Vec::with_capacity(kit.layers.len());
+        for layer in kit.layers {
+            let ptr = layer.bytes.as_ptr();
+            let asset_offset = if let Some((_, offset, _, _)) = decoded_assets
+                .iter()
+                .find(|(seen_ptr, _, _, _)| *seen_ptr == ptr)
+            {
+                *offset
+            } else {
+                let image = match art::decode(layer.bytes) {
+                    Ok(image) => image,
+                    Err(error) => {
+                        self.fail(format!(
+                            "{}: {error}",
+                            tr(
+                                lang,
+                                "Не удалось прочитать дизайн",
+                                "Could not decode design"
+                            )
+                        ));
+                        return;
+                    }
+                };
+                added_pixels += u64::from(image.width()) * u64::from(image.height());
+                let offset = decoded_assets.len();
+                decoded_assets.push((ptr, offset, layer.name, Arc::new(image)));
+                offset
+            };
+            layer_specs.push((layer, asset_offset));
+        }
+        let current_pixels: u64 = self
+            .project
+            .assets
+            .iter()
+            .map(|asset| u64::from(asset.image.width()) * u64::from(asset.image.height()))
+            .sum();
+        if self.project.assets.len() + decoded_assets.len() > project::MAX_ASSETS
+            || current_pixels + added_pixels > project::MAX_TOTAL_PIXELS
+        {
+            self.fail(tr(
+                lang,
+                "Достигнут лимит слоёв проекта. Удалите лишние слои.",
+                "Project image budget reached.",
+            ));
+            return;
+        }
+
+        self.checkpoint();
+        let base_asset = self.project.assets.len();
+        if self.project.assets.is_empty() || self.project.title == Project::default().title {
+            self.project.title = tr(lang, kit.title.0, kit.title.1).to_owned();
+        }
+        for (_, _, asset_name, image) in decoded_assets {
+            self.project.assets.push(Asset {
+                name: tr(lang, asset_name.0, asset_name.1).to_owned(),
+                image,
+            });
+        }
+        for (layer, asset_offset) in layer_specs {
+            self.project.layers.push(Layer {
+                asset: base_asset + asset_offset,
+                name: tr(lang, layer.name.0, layer.name.1).to_owned(),
+                settings: art::Adjustments {
+                    style: art::Style::FullColor,
+                    ..Default::default()
+                },
+                placement: body::Placement {
+                    region: layer.region,
+                    scale: layer.scale,
+                    rotation: 0.0,
+                    offset: layer.offset,
+                    mirror: layer.mirror,
+                    mode: layer.mode,
+                },
+                ..Layer::default()
+            });
+        }
+        self.project.source = Source::Mannequin;
+        self.prefs.source = Source::Mannequin;
+        self.prefs.save();
+        self.textures.layout = None;
+        self.project.selected = self.project.layers.len() - 1;
+        #[cfg(windows)]
+        {
+            self.external_paint.solid = false;
+        }
+        self.page = if jump_to_paint {
+            Page::Paint
+        } else {
+            Page::Designer
+        };
+        self.changed();
+        self.tell(format!(
+            "{}: {}",
+            tr(lang, "Комплект применён", "Kit applied"),
+            tr(lang, kit.title.0, kit.title.1)
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -548,6 +1100,7 @@ mod tests {
 
     #[test]
     fn artwork_decodes_with_distinct_keys_visible_shapes_and_opaque_camo() {
+        assert_eq!(EXAMPLES.len(), 55);
         let mut keys = std::collections::HashSet::new();
         for p in EXAMPLES {
             let name = p.title.1;
@@ -584,5 +1137,43 @@ mod tests {
         library.query = "КАМУФЛЯЖ".into();
         library.results();
         assert!(library.results.is_empty());
+    }
+
+    #[test]
+    fn kits_decode_layers_and_mirror_arm_regions() {
+        assert_eq!(KITS.len(), 4);
+        let mut ids = std::collections::HashSet::new();
+        for kit in KITS {
+            assert!(ids.insert(kit.id), "duplicate kit id: {}", kit.id);
+            assert!(
+                (3..=5).contains(&kit.layers.len()),
+                "kit {} has {} layers",
+                kit.id,
+                kit.layers.len()
+            );
+            let mut has_left = false;
+            let mut has_mirrored_right = false;
+            for layer in kit.layers {
+                let decoded =
+                    art::decode(layer.bytes).unwrap_or_else(|e| panic!("{}: {e}", kit.id));
+                assert!(decoded.width() >= 64 && decoded.height() >= 64);
+                match layer.region {
+                    body::Region::LeftUpperArm | body::Region::LeftForearm => {
+                        has_left = true;
+                        assert!(!layer.mirror);
+                    }
+                    body::Region::RightUpperArm | body::Region::RightForearm => {
+                        has_mirrored_right = true;
+                        assert!(layer.mirror);
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                has_left && has_mirrored_right,
+                "kit {} missing arm pair",
+                kit.id
+            );
+        }
     }
 }

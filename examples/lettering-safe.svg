@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="256" viewBox="0 0 640 256">
+<defs>
+    <linearGradient id="ls_grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#6ee7b7"/>
+      <stop offset="55%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#047857"/>
+    </linearGradient>
+  </defs>
+  <path fill="#11221c" stroke="#34d399" stroke-width="5" stroke-linejoin="round" d="M52 200 H588 L566 226 H74 Z"/>
+  <g fill="url(#ls_grad)" fill-rule="evenodd" stroke="#111d19" stroke-width="10" stroke-linejoin="round">
+    <path d="M58 44 H172 V78 H96 V98 H154 L174 118 V168 L154 188 H58 V154 H136 V132 H78 L58 112 V44 Z"/>
+    <path d="M236 44 H288 L330 188 H286 L278 158 H246 L238 188 H194 Z M252 128 H272 L262 82 Z"/>
+    <path d="M352 44 H462 V78 H392 V102 H446 V134 H392 V188 H352 Z"/>
+    <path d="M482 44 H590 V78 H522 V98 H576 V130 H522 V154 H590 V188 H482 Z"/>
+  </g>
+  <g fill="none" stroke="#d1fae5" stroke-width="4" stroke-linecap="round">
+    <line x1="68" y1="54" x2="160" y2="54"/>
+    <line x1="244" y1="54" x2="280" y2="54"/>
+    <line x1="362" y1="54" x2="450" y2="54"/>
+    <line x1="492" y1="54" x2="578" y2="54"/>
+  </g>
+</svg>

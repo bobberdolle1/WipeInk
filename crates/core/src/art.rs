@@ -1182,10 +1182,31 @@ fn nearest(nodes: &[PaletteNode], target: Lab) -> usize {
     best.1
 }
 
+/// Palette quantization dithering strategy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DitherMode {
+    #[default]
+    None,
+    OrderedBayer,
+    FloydSteinberg,
+}
+
+const BAYER_2X2: [[u8; 2]; 2] = [[0, 2], [3, 1]];
+
 /// Maps visible RGB to the closest palette entry in OKLab, preserving source alpha. The first
 /// entry wins a color tie. An empty palette leaves the artwork unchanged. Dithering diffuses only
 /// color error (not alpha), on alternating scan directions to reduce directional artifacts.
 pub fn quantize(img: &RgbaImage, palette: &Palette, dither: bool) -> RgbaImage {
+    let mode = if dither {
+        DitherMode::FloydSteinberg
+    } else {
+        DitherMode::None
+    };
+    quantize_with_mode(img, palette, mode)
+}
+
+/// Maps visible RGB to the closest palette entry in OKLab using the specified [`DitherMode`].
+pub fn quantize_with_mode(img: &RgbaImage, palette: &Palette, mode: DitherMode) -> RgbaImage {
     let colors = &palette.colors[..palette.colors.len().min(MAX_PALETTE_COLORS)];
     let mut result = img.clone();
     if colors.is_empty() || img.is_empty() {
@@ -1202,38 +1223,84 @@ pub fn quantize(img: &RgbaImage, palette: &Palette, dither: bool) -> RgbaImage {
         .enumerate()
         .map(|(index, lab)| PaletteNode { lab, index })
         .collect();
-    if dither {
-        diffuse(&mut result, colors, &labs, &nodes);
-    } else {
-        let map = |data: &mut [u8]| {
-            let mut cache = [0_u32; 4096];
-            for pixel in data
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .filter(|pixel| pixel[3] != 0)
-            {
-                let rgb = [pixel[0], pixel[1], pixel[2]];
-                let key = u32::from_be_bytes([0, rgb[0], rgb[1], rgb[2]]);
-                let slot = (key.wrapping_mul(0x9E37_79B9) >> 20) as usize;
-                let entry = cache[slot].wrapping_sub(1);
-                let index = if cache[slot] != 0 && entry >> 8 == key {
-                    (entry & 255) as usize
-                } else {
-                    let index = nearest(&nodes, oklab(rgb));
-                    cache[slot] = ((key << 8) | index as u32).wrapping_add(1);
-                    index
-                };
-                pixel[..3].copy_from_slice(&colors[index]);
+    match mode {
+        DitherMode::FloydSteinberg => diffuse(&mut result, colors, &labs, &nodes),
+        DitherMode::OrderedBayer => ordered_bayer(&mut result, colors, &nodes),
+        DitherMode::None => {
+            let map = |data: &mut [u8]| {
+                let mut cache = [0_u32; 4096];
+                for pixel in data
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .filter(|pixel| pixel[3] != 0)
+                {
+                    let rgb = [pixel[0], pixel[1], pixel[2]];
+                    let key = u32::from_be_bytes([0, rgb[0], rgb[1], rgb[2]]);
+                    let slot = (key.wrapping_mul(0x9E37_79B9) >> 20) as usize;
+                    let entry = cache[slot].wrapping_sub(1);
+                    let index = if cache[slot] != 0 && entry >> 8 == key {
+                        (entry & 255) as usize
+                    } else {
+                        let index = nearest(&nodes, oklab(rgb));
+                        cache[slot] = ((key << 8) | index as u32).wrapping_add(1);
+                        index
+                    };
+                    pixel[..3].copy_from_slice(&colors[index]);
+                }
+            };
+            if result.len() >= 512 * 512 * 4 {
+                result.par_chunks_mut(128 * 1024).for_each(map);
+            } else {
+                map(&mut result);
             }
-        };
-        if result.len() >= 512 * 512 * 4 {
-            result.par_chunks_mut(128 * 1024).for_each(map);
-        } else {
-            map(&mut result);
         }
     }
     result
+}
+
+fn ordered_bayer(img: &mut RgbaImage, colors: &[[u8; 3]], nodes: &[PaletteNode]) {
+    let width = img.width() as usize;
+    let stride = width * 4;
+    let map_row = |y: usize, row: &mut [u8], cache: &mut [u64; 4096]| {
+        let bayer_row = BAYER_2X2[y & 1];
+        for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if pixel[3] == 0 {
+                continue;
+            }
+            let bayer = bayer_row[x & 1];
+            let key = (u64::from(bayer) << 24)
+                | (u64::from(pixel[0]) << 16)
+                | (u64::from(pixel[1]) << 8)
+                | u64::from(pixel[2]);
+            let slot = ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) & 4095) as usize;
+            let entry = cache[slot].wrapping_sub(1);
+            let index = if cache[slot] != 0 && (entry >> 8) == key {
+                (entry & 255) as usize
+            } else {
+                let offset = ((bayer as f32 / 4.0) - 0.375) * 32.0;
+                let rgb = [
+                    byte(f32::from(pixel[0]) + offset),
+                    byte(f32::from(pixel[1]) + offset),
+                    byte(f32::from(pixel[2]) + offset),
+                ];
+                let index = nearest(nodes, oklab(rgb));
+                cache[slot] = ((key << 8) | index as u64).wrapping_add(1);
+                index
+            };
+            pixel[..3].copy_from_slice(&colors[index]);
+        }
+    };
+    if img.len() >= 512 * 512 * 4 {
+        img.par_chunks_mut(stride)
+            .enumerate()
+            .for_each_init(|| [0_u64; 4096], |cache, (y, row)| map_row(y, row, cache));
+    } else {
+        let mut cache = [0_u64; 4096];
+        for (y, row) in img.chunks_exact_mut(stride).enumerate() {
+            map_row(y, row, &mut cache);
+        }
+    }
 }
 
 fn diffuse(img: &mut RgbaImage, colors: &[[u8; 3]], labs: &[Lab], nodes: &[PaletteNode]) {
@@ -1531,5 +1598,38 @@ mod tests {
             ),
             Err(ArtError::ProfileContents)
         ));
+    }
+
+    #[test]
+    fn ordered_bayer_dithering_is_deterministic_and_uses_valid_palette_colors() {
+        let palette = Palette::default();
+        let img = RgbaImage::from_fn(24, 16, |x, y| {
+            if x == 12 {
+                Rgba([10, 20, 30, 0])
+            } else {
+                Rgba([(x * 10) as u8, (y * 15) as u8, 112, 255])
+            }
+        });
+        let first = quantize_with_mode(&img, &palette, DitherMode::OrderedBayer);
+        let second = quantize_with_mode(&img, &palette, DitherMode::OrderedBayer);
+        assert_eq!(first, second);
+        assert!(first.enumerate_pixels().all(|(x, y, p)| {
+            if x == 12 {
+                p == img.get_pixel(x, y)
+            } else {
+                p[3] == 255 && palette.colors.contains(&rgb(p))
+            }
+        }));
+
+        // Mid-gray near the perceptual midpoint produces a periodic 2x2 Bayer pattern.
+        let bw = Palette {
+            name: "BW".into(),
+            colors: vec![[0; 3], [255; 3]],
+        };
+        let gray = RgbaImage::from_pixel(4, 4, Rgba([108, 108, 108, 255]));
+        let dithered = quantize_with_mode(&gray, &bw, DitherMode::OrderedBayer);
+        let has_black = dithered.pixels().any(|p| p.0 == [0, 0, 0, 255]);
+        let has_white = dithered.pixels().any(|p| p.0 == [255, 255, 255, 255]);
+        assert!(has_black && has_white);
     }
 }

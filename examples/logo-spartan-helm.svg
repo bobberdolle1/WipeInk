@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+<defs>
+    <linearGradient id="sh_bronze" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#f6d57a"/>
+      <stop offset="55%" stop-color="#c98b2b"/>
+      <stop offset="100%" stop-color="#784b11"/>
+    </linearGradient>
+    <linearGradient id="sh_plume" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f24b4b"/>
+      <stop offset="100%" stop-color="#96161c"/>
+    </linearGradient>
+  </defs>
+  <circle cx="256" cy="272" r="196" fill="#171922" stroke="#c98b2b" stroke-width="10"/>
+  <circle cx="256" cy="272" r="168" fill="#8f1820" stroke="#12141b" stroke-width="6"/>
+  <g stroke="#12141b" stroke-width="8" stroke-linejoin="round">
+    <path fill="url(#sh_plume)" d="M126 168 C138 66 246 28 358 64 C412 82 440 132 424 188 C390 150 356 146 334 156 C312 108 214 98 164 166 Z"/>
+    <path fill="url(#sh_bronze)" d="M160 170 C196 122 292 120 338 160 L322 184 C284 154 206 154 174 188 Z"/>
+    <path fill="url(#sh_bronze)" d="M154 218 C154 148 358 148 358 218 L372 346 L316 426 L278 408 L294 310 L268 310 L268 378 L244 378 L244 310 L218 310 L234 408 L196 426 L140 346 Z"/>
+    <path fill="#12141b" d="M174 244 L242 266 L242 384 L222 384 L214 310 L178 296 Z"/>
+    <path fill="#12141b" d="M338 244 L270 266 L270 384 L290 384 L298 310 L334 296 Z"/>
+  </g>
+</svg>

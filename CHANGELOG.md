@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.0 (Speed, Square Brush & Creative Studio Update)
+
+- **Line Tool (`Shift+LMB`) & Square Brush #4:** Signs and paintings now use Rust's Square Brush (#4) and `Shift+LMB` straight-line spans, cutting stroke counts and paint times dramatically while guarding tool selection (`hard_brush` and `square_brush`) and native canvas texel pitch.
+- **Tattoo Skin Accuracy & Orbit Stability:** Added linear-RGB Core/Skin ink blending (`srgb_to_linear` / `linear_to_srgb`), 0.95 Tattoo Chair probe opacity ratio, grazing-edge silhouette erosion, optional 2x2 Ordered Bayer dithering to avoid Rust PNG `CheckSize` limits, and CyclePose T-pose guidance.
+- **Camo Studio:** Added an interactive procedural camouflage generator in Library with 6 patterns (`Woodland`, `Digital EMR`, `MultiCam`, `Splinter`, `Tiger Stripe`, `Hex Tech`), 6 biome presets plus custom 4-color pickers, scale/seed controls, live preview, and 512x512 export to Paint, Editor, or Custom Designs.
+- **Sleeves & Tattoo Kits:** Expanded the built-in Library to 55 presets with a dedicated **Sleeves** category and 4 multi-layer mannequin **Kits** (`Cyber Raider`, `Nordic Warrior`, `Storm Yakuza`, `Tactical Camo Kit`).
+- **Mirror Symmetry:** Added **Mirror pair** in Editor layer actions and body mannequin properties to duplicate a layer onto the opposite body region with mirrored artwork and negated X offset, plus a **Center** reset button.
+
 ## 0.4.2 (Experience Update)
 
 - **Home:** Start a tattoo, camo design, image or clan tag. Open a recent project or recover a draft. The sidebar separates editing, the library, painting, projects, settings and help.

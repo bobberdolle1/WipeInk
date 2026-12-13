@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+<rect width="512" height="512" fill="#17191f"/>
+  <g fill="#f5b818">
+    <polygon points="-192,-64 -128,-64 -64,-128 -64,-192"/>
+    <polygon points="-64,-64 0,-64 -64,0 -64,-64"/>
+    <polygon points="64,-64 128,-64 -64,128 -64,64"/>
+    <polygon points="192,-64 256,-64 -64,256 -64,192"/>
+    <polygon points="320,-64 384,-64 -64,384 -64,320"/>
+    <polygon points="448,-64 512,-64 -64,512 -64,448"/>
+    <polygon points="576,-64 640,-64 -64,640 -64,576"/>
+    <polygon points="704,-64 768,-64 -64,768 -64,704"/>
+    <polygon points="832,-64 896,-64 -64,896 -64,832"/>
+    <polygon points="960,-64 1024,-64 -64,1024 -64,960"/>
+    <polygon points="1088,-64 1152,-64 -64,1152 -64,1088"/>
+  </g>
+  <g fill="none" stroke-width="5">
+    <line x1="-182" y1="-64" x2="-64" y2="-182" stroke="#ffda59"/>
+    <line x1="-138" y1="-64" x2="-64" y2="-138" stroke="#c28308"/>
+    <line x1="-54" y1="-64" x2="-64" y2="-54" stroke="#ffda59"/>
+    <line x1="-10" y1="-64" x2="-64" y2="-10" stroke="#c28308"/>
+    <line x1="74" y1="-64" x2="-64" y2="74" stroke="#ffda59"/>
+    <line x1="118" y1="-64" x2="-64" y2="118" stroke="#c28308"/>
+    <line x1="202" y1="-64" x2="-64" y2="202" stroke="#ffda59"/>
+    <line x1="246" y1="-64" x2="-64" y2="246" stroke="#c28308"/>
+    <line x1="330" y1="-64" x2="-64" y2="330" stroke="#ffda59"/>
+    <line x1="374" y1="-64" x2="-64" y2="374" stroke="#c28308"/>
+    <line x1="458" y1="-64" x2="-64" y2="458" stroke="#ffda59"/>
+    <line x1="502" y1="-64" x2="-64" y2="502" stroke="#c28308"/>
+    <line x1="586" y1="-64" x2="-64" y2="586" stroke="#ffda59"/>
+    <line x1="630" y1="-64" x2="-64" y2="630" stroke="#c28308"/>
+    <line x1="714" y1="-64" x2="-64" y2="714" stroke="#ffda59"/>
+    <line x1="758" y1="-64" x2="-64" y2="758" stroke="#c28308"/>
+    <line x1="842" y1="-64" x2="-64" y2="842" stroke="#ffda59"/>
+    <line x1="886" y1="-64" x2="-64" y2="886" stroke="#c28308"/>
+    <line x1="970" y1="-64" x2="-64" y2="970" stroke="#ffda59"/>
+    <line x1="1014" y1="-64" x2="-64" y2="1014" stroke="#c28308"/>
+    <line x1="1098" y1="-64" x2="-64" y2="1098" stroke="#ffda59"/>
+    <line x1="1142" y1="-64" x2="-64" y2="1142" stroke="#c28308"/>
+  </g>
+  <g fill="#2d323e" stroke="#0d0e12" stroke-width="2.5">
+    <circle cx="32" cy="32" r="6"/>
+    <circle cx="32" cy="160" r="6"/>
+    <circle cx="32" cy="288" r="6"/>
+    <circle cx="32" cy="416" r="6"/>
+    <circle cx="160" cy="32" r="6"/>
+    <circle cx="160" cy="160" r="6"/>
+    <circle cx="160" cy="288" r="6"/>
+    <circle cx="160" cy="416" r="6"/>
+    <circle cx="288" cy="32" r="6"/>
+    <circle cx="288" cy="160" r="6"/>
+    <circle cx="288" cy="288" r="6"/>
+    <circle cx="288" cy="416" r="6"/>
+    <circle cx="416" cy="32" r="6"/>
+    <circle cx="416" cy="160" r="6"/>
+    <circle cx="416" cy="288" r="6"/>
+    <circle cx="416" cy="416" r="6"/>
+  </g>
+</svg>

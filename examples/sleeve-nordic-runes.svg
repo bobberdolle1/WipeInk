@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="640" viewBox="0 0 240 640">
+<defs>
+    <linearGradient id="nr_stone" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#22252d"/>
+      <stop offset="50%" stop-color="#373c48"/>
+      <stop offset="100%" stop-color="#1b1e25"/>
+    </linearGradient>
+    <linearGradient id="nr_bronze" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f2ca6b"/>
+      <stop offset="50%" stop-color="#c98e32"/>
+      <stop offset="100%" stop-color="#7c5116"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#nr_stone)" stroke="#121419" stroke-width="5" stroke-linejoin="round" d="M120 18 L194 64 L194 576 L120 622 L46 576 L46 64 Z"/>
+  <g fill="none" stroke="url(#nr_bronze)" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M62 76 L62 564 M178 76 L178 564"/>
+    <path d="M120 36 L176 70 L120 104 L64 70 Z"/>
+    <path d="M120 536 L176 570 L120 604 L64 570 Z"/>
+  </g>
+  <circle cx="120" cy="194" r="74" fill="#171a21" stroke="url(#nr_bronze)" stroke-width="7"/>
+  <circle cx="120" cy="194" r="58" fill="none" stroke="#efe4ce" stroke-width="3"/>
+  <g fill="none" stroke="#efe4ce" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+    <line x1="120" y1="194" x2="172.0" y2="194.0"/>
+    <path d="M158.0 205.0 L166.0 194.0 L158.0 183.0"/>
+    <line x1="120" y1="194" x2="156.8" y2="230.8"/>
+    <path d="M139.1 228.6 L152.5 226.5 L154.6 213.1"/>
+    <line x1="120" y1="194" x2="120.0" y2="246.0"/>
+    <path d="M109.0 232.0 L120.0 240.0 L131.0 232.0"/>
+    <line x1="120" y1="194" x2="83.2" y2="230.8"/>
+    <path d="M85.4 213.1 L87.5 226.5 L100.9 228.6"/>
+    <line x1="120" y1="194" x2="68.0" y2="194.0"/>
+    <path d="M82.0 183.0 L74.0 194.0 L82.0 205.0"/>
+    <line x1="120" y1="194" x2="83.2" y2="157.2"/>
+    <path d="M100.9 159.4 L87.5 161.5 L85.4 174.9"/>
+    <line x1="120" y1="194" x2="120.0" y2="142.0"/>
+    <path d="M131.0 156.0 L120.0 148.0 L109.0 156.0"/>
+    <line x1="120" y1="194" x2="156.8" y2="157.2"/>
+    <path d="M154.6 174.9 L152.5 161.5 L139.1 159.4"/>
+  </g>
+  <circle cx="120" cy="194" r="11" fill="url(#nr_bronze)" stroke="#121419" stroke-width="3"/>
+  <g fill="none" stroke="#111318" stroke-width="14" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M96 350 L144 316 L120 296 L96 316 L144 350"/>
+    <path d="M120 374 V432 M94 388 L120 408 L146 388"/>
+    <path d="M120 452 V512 M94 474 L120 452 L146 474"/>
+  </g>
+  <g fill="none" stroke="#efe4ce" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M96 350 L144 316 L120 296 L96 316 L144 350"/>
+    <path d="M120 374 V432 M94 388 L120 408 L146 388"/>
+    <path d="M120 452 V512 M94 474 L120 452 L146 474"/>
+  </g>
+  <g fill="none" stroke="url(#nr_bronze)" stroke-width="5" stroke-linecap="round">
+    <path d="M62 282 Q120 264 178 282"/>
+    <path d="M62 362 Q120 348 178 362"/>
+    <path d="M62 442 Q120 428 178 442"/>
+    <path d="M62 522 Q120 508 178 522"/>
+  </g>
+</svg>

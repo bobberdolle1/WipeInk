@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use wipeink_core::{
     art::MAX_PALETTE_COLORS,
     external::{BrushRange, Canvas, Mapping, Prepared},
-    plan::{Plan, Stroke},
+    plan::{BrushShape, Plan, Stroke},
 };
 
 use super::{Studio, i18n::tr};
@@ -84,6 +84,8 @@ struct SavedPlan<S> {
     canvas_last: [i32; 2],
     brush_diameter: u32,
     brush_range: Option<[f32; 2]>,
+    #[serde(default)]
+    brush_shape: BrushShape,
     swatches: Vec<CheckpointSwatch>,
     reference_pixels: usize,
     strokes: S,
@@ -213,6 +215,7 @@ pub(super) struct PaintCheckpoint {
     pub canvas_last: [i32; 2],
     pub brush_diameter: u32,
     pub brush_range: Option<[f32; 2]>,
+    pub brush_shape: BrushShape,
     pub swatches: Arc<[CheckpointSwatch]>,
     pub plan: Arc<Plan>,
     pub writer: CheckpointWriter,
@@ -347,6 +350,7 @@ impl PaintCheckpoint {
             brush_range: prepared
                 .brush_range
                 .map(|r| [r.min_diameter_px, r.max_diameter_px]),
+            brush_shape: prepared.plan.brush_shape,
             swatches: prepared
                 .swatches
                 .iter()
@@ -406,8 +410,13 @@ impl PaintCheckpoint {
         if progress.cursor == 0 || progress.cursor >= total_strokes {
             return Err("Checkpoint cursor is not resumable.".into());
         }
-        let plan = Plan::replay(mapping.size(), saved.strokes, saved.reference_pixels)
-            .map_err(|e| format!("Invalid checkpoint plan: {e}"))?;
+        let plan = Plan::replay_with_shape(
+            mapping.size(),
+            saved.strokes,
+            saved.reference_pixels,
+            saved.brush_shape,
+        )
+        .map_err(|e| format!("Invalid checkpoint plan: {e}"))?;
         Ok(Some(Self {
             target: saved.target,
             artwork_sig: saved.artwork_sig,
@@ -419,6 +428,7 @@ impl PaintCheckpoint {
             canvas_last: saved.canvas_last,
             brush_diameter: saved.brush_diameter,
             brush_range: saved.brush_range,
+            brush_shape: saved.brush_shape,
             swatches: saved.swatches.into(),
             plan: Arc::new(plan),
             writer,
@@ -629,6 +639,8 @@ mod tests {
         writer.save_progress(1, 1450).unwrap();
         let loaded = PaintCheckpoint::load_from(&path).unwrap().unwrap();
         assert_eq!(loaded.target, target);
+        assert_eq!(loaded.brush_shape, BrushShape::Disk);
+        assert_eq!(loaded.plan.brush_shape, BrushShape::Disk);
         assert_eq!(loaded.plan.preview(), prepared.plan.preview());
         assert_eq!(loaded.plan.strokes, prepared.plan.strokes);
         assert_eq!(loaded.plan.preview().get_pixel(15, 15)[3], 0);
@@ -638,6 +650,28 @@ mod tests {
         assert_eq!(exec.cursor(), 1);
         assert_eq!(exec.total_strokes(), prepared.plan.strokes.len());
         assert_eq!(exec.status().elapsed, Duration::from_millis(1450));
+    }
+
+    #[test]
+    fn checkpoint_preserves_square_brush_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CHECKPOINT_FILE);
+        let (target, canvas, sample) = fixture();
+        let image = RgbaImage::from_pixel(50, 50, Rgba([220, 40, 40, 255]));
+        let mut options =
+            external::PrepareOptions::new(canvas, 2, &sample.swatches, Mode::Artwork, 3);
+        options.brush_range = sample.brush_range;
+        options.brush_shape = BrushShape::Square;
+        let prepared = external::prepare_with_options(Some(&image), &options).unwrap();
+        assert_eq!(prepared.plan.brush_shape, BrushShape::Square);
+        let writer =
+            PaintCheckpoint::begin_at(&path, target, 123, "Square".into(), canvas, &prepared)
+                .unwrap();
+        writer.save_progress(1, 200).unwrap();
+        let loaded = PaintCheckpoint::load_from(&path).unwrap().unwrap();
+        assert_eq!(loaded.brush_shape, BrushShape::Square);
+        assert_eq!(loaded.plan.brush_shape, BrushShape::Square);
+        assert_eq!(loaded.plan.preview(), prepared.plan.preview());
     }
 
     #[test]

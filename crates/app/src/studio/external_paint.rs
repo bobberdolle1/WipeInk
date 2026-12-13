@@ -121,6 +121,60 @@ impl SavedSpeed {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(super) enum NativeCanvasPreset {
+    #[default]
+    Auto,
+    SignSmall256x128,
+    SignMedLarge512x256,
+    SignHuge1024x256,
+    Neon128,
+    Neon256,
+    PictureFrame512x256,
+}
+
+impl NativeCanvasPreset {
+    pub(super) const ALL: [Self; 7] = [
+        Self::Auto,
+        Self::SignSmall256x128,
+        Self::SignMedLarge512x256,
+        Self::SignHuge1024x256,
+        Self::Neon128,
+        Self::Neon256,
+        Self::PictureFrame512x256,
+    ];
+
+    pub(super) const fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (Self::Auto, Lang::Ru) => "Авто",
+            (Self::SignSmall256x128, Lang::Ru) => "Табличка S (256×128)",
+            (Self::SignMedLarge512x256, Lang::Ru) => "Табличка M/L (512×256)",
+            (Self::SignHuge1024x256, Lang::Ru) => "Огромная табличка (1024×256)",
+            (Self::Neon128, Lang::Ru) => "Неон (128×128)",
+            (Self::Neon256, Lang::Ru) => "Большой неон (256×256)",
+            (Self::PictureFrame512x256, Lang::Ru) => "Рамка картины (512×256)",
+            (Self::Auto, Lang::En) => "Auto",
+            (Self::SignSmall256x128, Lang::En) => "Small Sign (256×128)",
+            (Self::SignMedLarge512x256, Lang::En) => "Med/Large Sign (512×256)",
+            (Self::SignHuge1024x256, Lang::En) => "Huge Sign (1024×256)",
+            (Self::Neon128, Lang::En) => "Neon (128×128)",
+            (Self::Neon256, Lang::En) => "Large Neon (256×256)",
+            (Self::PictureFrame512x256, Lang::En) => "Picture Frame (512×256)",
+        }
+    }
+
+    pub(super) const fn tex_size(self) -> Option<(u32, u32)> {
+        match self {
+            Self::Auto => None,
+            Self::SignSmall256x128 => Some((256, 128)),
+            Self::SignMedLarge512x256 | Self::PictureFrame512x256 => Some((512, 256)),
+            Self::SignHuge1024x256 => Some((1024, 256)),
+            Self::Neon128 => Some((128, 128)),
+            Self::Neon256 => Some((256, 256)),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct SavedSwatch {
     pub(super) point: [i32; 2],
@@ -193,6 +247,16 @@ pub(super) struct CalibrationProfile {
     pub(super) artwork_fit: ArtworkFit,
     #[serde(default = "default_true")]
     pub(super) solid_hard_brush: bool,
+    #[serde(default = "default_true")]
+    pub(super) use_line_tool: bool,
+    #[serde(default = "default_true")]
+    pub(super) prefer_square_brush: bool,
+    #[serde(default)]
+    pub(super) ordered_dither: bool,
+    #[serde(default)]
+    pub(super) native_canvas_preset: NativeCanvasPreset,
+    #[serde(default)]
+    pub(super) brush_deadzone_ratio: f32,
 }
 
 const fn default_true() -> bool {
@@ -235,6 +299,11 @@ impl Default for CalibrationProfile {
             stretch_fill: false,
             artwork_fit: ArtworkFit::Contain,
             solid_hard_brush: true,
+            use_line_tool: true,
+            prefer_square_brush: true,
+            ordered_dither: false,
+            native_canvas_preset: NativeCanvasPreset::Auto,
+            brush_deadzone_ratio: 0.0,
         }
     }
 }
@@ -261,6 +330,11 @@ impl CalibrationProfile {
             self.slider_min_px.clamp(1.0, self.brush_min_px as f32)
         } else {
             1.0
+        };
+        self.brush_deadzone_ratio = if self.brush_deadzone_ratio.is_finite() {
+            self.brush_deadzone_ratio.clamp(0.0, 0.95)
+        } else {
+            0.0
         };
         self.editor_calibrations.truncate(8);
         self.opacity = self.opacity.max(1);
@@ -407,6 +481,7 @@ pub(super) struct ExternalPaint {
     pub(super) detected_sign_canvas: Option<PixelRect>,
     pub(super) bucket_tool: Option<PixelPoint>,
     pub(super) hard_brush_tool: Option<PixelPoint>,
+    pub(super) brush_pitch: Option<f32>,
     pub(super) brush_slot1: Option<PixelPoint>,
     pub(super) undo_tool: Option<PixelPoint>,
     verify_brush_slider: bool,
@@ -479,6 +554,7 @@ impl ExternalPaint {
             detected_sign_canvas: None,
             bucket_tool: None,
             hard_brush_tool: None,
+            brush_pitch: None,
             brush_slot1: None,
             undo_tool: None,
             verify_brush_slider: false,
@@ -996,6 +1072,7 @@ impl ExternalPaint {
             self.detected_sign_canvas = layout.sign_canvas;
             self.bucket_tool = layout.bucket_tool;
             self.hard_brush_tool = layout.hard_brush_tool;
+            self.brush_pitch = layout.brush_pitch;
             self.undo_tool = layout.undo_tool;
             let swatches = layout.palette.to_external_swatches(origin);
             self.profile.swatches = swatches.into_iter().map(SavedSwatch::from).collect();
@@ -1042,6 +1119,7 @@ impl ExternalPaint {
             self.detected_sign_canvas = None;
             self.bucket_tool = None;
             self.hard_brush_tool = None;
+            self.brush_pitch = None;
             self.brush_slot1 = None;
             self.undo_tool = None;
             if let Some(grid_det) = vision::detect_swatch_grid(&attached.capture, None) {
@@ -1541,7 +1619,6 @@ impl ExternalPaint {
                 .detect_sidebar_x()
                 .unwrap_or(geometry.size[0] * 72 / 100),
         });
-        let pitch = self.profile.grid_pitch(geometry.size[1], orbit.is_some());
         let overlapping_disks = self.detected_editor.is_some()
             && self.profile.slider_track.is_some()
             && !self.profile.is_fixed_brush();
@@ -1562,6 +1639,9 @@ impl ExternalPaint {
                 unreachable!()
             };
             let canvas = Canvas { first, last };
+            let pitch =
+                self.profile
+                    .grid_pitch_for_canvas(geometry.size[1], orbit.is_some(), Some(canvas));
             (
                 canvas,
                 Mapping::with_overlap(canvas, pitch, overlap).map_err(|error| error.to_string())?,
@@ -1713,9 +1793,15 @@ impl ExternalPaint {
         let mut view = DefaultHasher::new();
         self.profile.brush_points.hash(&mut view);
         hard_brush_tool.hash(&mut view);
+        let use_square_brush =
+            sign && self.profile.prefer_square_brush && self.brush_pitch.is_some();
         let select_hard_brush =
             sign || (self.profile.solid_hard_brush && hard_brush_tool.is_some());
         select_hard_brush.hash(&mut view);
+        use_square_brush.hash(&mut view);
+        self.profile.use_line_tool.hash(&mut view);
+        self.profile.ordered_dither.hash(&mut view);
+        self.profile.native_canvas_preset.hash(&mut view);
         self.profile.ink_opacity().hash(&mut view);
         self.profile.mural_tile.hash(&mut view);
         self.profile.mural_cols.hash(&mut view);
@@ -1763,6 +1849,9 @@ impl ExternalPaint {
             coarse_radius,
             quality: effective_quality,
             dither: !is_touchup && orbit.is_none() && self.profile.dither,
+            ordered_dither: self.profile.ordered_dither,
+            use_line_tool: self.profile.use_line_tool,
+            use_square_brush,
             substrate: if is_touchup {
                 None
             } else {
@@ -1791,6 +1880,7 @@ impl ExternalPaint {
             bucket_tool,
             select_hard_brush,
             hard_brush_tool,
+            brush_pitch: self.brush_pitch,
             brush_slot1,
             record_timelapse: !is_touchup && self.profile.record_timelapse,
             artwork_sig,
@@ -3278,7 +3368,11 @@ impl Studio {
 
             ui.horizontal_wrapped(|ui| {
                 if self.external_paint.orbits_body() {
-                    ui.small(tr(lang, "Обход: 4 ракурса на трёх уровнях.", "Orbit: four angles at three heights."));
+                    ui.small(tr(
+                        lang,
+                        "Обход: 4 ракурса на трёх уровнях. Переключите позу (CyclePose / T-поза), чтобы руки не закрывали рёбра.",
+                        "Orbit: four angles at three heights. Switch to T-pose (CyclePose) to avoid arm-ribcage occlusion.",
+                    ));
                 } else {
                     ui.checkbox(&mut dither, tr(lang, "Дизеринг", "Dithering"))
                         .on_hover_text(tr(lang, "Чередовать близкие цвета для плавных переходов.", "Mix nearby palette colors to smooth gradients."));
@@ -3294,13 +3388,35 @@ impl Studio {
                     ).on_hover_text(tr(lang, "Использовать крупные кисти на однотонных участках.", "Use larger brushes on flat areas of color."));
                 }
             });
+            if self.external_paint.detected_editor == Some(EditorKind::TattooChair)
+                && self.external_paint.orbits_body()
+                && dither
+                && !self.external_paint.profile.ordered_dither
+            {
+                ui.colored_label(
+                    widgets::WARN,
+                    tr(
+                        lang,
+                        "Тату-кресло + Обход + дизеринг Флойда-Стейнберга может превысить лимит размера PNG в Rust (CheckSize). Рекомендуется упорядоченный дизеринг 2x2 или отключение дизеринга.",
+                        "Tattoo Chair + Orbit + Floyd-Steinberg dither may exceed Rust's PNG save size limit (CheckSize). Ordered 2x2 dither or disabling Dither is recommended.",
+                    ),
+                );
+            }
             ui.horizontal_wrapped(|ui| {
                 if self.external_paint.detected_editor == Some(EditorKind::SignEditor) {
-                    ui.small(tr(
-                        lang,
-                        "Для картины обязательна твёрдая кисть №3.",
-                        "Signs require hard brush #3.",
-                    ));
+                    if self.external_paint.profile.prefer_square_brush {
+                        ui.small(tr(
+                            lang,
+                            "Для картины используется квадратная кисть №4.",
+                            "Signs use square brush #4.",
+                        ));
+                    } else {
+                        ui.small(tr(
+                            lang,
+                            "Для картины обязательна твёрдая кисть №3.",
+                            "Signs require hard brush #3.",
+                        ));
+                    }
                 } else if has_hard_brush {
                     ui.checkbox(
                         &mut solid_hard_brush,
@@ -3684,8 +3800,8 @@ impl Studio {
                 if orbit {
                     ui.small(tr(
                         lang,
-                        "Круговое нанесение меняет ракурс. Полное покрытие не гарантировано. Сохранение - только вручную.",
-                        "Orbit changes the camera view. Full coverage is not guaranteed. Save manually.",
+                        "Круговое нанесение меняет ракурс (включите T-позу / CyclePose, чтобы руки не закрывали рёбра). Полное покрытие не гарантировано. Сохранение - только вручную.",
+                        "Orbit changes the camera view (use T-pose / CyclePose to avoid arm-ribcage occlusion). Full coverage is not guaranteed. Save manually.",
                     ));
                 }
                 if !touchup {
@@ -4533,13 +4649,13 @@ mod tests {
             ..Default::default()
         };
 
-        // Sign Editor 1080p: 3..100 px range (1.0..100.0 slider intercept), pitch 2, opacity 212.
+        // Sign Editor 1080p: 3..100 px range (1.0..100.0 slider intercept), pitch 2, opacity 255.
         profile.editor_kind = Some(EditorKind::SignEditor);
         profile.apply_editor_calibration(EditorKind::SignEditor, [1920, 1080], 96);
         assert!(!profile.is_fixed_brush());
         assert_eq!(profile.brush_min_px, 3);
         assert_eq!(profile.brush_max_px, 100);
-        assert_eq!(profile.ink_opacity(), 212);
+        assert_eq!(profile.ink_opacity(), 255);
         assert_eq!(profile.skin_tint(), 0);
         assert_eq!(profile.grid_pitch(1080, false), 2);
         assert!(profile.accepts_pitch(2));
@@ -4996,5 +5112,31 @@ mod tests {
         assert_eq!(format_eta(18.2, Lang::En), "~18 s");
         assert_eq!(format_eta(130.0, Lang::Ru), "~2 м 10 с");
         assert_eq!(format_eta(130.0, Lang::En), "~2 m 10 s");
+    }
+
+    #[test]
+    fn native_canvas_preset_enforces_texel_pitch_floor_and_profile_serde_defaults() {
+        let mut profile = CalibrationProfile {
+            editor_kind: Some(EditorKind::SignEditor),
+            slider_track: Some([[1648, 284], [1835, 284]]),
+            native_canvas_preset: NativeCanvasPreset::SignSmall256x128,
+            ..Default::default()
+        };
+        profile.apply_editor_calibration(EditorKind::SignEditor, [1920, 1080], 96);
+        let canvas = Canvas {
+            first: [100, 100],
+            last: [100 + 1024 - 1, 100 + 512 - 1],
+        };
+        assert_eq!(profile.grid_pitch_for_canvas(1080, false, Some(canvas)), 4);
+        profile.native_canvas_preset = NativeCanvasPreset::Auto;
+        assert_eq!(profile.grid_pitch_for_canvas(1080, false, Some(canvas)), 2);
+
+        let legacy: CalibrationProfile = serde_json::from_str("{}").unwrap();
+        assert!(legacy.use_line_tool);
+        assert!(legacy.prefer_square_brush);
+        assert!(!legacy.ordered_dither);
+        assert_eq!(legacy.native_canvas_preset, NativeCanvasPreset::Auto);
+        assert_eq!(legacy.brush_deadzone_ratio, 0.0);
+        assert_eq!(legacy.opacity, 255);
     }
 }

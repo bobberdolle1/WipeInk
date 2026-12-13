@@ -14,7 +14,7 @@ use thiserror::Error;
 pub const MAX_BRUSH_RADIUS: u8 = 32;
 pub const MAX_PLAN_PIXELS: u64 = 4_194_304;
 pub const MAX_STROKES: usize = 262_144;
-const MAX_STROKE_LENGTH: usize = 192;
+const MAX_STROKE_LENGTH: usize = 2048;
 const MAX_BATCH: usize = 16;
 const MAX_FRAME_STROKES: usize = 4_096;
 type Color = [u8; 4];
@@ -81,6 +81,13 @@ struct Profile {
     loss_percent: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BrushShape {
+    #[default]
+    Disk,
+    Square,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stroke {
     pub start: [u32; 2],
@@ -127,6 +134,7 @@ pub struct Plan {
     /// The ordered simulation recording; replay in this order to match the preview.
     pub strokes: Vec<Stroke>,
     pub metrics: PlanMetrics,
+    pub brush_shape: BrushShape,
     preview: RgbaImage,
 }
 
@@ -142,6 +150,16 @@ impl Plan {
         [width, height]: [u32; 2],
         strokes: Vec<Stroke>,
         reference_pixels: usize,
+    ) -> Result<Self, PlanError> {
+        Self::replay_with_shape([width, height], strokes, reference_pixels, BrushShape::Disk)
+    }
+
+    /// Restore a recorded stroke sequence using the specified [`BrushShape`].
+    pub fn replay_with_shape(
+        [width, height]: [u32; 2],
+        strokes: Vec<Stroke>,
+        reference_pixels: usize,
+        brush_shape: BrushShape,
     ) -> Result<Self, PlanError> {
         let started = Instant::now();
         let area = canvas_area(width, height)?;
@@ -185,16 +203,22 @@ impl Plan {
         let mut matched_pixels = 0;
         for (index, &stroke) in strokes.iter().enumerate() {
             let mut conflict = false;
-            visit_spans(stroke, width as usize, height as usize, |start, end| {
-                for pixel in rgba[start * 4..end * 4].as_chunks_mut::<4>().0 {
-                    if pixel[3] == 0 {
-                        *pixel = stroke.color;
-                        matched_pixels += 1;
-                    } else if *pixel != stroke.color {
-                        conflict = true;
+            visit_spans_with_shape(
+                stroke,
+                brush_shape,
+                width as usize,
+                height as usize,
+                |start, end| {
+                    for pixel in rgba[start * 4..end * 4].as_chunks_mut::<4>().0 {
+                        if pixel[3] == 0 {
+                            *pixel = stroke.color;
+                            matched_pixels += 1;
+                        } else if *pixel != stroke.color {
+                            conflict = true;
+                        }
                     }
-                }
-            });
+                },
+            );
             if conflict {
                 return Err(PlanError::InvalidStroke(index));
             }
@@ -212,6 +236,7 @@ impl Plan {
             preview,
             comparison.with_totals(),
             route,
+            brush_shape,
             started,
         ))
     }
@@ -246,14 +271,25 @@ fn canvas_area(width: u32, height: u32) -> Result<usize, PlanError> {
 }
 
 pub fn plan(target: &RgbaImage, quality: Quality, custom_radius: u8) -> Result<Plan, PlanError> {
-    plan_with_radius_limit(target, quality, custom_radius, None)
+    plan_with_options(target, quality, custom_radius, None, BrushShape::Disk)
 }
 
+#[allow(dead_code)]
 pub(crate) fn plan_with_radius_limit(
     target: &RgbaImage,
     quality: Quality,
     custom_radius: u8,
     max_radius: Option<u8>,
+) -> Result<Plan, PlanError> {
+    plan_with_options(target, quality, custom_radius, max_radius, BrushShape::Disk)
+}
+
+pub(crate) fn plan_with_options(
+    target: &RgbaImage,
+    quality: Quality,
+    custom_radius: u8,
+    max_radius: Option<u8>,
+    brush_shape: BrushShape,
 ) -> Result<Plan, PlanError> {
     let started = Instant::now();
     let (width, height) = target.dimensions();
@@ -269,6 +305,7 @@ pub(crate) fn plan_with_radius_limit(
             painted: preview.as_mut(),
             width: width as usize,
             height: height as usize,
+            brush_shape,
             strokes: &mut strokes,
         };
         if radius != 0 && width.min(height) >= 3 {
@@ -281,7 +318,14 @@ pub(crate) fn plan_with_radius_limit(
     }
     let route = batch_strokes(&mut strokes);
     let comparison = compare_same_size(target, &preview);
-    Ok(finish_plan(strokes, preview, comparison, route, started))
+    Ok(finish_plan(
+        strokes,
+        preview,
+        comparison,
+        route,
+        brush_shape,
+        started,
+    ))
 }
 
 fn finish_plan(
@@ -289,9 +333,10 @@ fn finish_plan(
     preview: RgbaImage,
     comparison: CanvasComparison,
     (color_changes, travel_pixels): (usize, f64),
+    brush_shape: BrushShape,
     started: Instant,
 ) -> Plan {
-    let estimated_time = measure_raster(&strokes);
+    let estimated_time = measure_raster(&strokes, brush_shape);
     let metrics = PlanMetrics {
         reference_pixels: comparison.reference_pixels,
         painted_pixels: comparison.painted_pixels,
@@ -309,6 +354,7 @@ fn finish_plan(
     Plan {
         strokes,
         metrics,
+        brush_shape,
         preview,
     }
 }
@@ -358,6 +404,7 @@ struct Planner<'a> {
     painted: &'a mut [u8],
     width: usize,
     height: usize,
+    brush_shape: BrushShape,
     strokes: &'a mut Vec<Stroke>,
 }
 
@@ -366,9 +413,13 @@ impl Planner<'_> {
         let mut radius = usize::from(max_radius).min((self.width.min(self.height) - 1) / 2);
         let clearance = clearance(self.target, self.width, self.height, radius as u8);
         while radius != 0 {
+            let row_step = match self.brush_shape {
+                BrushShape::Disk => radius + 1,
+                BrushShape::Square => 2 * radius + 1,
+            };
             // Every candidate center contains a uniform square of this radius,
-            // so disk sweeps through adjacent candidates cannot spill into a mask.
-            for y in (radius..self.height - radius).step_by(radius + 1) {
+            // so sweeps through adjacent candidates cannot spill into a mask.
+            for y in (radius..self.height - radius).step_by(row_step) {
                 let row = y * self.width;
                 let mut x = radius;
                 while x < self.width - radius {
@@ -463,11 +514,17 @@ impl Planner<'_> {
             radius,
             color,
         };
-        visit_spans(stroke, self.width, self.height, |start, end| {
-            for pixel in self.painted[start * 4..end * 4].as_chunks_mut::<4>().0 {
-                pixel.copy_from_slice(&color);
-            }
-        });
+        visit_spans_with_shape(
+            stroke,
+            self.brush_shape,
+            self.width,
+            self.height,
+            |start, end| {
+                for pixel in self.painted[start * 4..end * 4].as_chunks_mut::<4>().0 {
+                    pixel.copy_from_slice(&color);
+                }
+            },
+        );
         self.strokes.push(stroke);
         Ok(())
     }
@@ -771,15 +828,32 @@ const DISK_SPANS: [[usize; MAX_BRUSH_RADIUS as usize + 1]; MAX_BRUSH_RADIUS as u
     spans
 };
 
-fn visit_spans(stroke: Stroke, width: usize, height: usize, mut visit: impl FnMut(usize, usize)) {
+#[cfg(test)]
+fn visit_spans(stroke: Stroke, width: usize, height: usize, visit: impl FnMut(usize, usize)) {
+    visit_spans_with_shape(stroke, BrushShape::Disk, width, height, visit);
+}
+
+/// Visits row slices `[start..end)` (as flat pixel indices) covered by `stroke` under `brush_shape`.
+pub fn visit_spans_with_shape(
+    stroke: Stroke,
+    brush_shape: BrushShape,
+    width: usize,
+    height: usize,
+    mut visit: impl FnMut(usize, usize),
+) {
     let [x0, y0] = stroke.start.map(|v| v as usize);
     let [x1, y1] = stroke.end.map(|v| v as usize);
     let (left, right) = (x0.min(x1), x0.max(x1));
     let (top, bottom) = (y0.min(y1), y0.max(y1));
     let radius = usize::from(stroke.radius);
     for y in top.saturating_sub(radius)..(bottom + radius + 1).min(height) {
-        let dy = top.saturating_sub(y).max(y.saturating_sub(bottom));
-        let span = DISK_SPANS[radius][dy];
+        let span = match brush_shape {
+            BrushShape::Disk => {
+                let dy = top.saturating_sub(y).max(y.saturating_sub(bottom));
+                DISK_SPANS[radius][dy]
+            }
+            BrushShape::Square => radius,
+        };
         let row = y * width;
         let start = left.saturating_sub(span).min(width);
         let end = (right + span + 1).min(width);
@@ -787,41 +861,65 @@ fn visit_spans(stroke: Stroke, width: usize, height: usize, mut visit: impl FnMu
     }
 }
 
-fn apply_stroke(canvas: &mut RgbaImage, owners: &mut [u32], stroke: Stroke, ordinal: u32) {
+fn apply_stroke(
+    canvas: &mut RgbaImage,
+    owners: &mut [u32],
+    stroke: Stroke,
+    brush_shape: BrushShape,
+    ordinal: u32,
+) {
     let (width, height) = canvas.dimensions();
     let rgba: &mut [u8] = canvas.as_mut();
     // Same-color overlaps do not change output. Recording the first stamp per
     // pixel lets undo recover the previous canvas without storing full snapshots.
-    visit_spans(stroke, width as usize, height as usize, |start, end| {
-        for (owner, pixel) in owners[start..end]
-            .iter_mut()
-            .zip(rgba[start * 4..end * 4].as_chunks_mut::<4>().0)
-        {
-            if *owner == 0 {
-                *owner = ordinal;
-                pixel.copy_from_slice(&stroke.color);
+    visit_spans_with_shape(
+        stroke,
+        brush_shape,
+        width as usize,
+        height as usize,
+        |start, end| {
+            for (owner, pixel) in owners[start..end]
+                .iter_mut()
+                .zip(rgba[start * 4..end * 4].as_chunks_mut::<4>().0)
+            {
+                if *owner == 0 {
+                    *owner = ordinal;
+                    pixel.copy_from_slice(&stroke.color);
+                }
             }
-        }
-    });
+        },
+    );
 }
 
-fn erase_stroke(canvas: &mut RgbaImage, owners: &mut [u32], stroke: Stroke, ordinal: u32) {
+fn erase_stroke(
+    canvas: &mut RgbaImage,
+    owners: &mut [u32],
+    stroke: Stroke,
+    brush_shape: BrushShape,
+    ordinal: u32,
+) {
     let (width, height) = canvas.dimensions();
     let rgba: &mut [u8] = canvas.as_mut();
-    visit_spans(stroke, width as usize, height as usize, |start, end| {
-        for (owner, pixel) in owners[start..end]
-            .iter_mut()
-            .zip(rgba[start * 4..end * 4].as_chunks_mut::<4>().0)
-        {
-            if *owner == ordinal {
-                *owner = 0;
-                pixel.fill(0);
+    visit_spans_with_shape(
+        stroke,
+        brush_shape,
+        width as usize,
+        height as usize,
+        |start, end| {
+            for (owner, pixel) in owners[start..end]
+                .iter_mut()
+                .zip(rgba[start * 4..end * 4].as_chunks_mut::<4>().0)
+            {
+                if *owner == ordinal {
+                    *owner = 0;
+                    pixel.fill(0);
+                }
             }
-        }
-    });
+        },
+    );
 }
 
-fn measure_raster(strokes: &[Stroke]) -> Duration {
+fn measure_raster(strokes: &[Stroke], brush_shape: BrushShape) -> Duration {
     if strokes.is_empty() {
         return Duration::ZERO;
     }
@@ -847,9 +945,9 @@ fn measure_raster(strokes: &[Stroke]) -> Duration {
         ];
         stroke.start = [padding; 2];
         let started = Instant::now();
-        apply_stroke(&mut scratch, &mut owners, stroke, 1);
+        apply_stroke(&mut scratch, &mut owners, stroke, brush_shape, 1);
         observed += started.elapsed();
-        erase_stroke(&mut scratch, &mut owners, stroke, 1);
+        erase_stroke(&mut scratch, &mut owners, stroke, brush_shape, 1);
     }
     observed.mul_f64(strokes.len() as f64 / samples as f64)
 }
@@ -1040,6 +1138,7 @@ impl Simulator {
             &mut self.canvas,
             &mut self.owners,
             self.plan.strokes[self.cursor],
+            self.plan.brush_shape,
             ordinal,
         );
         if self.state == SimulatorState::Completed {
@@ -1140,6 +1239,7 @@ impl Simulator {
             &mut self.canvas,
             &mut self.owners,
             stroke,
+            self.plan.brush_shape,
             self.cursor as u32,
         );
     }
@@ -1345,7 +1445,7 @@ mod tests {
 
     #[test]
     fn narrow_runs_use_vertical_strokes_and_preserve_endpoints() {
-        let target = RgbaImage::from_pixel(1, 223, RED);
+        let target = RgbaImage::from_pixel(1, MAX_STROKE_LENGTH as u32 + 31, RED);
         let plan = plan(&target, Quality::UltraDetail, 0).unwrap();
         assert_eq!(plan.strokes.len(), 2);
         assert_eq!(plan.preview(), &target);
@@ -1360,7 +1460,7 @@ mod tests {
             color: RED.0,
         };
         let mut canvas = RgbaImage::new(5, 5);
-        apply_stroke(&mut canvas, &mut [0; 25], stroke, 1);
+        apply_stroke(&mut canvas, &mut [0; 25], stroke, BrushShape::Disk, 1);
         let rows: Vec<usize> = (0..5)
             .map(|y| (0..5).filter(|&x| canvas.get_pixel(x, y)[3] != 0).count())
             .collect();
@@ -1425,7 +1525,13 @@ mod tests {
             expected.as_mut().fill(0);
             owners.fill(0);
             for (i, &stroke) in simulator.recorded_strokes().iter().enumerate() {
-                apply_stroke(&mut expected, &mut owners, stroke, i as u32 + 1);
+                apply_stroke(
+                    &mut expected,
+                    &mut owners,
+                    stroke,
+                    plan.brush_shape,
+                    i as u32 + 1,
+                );
             }
             assert_eq!(simulator.canvas(), &expected);
         }
@@ -1547,5 +1653,46 @@ mod tests {
         assert_eq!(a.last().unwrap().end, travel_scan_pos);
         assert_eq!(a, b);
         assert!(travel_spatial < 15_000.0);
+    }
+
+    #[test]
+    fn square_brush_reduces_coarse_strokes_with_full_coverage_and_replay_round_trip() {
+        let target = RgbaImage::from_pixel(80, 60, BLACK);
+        let disk =
+            plan_with_options(&target, Quality::Balanced, 0, None, BrushShape::Disk).unwrap();
+        let square =
+            plan_with_options(&target, Quality::Balanced, 0, None, BrushShape::Square).unwrap();
+        assert_eq!(square.brush_shape, BrushShape::Square);
+        let disk_coarse = disk.strokes.iter().filter(|s| s.radius > 0).count();
+        let square_coarse = square.strokes.iter().filter(|s| s.radius > 0).count();
+        assert!(
+            square_coarse < disk_coarse,
+            "expected fewer coarse square strokes ({square_coarse}) than disk ({disk_coarse})"
+        );
+        assert!(
+            square.strokes.len() < disk.strokes.len(),
+            "expected fewer total square strokes ({}) than disk ({})",
+            square.strokes.len(),
+            disk.strokes.len()
+        );
+        assert_eq!(square.metrics.coverage, 1.0);
+        assert_eq!(square.metrics.spill_pixels, 0);
+        assert_eq!(square.metrics.mismatched_pixels, 0);
+        assert_eq!(square.metrics.error, 0.0);
+        assert_eq!(square.preview(), &target);
+
+        let restored = Plan::replay_with_shape(
+            [target.width(), target.height()],
+            square.strokes.clone(),
+            square.metrics.reference_pixels,
+            BrushShape::Square,
+        )
+        .unwrap();
+        assert_eq!(restored.brush_shape, BrushShape::Square);
+        assert_eq!(restored.preview(), square.preview());
+        assert_eq!(
+            restored.metrics.matched_pixels,
+            square.metrics.matched_pixels
+        );
     }
 }

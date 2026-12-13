@@ -133,6 +133,35 @@ impl Region {
             .iter()
             .any(|piece| piece.bands.iter().any(|&(_, region)| region == self))
     }
+
+    /// Returns the anatomically mirrored region across the left-right midline.
+    pub const fn mirrored(self) -> Self {
+        match self {
+            Self::Head => Self::Head,
+            Self::Neck => Self::Neck,
+            Self::Chest => Self::Chest,
+            Self::Abdomen => Self::Abdomen,
+            Self::UpperBack => Self::UpperBack,
+            Self::LowerBack => Self::LowerBack,
+            Self::Hips => Self::Hips,
+            Self::LeftFlank => Self::RightFlank,
+            Self::RightFlank => Self::LeftFlank,
+            Self::LeftShoulder => Self::RightShoulder,
+            Self::RightShoulder => Self::LeftShoulder,
+            Self::LeftUpperArm => Self::RightUpperArm,
+            Self::RightUpperArm => Self::LeftUpperArm,
+            Self::LeftForearm => Self::RightForearm,
+            Self::RightForearm => Self::LeftForearm,
+            Self::LeftHand => Self::RightHand,
+            Self::RightHand => Self::LeftHand,
+            Self::LeftThigh => Self::RightThigh,
+            Self::RightThigh => Self::LeftThigh,
+            Self::LeftCalf => Self::RightCalf,
+            Self::RightCalf => Self::LeftCalf,
+            Self::LeftFoot => Self::RightFoot,
+            Self::RightFoot => Self::LeftFoot,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1469,5 +1498,36 @@ mod tests {
         };
         let paint = compose(View::Front, [(&art, &mirrored)]);
         assert!(paint.get_pixel(150, 140)[2] > paint.get_pixel(209, 140)[2]);
+    }
+
+    #[test]
+    fn region_mirrored_is_involution_and_swaps_left_right_pairs() {
+        for region in Region::ALL {
+            assert_eq!(region.mirrored().mirrored(), region);
+        }
+        for (left, right) in [
+            (Region::LeftFlank, Region::RightFlank),
+            (Region::LeftShoulder, Region::RightShoulder),
+            (Region::LeftUpperArm, Region::RightUpperArm),
+            (Region::LeftForearm, Region::RightForearm),
+            (Region::LeftHand, Region::RightHand),
+            (Region::LeftThigh, Region::RightThigh),
+            (Region::LeftCalf, Region::RightCalf),
+            (Region::LeftFoot, Region::RightFoot),
+        ] {
+            assert_eq!(left.mirrored(), right);
+            assert_eq!(right.mirrored(), left);
+        }
+        for midline in [
+            Region::Head,
+            Region::Neck,
+            Region::Chest,
+            Region::Abdomen,
+            Region::UpperBack,
+            Region::LowerBack,
+            Region::Hips,
+        ] {
+            assert_eq!(midline.mirrored(), midline);
+        }
     }
 }
