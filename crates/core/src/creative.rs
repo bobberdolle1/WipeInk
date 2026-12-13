@@ -336,10 +336,12 @@ pub enum CamoPattern {
     Splinter,
     TigerStripe,
     HexTech,
+    RustDisruptive,
 }
 
 impl CamoPattern {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
+        Self::RustDisruptive,
         Self::Woodland,
         Self::DigitalEmr,
         Self::MultiCam,
@@ -356,6 +358,7 @@ impl CamoPattern {
             Self::Splinter => "Splinter",
             Self::TigerStripe => "Tiger Stripe",
             Self::HexTech => "Hex Tech",
+            Self::RustDisruptive => "Rust Disruptive",
         }
     }
 }
@@ -370,11 +373,13 @@ pub enum CamoBiome {
     Night,
     Swamp,
     RustMetal,
+    AllBiome,
     Custom,
 }
 
 impl CamoBiome {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
+        Self::AllBiome,
         Self::Forest,
         Self::Snow,
         Self::Desert,
@@ -392,6 +397,7 @@ impl CamoBiome {
             Self::Night => "Night",
             Self::Swamp => "Swamp",
             Self::RustMetal => "Rust Metal",
+            Self::AllBiome => "All-Biome Rust",
             Self::Custom => "Custom",
         }
     }
@@ -415,6 +421,9 @@ impl CamoBiome {
             Self::Night => [[16, 18, 24], [36, 42, 56], [64, 76, 98], [108, 122, 144]],
             Self::Swamp => [[34, 32, 22], [62, 72, 38], [94, 104, 54], [142, 134, 88]],
             Self::RustMetal => [[36, 30, 28], [118, 46, 28], [174, 82, 38], [134, 136, 140]],
+            // Matched directly to real Rust 32-swatch Tattoo Chair tones:
+            // Charcoal shadow, Deep pine olive, Universal stone grey, Dry sand tan.
+            Self::AllBiome => [[34, 34, 38], [28, 73, 42], [106, 110, 112], [192, 138, 79]],
             Self::Custom => [[24, 24, 28], [76, 78, 84], [142, 144, 150], [214, 212, 206]],
         }
     }
@@ -474,6 +483,7 @@ pub fn generate_camo(spec: &CamoSpec) -> RgbaImage {
             CamoPattern::Splinter => camo_splinter(u, v, base_x, base_y, spec.seed),
             CamoPattern::TigerStripe => camo_tiger_stripe(u, v, base_x, base_y, spec.seed),
             CamoPattern::HexTech => camo_hex_tech(u, v, base_x, base_y, spec.seed),
+            CamoPattern::RustDisruptive => camo_rust_disruptive(u, v, base_x, base_y, spec.seed),
         };
         let [r, g, b] = spec.colors[idx.min(3)];
         Rgba([r, g, b, 255])
@@ -685,6 +695,42 @@ fn camo_hex_tech(u: f32, v: f32, px: i32, py: i32, seed: u32) -> usize {
     1 + quantize_band(val, 0.33, 0.67, 2.0).min(2)
 }
 
+/// Dual-scale multi-terrain disruptive camo breaking human silhouettes across
+/// Forest, Desert, Snow, and Monuments using organic macro patches and micro streaks.
+fn camo_rust_disruptive(u: f32, v: f32, px: i32, py: i32, seed: u32) -> usize {
+    let wx = (periodic_fbm(u, v, px, py, 3, seed ^ 0x4242_1111) - 0.5) * 0.24;
+    let wy = (periodic_fbm(u, v, px, py, 3, seed ^ 0x2424_2222) - 0.5) * 0.24;
+    let macro_field = ((periodic_fbm(u + wx, v + wy, px, py, 3, seed ^ 0x5151_3333) - 0.5) * 2.5
+        + 0.5)
+        .clamp(0.0, 1.0);
+
+    // Anisotropic oblique streak field breaks shoulder/arm outlines in motion.
+    let diag = (u * 2.0 + v).rem_euclid(1.0);
+    let streak = (periodic_fbm(
+        diag,
+        v,
+        (px * 2).max(4),
+        (py * 3).max(6),
+        2,
+        seed ^ 0x6262_4444,
+    ) - 0.5)
+        * 2.2
+        + 0.5;
+    let micro = periodic_value_noise(u, v, px * 5, py * 5, seed ^ 0x7373_5555);
+
+    if streak < 0.21 || micro > 0.87 {
+        0 // Charcoal shadow breakup
+    } else if macro_field > 0.67 {
+        3 // Dry sand / grass tan
+    } else if macro_field < 0.38 {
+        1 // Deep pine olive
+    } else if streak > 0.78 && micro > 0.48 {
+        3 // Light micro highlight
+    } else {
+        2 // Universal rock / stone grey midtone
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -848,5 +894,28 @@ mod tests {
                 "{pattern:?} vertical seam discontinuity too high: {v_seam_diffs}/128 (max interior {max_interior_v})"
             );
         }
+    }
+
+    #[test]
+    fn camo_all_biome_uses_exact_rust_swatches_and_distributes_colors() {
+        use std::collections::HashSet;
+
+        let spec = CamoSpec {
+            pattern: CamoPattern::RustDisruptive,
+            biome: CamoBiome::AllBiome,
+            colors: CamoBiome::AllBiome.default_colors(),
+            scale: 1.0,
+            seed: 1337,
+            width: 128,
+            height: 128,
+        };
+        assert_eq!(
+            spec.colors,
+            [[34, 34, 38], [28, 73, 42], [106, 110, 112], [192, 138, 79]]
+        );
+        let img = generate_camo(&spec);
+        let colors: HashSet<[u8; 3]> = img.pixels().map(|p| [p[0], p[1], p[2]]).collect();
+        assert_eq!(colors.len(), 4);
+        assert!(spec.colors.iter().all(|c| colors.contains(c)));
     }
 }

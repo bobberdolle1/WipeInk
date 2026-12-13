@@ -257,6 +257,8 @@ pub(super) struct CalibrationProfile {
     pub(super) native_canvas_preset: NativeCanvasPreset,
     #[serde(default)]
     pub(super) brush_deadzone_ratio: f32,
+    #[serde(default = "default_true")]
+    pub(super) auto_t_pose: bool,
 }
 
 const fn default_true() -> bool {
@@ -304,6 +306,7 @@ impl Default for CalibrationProfile {
             ordered_dither: false,
             native_canvas_preset: NativeCanvasPreset::Auto,
             brush_deadzone_ratio: 0.0,
+            auto_t_pose: true,
         }
     }
 }
@@ -484,6 +487,7 @@ pub(super) struct ExternalPaint {
     pub(super) brush_pitch: Option<f32>,
     pub(super) brush_slot1: Option<PixelPoint>,
     pub(super) undo_tool: Option<PixelPoint>,
+    pub(super) pose_tool: Option<PixelPoint>,
     verify_brush_slider: bool,
     body_mask: Option<Arc<Mask>>,
     body_mask_tex: Option<egui::TextureHandle>,
@@ -557,6 +561,7 @@ impl ExternalPaint {
             brush_pitch: None,
             brush_slot1: None,
             undo_tool: None,
+            pose_tool: None,
             verify_brush_slider: false,
             body_mask: None,
             body_mask_tex: None,
@@ -1074,6 +1079,7 @@ impl ExternalPaint {
             self.hard_brush_tool = layout.hard_brush_tool;
             self.brush_pitch = layout.brush_pitch;
             self.undo_tool = layout.undo_tool;
+            self.pose_tool = layout.pose_tool;
             let swatches = layout.palette.to_external_swatches(origin);
             self.profile.swatches = swatches.into_iter().map(SavedSwatch::from).collect();
             self.color = self
@@ -1122,6 +1128,7 @@ impl ExternalPaint {
             self.brush_pitch = None;
             self.brush_slot1 = None;
             self.undo_tool = None;
+            self.pose_tool = None;
             if let Some(grid_det) = vision::detect_swatch_grid(&attached.capture, None) {
                 let swatches: Vec<SavedSwatch> = grid_det
                     .grid
@@ -1789,6 +1796,9 @@ impl ExternalPaint {
         let brush_slot1 = self
             .brush_slot1
             .map(|p| [origin[0] + p.x as i32, origin[1] + p.y as i32]);
+        let pose_tool = self
+            .pose_tool
+            .map(|p| [origin[0] + p.x as i32, origin[1] + p.y as i32]);
         let artwork_sig = artwork.as_deref().map_or(0, artwork_signature);
         let mut view = DefaultHasher::new();
         self.profile.brush_points.hash(&mut view);
@@ -1882,6 +1892,8 @@ impl ExternalPaint {
             hard_brush_tool,
             brush_pitch: self.brush_pitch,
             brush_slot1,
+            pose_tool,
+            auto_t_pose: self.profile.auto_t_pose,
             record_timelapse: !is_touchup && self.profile.record_timelapse,
             artwork_sig,
             checkpoint_label,

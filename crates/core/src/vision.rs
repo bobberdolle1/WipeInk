@@ -118,6 +118,8 @@ pub struct EditorLayoutDetection {
     pub rotate_controls: Option<ViewportControls>,
     /// Top-bar Undo (`↩`) button center, when present.
     pub undo_tool: Option<PixelPoint>,
+    /// Top-bar CyclePose button center (`TattooChair` index 7), when present.
+    pub pose_tool: Option<PixelPoint>,
 }
 
 /// Half-open screenshot rectangle, in pixels.
@@ -594,7 +596,7 @@ pub fn detect_editor_layout(image: &RgbaImage) -> Option<EditorLayoutDetection> 
     };
     let brushes = detect_brush_row(image, tool_search_x, slider_top);
     let rotate_controls = detect_rotate_controls(image, sidebar_x);
-    let undo_tool = detect_undo_tool(image, sidebar_x, editor_kind);
+    let (undo_tool, pose_tool) = detect_top_bar_tools(image, sidebar_x, editor_kind);
     Some(EditorLayoutDetection {
         editor_kind,
         palette,
@@ -605,6 +607,7 @@ pub fn detect_editor_layout(image: &RgbaImage) -> Option<EditorLayoutDetection> 
         brush_pitch: brushes.map(|(_, pitch)| pitch),
         rotate_controls,
         undo_tool,
+        pose_tool,
     })
 }
 
@@ -2861,11 +2864,19 @@ pub fn detect_undo_tool(
     sidebar_x: u32,
     editor_kind: EditorKind,
 ) -> Option<PixelPoint> {
+    detect_top_bar_tools(image, sidebar_x, editor_kind).0
+}
+
+fn detect_top_bar_tools(
+    image: &RgbaImage,
+    sidebar_x: u32,
+    editor_kind: EditorKind,
+) -> (Option<PixelPoint>, Option<PixelPoint>) {
     let (w, h) = image.dimensions();
     let max_x = sidebar_x.min(w * 65 / 100);
     let max_y = (h * 15 / 100).max(48).min(h);
     if max_x < 120 || max_y < 16 {
-        return None;
+        return (None, None);
     }
     let region = PixelRect::new(0, 0, max_x, max_y);
     let bg = estimate_region_bg(image, region);
@@ -2909,7 +2920,7 @@ pub fn detect_undo_tool(
         EditorKind::SignEditor => 3,
         EditorKind::TattooChair => 2,
     };
-    let mut best: Option<(u32, usize, PixelPoint)> = None;
+    let mut best: Option<(u32, usize, PixelPoint, Option<PixelPoint>)> = None;
     for anchor in &buttons {
         let ay = anchor.center().y;
         let aw = anchor.width() as f32;
@@ -2928,7 +2939,10 @@ pub fn detect_undo_tool(
         if row.len() < 6 {
             continue;
         }
-        let pitch = (row.last()?.center().x - row[0].center().x) / (row.len() - 1) as f32;
+        let pitch = match row.last() {
+            Some(last) => (last.center().x - row[0].center().x) / (row.len() - 1) as f32,
+            None => continue,
+        };
         if pitch < aw * 1.05
             || pitch > aw * 2.5
             || row.windows(2).any(|pair| {
@@ -2940,14 +2954,20 @@ pub fn detect_undo_tool(
         let Some(&target) = row.get(undo_idx) else {
             continue;
         };
-        let center = target.center();
-        let pt = PixelPoint::new(center.x.round() as u32, center.y.round() as u32);
-        let key = (target.height(), row.len(), pt);
+        let to_pt = |rect: PixelRect| {
+            let center = rect.center();
+            PixelPoint::new(center.x.round() as u32, center.y.round() as u32)
+        };
+        let undo_pt = to_pt(target);
+        let pose_pt = (editor_kind == EditorKind::TattooChair)
+            .then(|| row.get(7).copied().map(to_pt))
+            .flatten();
+        let key = (target.height(), row.len(), undo_pt, pose_pt);
         if best.is_none_or(|b| (key.0, key.1) > (b.0, b.1)) {
             best = Some(key);
         }
     }
-    best.map(|(_, _, pt)| pt)
+    best.map_or((None, None), |(_, _, undo, pose)| (Some(undo), pose))
 }
 
 /// Detects the 3 top-left blue viewport rotation/reset controls (`↺ ✛ ↻`) when present.
@@ -5165,6 +5185,7 @@ mod tests {
         let sign_layout = detect_editor_layout(&sign).expect("real-signature Sign layout");
         assert_eq!(sign_layout.editor_kind, EditorKind::SignEditor);
         assert_eq!(sign_layout.undo_tool, Some(PixelPoint::new(348, 60)));
+        assert_eq!(sign_layout.pose_tool, None);
         let hb = sign_layout
             .hard_brush_tool
             .expect("slot #3 must detect even with faint slot #1");
@@ -5240,6 +5261,7 @@ mod tests {
         let tat_layout = detect_editor_layout(&tattoo).expect("real-signature Tattoo layout");
         assert_eq!(tat_layout.editor_kind, EditorKind::TattooChair);
         assert_eq!(tat_layout.undo_tool, Some(PixelPoint::new(252, 60)));
+        assert_eq!(tat_layout.pose_tool, Some(PixelPoint::new(732, 60)));
         assert!(tat_layout.hard_brush_tool.is_none());
     }
 }

@@ -139,13 +139,13 @@ pub(super) const FEATURED: &[Preset] = &[
         include_bytes!("../../../../examples/logo-fox-signal.svg"),
     ),
     camo(
-        ("Камышовый камуфляж", "Reed Camo"),
+        ("Универсальный Rust (все биомы)", "Rust All-Biome Camo"),
         (
-            "Диагональные листья сухого тростника.",
-            "Slashes of dry reeds and olive leaves.",
+            "Сбалансированный камуфляж для леса, пустыни, снега и монументов в цветах Rust.",
+            "Disruptive multi-terrain camo matched to Rust swatches for all biomes.",
         ),
-        include_bytes!("../../../../examples/camo-reed.svg"),
-        ("Камыш", "Reed"),
+        include_bytes!("../../../../examples/camo-rust-allbiome.svg"),
+        ("Все биомы", "All-Biome"),
     ),
 ];
 
@@ -154,6 +154,15 @@ pub(super) const EXAMPLES: &[Preset] = &[
     FEATURED[1],
     FEATURED[2],
     FEATURED[3],
+    camo(
+        ("Камышовый камуфляж", "Reed Camo"),
+        (
+            "Диагональные листья сухого тростника.",
+            "Slashes of dry reeds and olive leaves.",
+        ),
+        include_bytes!("../../../../examples/camo-reed.svg"),
+        ("Камыш", "Reed"),
+    ),
     design(
         Category::Patterns,
         ("Морские веера", "Sea Fans"),
@@ -575,6 +584,38 @@ pub(super) const EXAMPLES: &[Preset] = &[
         ("Неоновый градиентный тег.", "Neon cyan-to-magenta GG tag."),
         include_bytes!("../../../../examples/lettering-gg.svg"),
     ),
+    sleeve(
+        ("Биомеханика", "Biomech Sleeve"),
+        (
+            "Поршни, бронеплиты и оранжевый индикатор.",
+            "Mechanical pistons, armor plates and amber cores.",
+        ),
+        include_bytes!("../../../../examples/sleeve-biomech.svg"),
+    ),
+    sleeve(
+        ("Броня самурая", "Samurai Armor Sleeve"),
+        (
+            "Слоистые ламеллярные пластины в карминном и чёрном цвете.",
+            "Layered crimson and obsidian samurai armor plates.",
+        ),
+        include_bytes!("../../../../examples/sleeve-samurai-armor.svg"),
+    ),
+    tattoo(
+        ("Крылья на грудь", "Chest Wings"),
+        (
+            "Широкие симметричные крылья для груди и верха спины.",
+            "Wide symmetrical spread wings for chest or upper back.",
+        ),
+        include_bytes!("../../../../examples/tattoo-chest-wings.svg"),
+    ),
+    tattoo(
+        ("Дракон на спину", "Back Dragon"),
+        (
+            "Изогнутый дракон на фоне алого круга.",
+            "Coiled dragon silhouette over a crimson sun.",
+        ),
+        include_bytes!("../../../../examples/tattoo-back-dragon.svg"),
+    ),
 ];
 
 #[derive(Clone, Copy)]
@@ -784,6 +825,98 @@ pub(super) const KITS: &[PresetKit] = &[
                 bytes: include_bytes!("../../../../examples/pattern-hex-armor.svg"),
                 region: body::Region::LeftUpperArm.mirrored(),
                 mode: body::Mode::Fill,
+                scale: 1.0,
+                offset: [0.0, 0.0],
+                mirror: true,
+            },
+        ],
+    },
+    PresetKit {
+        id: "all-biome-ghost",
+        title: ("Универсал (все биомы)", "All-Biome Ghost"),
+        description: (
+            "Единый камуфляж в цветах Rust для леса, пустыни, снега и монументов.",
+            "Unified Rust all-biome disruptive camo wrap across torso and arms.",
+        ),
+        layers: &[
+            KitLayer {
+                name: ("Универсал (грудь)", "All-Biome (Chest)"),
+                bytes: include_bytes!("../../../../examples/camo-rust-allbiome.svg"),
+                region: body::Region::Chest,
+                mode: body::Mode::Fill,
+                scale: 1.0,
+                offset: [0.0, 0.0],
+                mirror: false,
+            },
+            KitLayer {
+                name: ("Универсал (спина)", "All-Biome (Back)"),
+                bytes: include_bytes!("../../../../examples/camo-rust-allbiome.svg"),
+                region: body::Region::UpperBack,
+                mode: body::Mode::Fill,
+                scale: 1.0,
+                offset: [0.0, 0.0],
+                mirror: false,
+            },
+            KitLayer {
+                name: ("Универсал (Л рука)", "All-Biome (L Arm)"),
+                bytes: include_bytes!("../../../../examples/camo-rust-allbiome.svg"),
+                region: body::Region::LeftUpperArm,
+                mode: body::Mode::Fill,
+                scale: 1.0,
+                offset: [0.0, 0.0],
+                mirror: false,
+            },
+            KitLayer {
+                name: ("Универсал (П рука)", "All-Biome (R Arm)"),
+                bytes: include_bytes!("../../../../examples/camo-rust-allbiome.svg"),
+                region: body::Region::LeftUpperArm.mirrored(),
+                mode: body::Mode::Fill,
+                scale: 1.0,
+                offset: [0.0, 0.0],
+                mirror: true,
+            },
+        ],
+    },
+    PresetKit {
+        id: "biomech-raider",
+        title: ("Биомеханика", "Bio-Mech Raider"),
+        description: (
+            "Крылья на грудь, дракон на спину и парные рукава биомеханики.",
+            "Chest wings, back dragon centerpiece, and mirrored biomech sleeves.",
+        ),
+        layers: &[
+            KitLayer {
+                name: ("Крылья на грудь", "Chest Wings"),
+                bytes: include_bytes!("../../../../examples/tattoo-chest-wings.svg"),
+                region: body::Region::Chest,
+                mode: body::Mode::Fit,
+                scale: 1.05,
+                offset: [0.0, 0.0],
+                mirror: false,
+            },
+            KitLayer {
+                name: ("Дракон на спину", "Back Dragon"),
+                bytes: include_bytes!("../../../../examples/tattoo-back-dragon.svg"),
+                region: body::Region::UpperBack,
+                mode: body::Mode::Fit,
+                scale: 1.0,
+                offset: [0.0, 0.05],
+                mirror: false,
+            },
+            KitLayer {
+                name: ("Биомеханика (Л)", "Biomech (L)"),
+                bytes: include_bytes!("../../../../examples/sleeve-biomech.svg"),
+                region: body::Region::LeftUpperArm,
+                mode: body::Mode::Fit,
+                scale: 1.0,
+                offset: [0.0, 0.0],
+                mirror: false,
+            },
+            KitLayer {
+                name: ("Биомеханика (П)", "Biomech (R)"),
+                bytes: include_bytes!("../../../../examples/sleeve-biomech.svg"),
+                region: body::Region::LeftUpperArm.mirrored(),
+                mode: body::Mode::Fit,
                 scale: 1.0,
                 offset: [0.0, 0.0],
                 mirror: true,
@@ -1100,7 +1233,7 @@ mod tests {
 
     #[test]
     fn artwork_decodes_with_distinct_keys_visible_shapes_and_opaque_camo() {
-        assert_eq!(EXAMPLES.len(), 55);
+        assert_eq!(EXAMPLES.len(), 60);
         let mut keys = std::collections::HashSet::new();
         for p in EXAMPLES {
             let name = p.title.1;
@@ -1141,7 +1274,7 @@ mod tests {
 
     #[test]
     fn kits_decode_layers_and_mirror_arm_regions() {
-        assert_eq!(KITS.len(), 4);
+        assert_eq!(KITS.len(), 6);
         let mut ids = std::collections::HashSet::new();
         for kit in KITS {
             assert!(ids.insert(kit.id), "duplicate kit id: {}", kit.id);

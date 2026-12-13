@@ -1,7 +1,10 @@
 use std::ops::RangeInclusive;
 
 use eframe::egui::{self, RichText, Ui};
-use wipeink_core::{art, body, project::Source};
+use wipeink_core::{
+    art, body,
+    project::{self, Layer, Source},
+};
 
 use super::super::{has_opaque_background, i18n::Lang, is_camo_name};
 use super::{Inspector, Studio, tr};
@@ -13,6 +16,48 @@ pub(super) fn mirrored_placement(placement: &body::Placement) -> body::Placement
     mirrored.mirror = !placement.mirror;
     mirrored.offset[0] = -placement.offset[0];
     mirrored
+}
+
+pub(super) fn sync_mirrored_partner_in_layers(
+    layers: &mut [Layer],
+    source: Source,
+    index: usize,
+) -> bool {
+    let Some(src) = layers.get(index) else {
+        return false;
+    };
+    let src_asset = src.asset;
+    let src_placement = src.placement.clone();
+    let target_region = if source == Source::Mannequin {
+        src_placement.region.mirrored()
+    } else {
+        src_placement.region
+    };
+    let require_opposite_mirror =
+        source != Source::Mannequin || target_region == src_placement.region;
+    let Some(partner) = layers.iter_mut().enumerate().find_map(|(i, layer)| {
+        (i != index
+            && !layer.locked
+            && layer.asset == src_asset
+            && (source != Source::Mannequin || layer.placement.region == target_region)
+            && (!require_opposite_mirror || layer.placement.mirror != src_placement.mirror))
+            .then_some(layer)
+    }) else {
+        return false;
+    };
+    partner.placement = body::Placement {
+        region: if source == Source::Mannequin {
+            target_region
+        } else {
+            partner.placement.region
+        },
+        scale: src_placement.scale,
+        rotation: -src_placement.rotation,
+        offset: [-src_placement.offset[0], src_placement.offset[1]],
+        mirror: !src_placement.mirror,
+        mode: src_placement.mode,
+    };
+    true
 }
 
 fn slider(ui: &mut Ui, label: &str, value: &mut f32, range: RangeInclusive<f32>) {
@@ -428,6 +473,16 @@ impl Studio {
                 );
                 ui.selectable_value(&mut view, item, label);
             }
+            ui.separator();
+            ui.checkbox(
+                &mut self.editor.live_symmetry,
+                tr(lang, "Симметрия", "Live symmetry"),
+            )
+            .on_hover_text(tr(
+                lang,
+                "Синхронно двигает, масштабирует и отражает парный слой на противоположной стороне",
+                "Keep the mirrored partner layer synchronized during transforms",
+            ));
         });
         if view != self.project.view {
             self.checkpoint();
@@ -435,6 +490,71 @@ impl Studio {
             self.textures.layout = None;
             self.changed();
         }
+    }
+
+    pub(super) fn sync_mirrored_partner(&mut self, index: usize) {
+        if self.editor.live_symmetry {
+            let source = self.project.source;
+            sync_mirrored_partner_in_layers(&mut self.project.layers, source, index);
+        }
+    }
+
+    fn apply_full_sleeve(&mut self, selected: usize, right_side: bool) {
+        let Some(base) = self.project.layers.get(selected).cloned() else {
+            return;
+        };
+        let (upper, fore) = if right_side {
+            (body::Region::RightUpperArm, body::Region::RightForearm)
+        } else {
+            (body::Region::LeftUpperArm, body::Region::LeftForearm)
+        };
+        let needed = if self.editor.live_symmetry { 3 } else { 1 };
+        let mask_cost = base.settings.mask.len() * needed;
+        let current_masks: usize = self
+            .project
+            .layers
+            .iter()
+            .map(|l| l.settings.mask.len())
+            .sum();
+        if self.project.layers.len() + needed > project::MAX_LAYERS
+            || current_masks + mask_cost > project::MAX_MASK_STROKES
+        {
+            self.fail(tr(
+                self.prefs.lang,
+                "Достигнут лимит слоёв или масок.",
+                "Layer or mask limit reached.",
+            ));
+            return;
+        }
+        self.checkpoint();
+        self.project.layers[selected].placement.region = upper;
+        let mut insert_at = selected + 1;
+        let mut forearm = base.clone();
+        forearm.locked = false;
+        forearm.placement.region = fore;
+        forearm.placement.offset = [0.0, 0.0];
+        self.project.layers.insert(insert_at, forearm);
+        insert_at += 1;
+
+        if self.editor.live_symmetry {
+            for arm_region in [upper, fore] {
+                let mut pair = base.clone();
+                pair.locked = false;
+                pair.placement = mirrored_placement(&body::Placement {
+                    region: arm_region,
+                    ..base.placement.clone()
+                });
+                pair.placement.rotation = -base.placement.rotation;
+                self.project.layers.insert(insert_at, pair);
+                insert_at += 1;
+            }
+        }
+        self.changed();
+        self.tell(tr(
+            self.prefs.lang,
+            "Рукав применён на плечо и предплечье.",
+            "Full sleeve applied to upper arm and forearm.",
+        ));
     }
 
     pub(in crate::studio) fn body_mannequin_section(&mut self, ui: &mut Ui) {
@@ -506,12 +626,24 @@ impl Studio {
             ] {
                 slider(ui, label, value, range);
             }
-            ui.checkbox(
-                &mut placement.mirror,
-                tr(lang, "Отразить слой", "Mirror layer"),
-            );
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(
+                    &mut placement.mirror,
+                    tr(lang, "Отразить слой", "Mirror layer"),
+                );
+                ui.checkbox(
+                    &mut self.editor.live_symmetry,
+                    tr(lang, "Синхронная симметрия", "Live symmetry"),
+                )
+                .on_hover_text(tr(
+                    lang,
+                    "Синхронно обновлять парный зеркальный слой при правках",
+                    "Keep the mirrored partner layer synchronized as you adjust",
+                ));
+            });
         }
         let mut mirror_pair = false;
+        let mut full_sleeve = false;
         ui.horizontal_wrapped(|ui| {
             if placement.mode != body::Mode::Solid
                 && ui
@@ -536,6 +668,18 @@ impl Studio {
             {
                 mirror_pair = true;
             }
+            if self.project.source == Source::Mannequin
+                && ui
+                    .button(tr(lang, "Весь рукав", "Full sleeve"))
+                    .on_hover_text(tr(
+                        lang,
+                        "Разместить эскиз на плечо и предплечье выбранной стороны (или обеих при симметрии)",
+                        "Place artwork across upper arm and forearm (both arms when Live symmetry is on)",
+                    ))
+                    .clicked()
+            {
+                full_sleeve = true;
+            }
             if ui
                 .button(tr(lang, "Сбросить положение", "Reset placement"))
                 .on_hover_text(tr(
@@ -553,11 +697,22 @@ impl Studio {
         });
         if self.project.layers[selected].placement != placement {
             self.begin_edit(ui.input(|i| i.pointer.primary_down()));
-            self.project.layers[selected].placement = placement;
+            self.project.layers[selected].placement = placement.clone();
+            self.sync_mirrored_partner(selected);
             self.changed();
         }
         if mirror_pair {
             self.mirror_duplicate_layer();
+        }
+        if full_sleeve {
+            let right = matches!(
+                placement.region,
+                body::Region::RightShoulder
+                    | body::Region::RightUpperArm
+                    | body::Region::RightForearm
+                    | body::Region::RightHand
+            );
+            self.apply_full_sleeve(selected, right);
         }
     }
 }
@@ -594,5 +749,53 @@ mod tests {
         assert_eq!(mirrored_chest.region, body::Region::Chest);
         assert!(!mirrored_chest.mirror);
         assert_eq!(mirrored_chest.offset, [0.25, 0.1]);
+    }
+
+    #[test]
+    fn live_symmetry_syncs_partner_scale_rotation_and_offset() {
+        let mut layers = vec![
+            Layer {
+                asset: 0,
+                placement: body::Placement {
+                    region: body::Region::LeftUpperArm,
+                    scale: 1.4,
+                    rotation: 22.0,
+                    offset: [0.2, -0.1],
+                    mirror: false,
+                    mode: body::Mode::Fit,
+                },
+                ..Layer::default()
+            },
+            Layer {
+                asset: 0,
+                placement: body::Placement {
+                    region: body::Region::RightUpperArm,
+                    scale: 1.0,
+                    rotation: 0.0,
+                    offset: [0.0, 0.0],
+                    mirror: false,
+                    mode: body::Mode::Fit,
+                },
+                ..Layer::default()
+            },
+        ];
+        assert!(sync_mirrored_partner_in_layers(
+            &mut layers,
+            Source::Mannequin,
+            0
+        ));
+        assert_eq!(layers[1].placement.region, body::Region::RightUpperArm);
+        assert_eq!(layers[1].placement.scale, 1.4);
+        assert_eq!(layers[1].placement.rotation, -22.0);
+        assert_eq!(layers[1].placement.offset, [-0.2, -0.1]);
+        assert!(layers[1].placement.mirror);
+
+        // Unpaired region uses mirror flag distinction on Flat canvas.
+        layers[1].locked = true;
+        assert!(!sync_mirrored_partner_in_layers(
+            &mut layers,
+            Source::Mannequin,
+            0
+        ));
     }
 }

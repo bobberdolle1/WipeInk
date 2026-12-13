@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.0 (Body Customization, Universal Rust Camo & Auto T-Pose)
+
+- **Universal All-Biome Rust Camo:** Added `Rust Disruptive` pattern (`camo_rust_disruptive`) and `All-Biome Rust` palette matched directly to Rust's 32-swatch Tattoo Chair tones (`#222226`, `#1C492A`, `#6A6E70`, `#C08A4F`), plus a handcrafted `Rust All-Biome Camo` SVG preset and `All-Biome Ghost` full-body kit.
+- **Camo Studio Skin Preview:** Added **Preview on Rust skin** in Camo Studio to simulate in-game `Core/Skin` linear-RGB tattoo blending live without altering exported `512x512` artwork.
+- **60 Built-in Presets & 6 Kits:** Added 5 new SVGs (`Rust All-Biome Camo`, `Biomech Sleeve`, `Samurai Armor Sleeve`, `Chest Wings`, `Back Dragon`) and 2 new mannequin kits (`All-Biome Ghost`, `Bio-Mech Raider`).
+- **Live Symmetry, Solo, Flatten & Full Sleeve:** Added **Live symmetry** to synchronize opposite partner layers during slider/gizmo edits, **Full sleeve** to wrap chest/shoulder art across upper arm and forearm, **Solo** layer visibility toggle, and undoable **Flatten visible** merging.
+- **Orbit Auto T-Pose (`CyclePose`):** Automatically detects the Tattoo Chair `CyclePose` top-bar button (`pose_tool` at index 7) and switches the model into T-pose at Orbit start (`Auto T-pose in Orbit`) so arms never block the ribcage.
+
 ## 0.5.0 (Speed, Square Brush & Creative Studio Update)
 
 - **Line Tool (`Shift+LMB`) & Square Brush #4:** Signs and paintings now use Rust's Square Brush (#4) and `Shift+LMB` straight-line spans, cutting stroke counts and paint times dramatically while guarding tool selection (`hard_brush` and `square_brush`) and native canvas texel pitch.

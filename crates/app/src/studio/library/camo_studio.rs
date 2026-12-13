@@ -5,13 +5,15 @@ use eframe::egui::{self, Color32, RichText, Ui, vec2};
 use wipeink_core::{
     art, body,
     creative::{CamoBiome, CamoPattern, CamoSpec, generate_camo},
+    external::surface::blend_skin_linear,
     project::{Asset, Layer, Project},
 };
 
 use super::{Lang, Page, Studio, tr};
 use crate::widgets::{self, Icon, MUTED, icon_button};
 
-const PRESET_BIOMES: [CamoBiome; 6] = [
+const PRESET_BIOMES: [CamoBiome; 7] = [
+    CamoBiome::AllBiome,
     CamoBiome::Forest,
     CamoBiome::Snow,
     CamoBiome::Desert,
@@ -22,6 +24,7 @@ const PRESET_BIOMES: [CamoBiome; 6] = [
 
 const EXPORT_SIDE: u32 = 512;
 const PREVIEW_SIDE: u32 = 256;
+const SKIN_PREVIEW_RGB: [u8; 3] = [196, 146, 118];
 
 #[derive(Clone, Copy)]
 enum CamoAction {
@@ -34,7 +37,9 @@ enum CamoAction {
 pub(super) struct CamoStudio {
     pub(super) open: bool,
     spec: CamoSpec,
+    preview_on_skin: bool,
     cached_spec: Option<CamoSpec>,
+    cached_on_skin: bool,
     preview: Option<egui::TextureHandle>,
 }
 
@@ -42,6 +47,7 @@ fn pattern_label(lang: Lang, pattern: CamoPattern) -> &'static str {
     tr(
         lang,
         match pattern {
+            CamoPattern::RustDisruptive => "Универсал Rust",
             CamoPattern::Woodland => "Лесной (Woodland)",
             CamoPattern::DigitalEmr => "Цифра ЕМР",
             CamoPattern::MultiCam => "Мультикам",
@@ -57,6 +63,7 @@ fn biome_label(lang: Lang, biome: CamoBiome) -> &'static str {
     tr(
         lang,
         match biome {
+            CamoBiome::AllBiome => "Все биомы Rust",
             CamoBiome::Forest => "Лес",
             CamoBiome::Snow => "Снег",
             CamoBiome::Desert => "Пустыня",
@@ -103,10 +110,21 @@ impl CamoStudio {
             height: PREVIEW_SIDE,
             ..self.spec
         };
-        if self.preview.is_none() || self.cached_spec.as_ref() != Some(&preview_spec) {
-            let image = generate_camo(&preview_spec);
+        if self.preview.is_none()
+            || self.cached_spec.as_ref() != Some(&preview_spec)
+            || self.cached_on_skin != self.preview_on_skin
+        {
+            let mut image = generate_camo(&preview_spec);
+            if self.preview_on_skin {
+                for pixel in image.pixels_mut() {
+                    let blended =
+                        blend_skin_linear([pixel[0], pixel[1], pixel[2]], SKIN_PREVIEW_RGB, 0.65);
+                    pixel.0[..3].copy_from_slice(&blended);
+                }
+            }
             self.preview = Some(widgets::upload(ctx, "camo-studio-preview", &image));
             self.cached_spec = Some(preview_spec);
+            self.cached_on_skin = self.preview_on_skin;
         }
         self.preview.as_ref().expect("preview texture uploaded")
     }
@@ -204,6 +222,15 @@ impl Studio {
                     if ui.button(tr(lang, "Случайный", "Random")).clicked() {
                         studio.spec.seed = next_random_seed(studio.spec.seed);
                     }
+                    ui.checkbox(
+                        &mut studio.preview_on_skin,
+                        tr(lang, "Превью на коже Rust", "Preview on Rust skin"),
+                    )
+                    .on_hover_text(tr(
+                        lang,
+                        "Показывает реальное наложение татуировки по шейдеру Rust Core/Skin. Экспорт остаётся чистым.",
+                        "Simulates Rust Core/Skin linear tattoo blending in preview only. Export keeps pure ink colors.",
+                    ));
                 });
 
                 ui.add_space(6.0);

@@ -106,6 +106,8 @@ pub(super) struct Config {
     pub hard_brush_tool: Option<Point>,
     pub brush_pitch: Option<f32>,
     pub brush_slot1: Option<Point>,
+    pub pose_tool: Option<Point>,
+    pub auto_t_pose: bool,
     pub record_timelapse: bool,
     pub artwork_sig: u64,
     pub checkpoint_label: String,
@@ -982,6 +984,38 @@ fn erode_grazing_edges(mask: &mut Mask) {
     }
 }
 
+/// T-pose stretches arms outward so body width reaches >= 72% of its height.
+fn is_t_pose_rect(rect: PixelRect) -> bool {
+    rect.height() > 0 && rect.width() * 100 >= rect.height() * 72
+}
+
+/// Clicks the top-bar CyclePose button up to 3 times at Orbit start until the
+/// detected character silhouette spreads into T-pose (`width >= 0.72 * height`).
+fn ensure_t_pose(
+    config: &Config,
+    sidebar_x: u32,
+    pose_pt: Point,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    for attempt in 0..=3 {
+        if stop.load(Ordering::Acquire) {
+            return Err("Emergency stop requested.".into());
+        }
+        let frame = capture_editor(config, Selection::Editor)?;
+        if let Some(mask) = vision::detect_body_silhouette(&frame, Some(sidebar_x))
+            && let Some(rect) = vision::suggest_mask_zone_placement(&mask, BodyZone::FullBody)
+            && is_t_pose_rect(rect)
+        {
+            return Ok(());
+        }
+        if attempt < 3 {
+            click_ui(config, pose_pt, stop)?;
+            thread::sleep(Duration::from_millis(350));
+        }
+    }
+    Ok(())
+}
+
 fn capture_orbit_view(
     config: &mut Config,
     orbit: Orbit,
@@ -995,6 +1029,11 @@ fn capture_orbit_view(
         target.tattoo_view(geometry, TattooView::Reset, stop)?;
         guard::verify(config, Selection::Editor)?;
         target.widen_viewport(geometry, orbit.sidebar_x, stop)?;
+        if config.auto_t_pose
+            && let Some(pose_pt) = config.pose_tool
+        {
+            ensure_t_pose(config, orbit.sidebar_x, pose_pt, stop)?;
+        }
     }
     let (band, counts) = BANDS[index / AXES.len()];
     target.tattoo_view(geometry, AXES[index % AXES.len()], stop)?;
@@ -1547,5 +1586,13 @@ mod tests {
         assert!(!should_use_line_tool(24, 6, safe));
         assert!(should_use_line_tool(80, 6, safe));
         assert!(should_use_line_tool(300, 6, balanced));
+    }
+
+    #[test]
+    fn t_pose_aspect_distinguishes_arms_down_from_t_pose() {
+        assert!(!is_t_pose_rect(PixelRect::new(0, 0, 120, 400)));
+        assert!(!is_t_pose_rect(PixelRect::new(0, 0, 280, 400)));
+        assert!(is_t_pose_rect(PixelRect::new(0, 0, 288, 400)));
+        assert!(is_t_pose_rect(PixelRect::new(0, 0, 380, 400)));
     }
 }

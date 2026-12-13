@@ -17,8 +17,9 @@ Design tattoos, signs, murals and clan lettering on Windows x64. The RU/EN edito
 
 | Windows x64 | Features / Возможности |
 | --- | --- |
-| **[v0.5.0: Latest / Стабильная](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.5.0)** | Camo Studio, 55 presets, Sleeves & Tattoo Kits, Mirror Symmetry, Square Brush #4, adaptive Line Tool (`Shift+LMB`), and linear `Core/Skin` tattoo model. / Студия камуфляжа, 55 пресетов, рукава и комплекты, зеркальная симметрия, квадратная кисть №4, адаптивный Line Tool (`Shift+ЛКМ`) и линейный шейдер `Core/Skin`. |
-| [v0.4.2: Previous / Предыдущая](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.4.2) | Design library, canvas editing, automatic brush setup and camera controls. / Библиотека эскизов, редактирование на холсте, автоматическая настройка кисти и управление камерой. |
+| **[v0.6.0: Latest / Стабильная](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.6.0)** | Universal All-Biome Rust Camo, Camo Studio skin preview, 60 presets, 6 Kits, Live Symmetry, Full Sleeve, Solo/Flatten, and Orbit Auto T-Pose. / Единый камуфляж Rust для всех биомов, превью на коже в Camo Studio, 60 пресетов, 6 комплектов, синхронная симметрия, весь рукав, Solo/слияние и авто Т-поза в Orbit. |
+| [v0.5.0: Previous / Предыдущая](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.5.0) | Camo Studio, 55 presets, Sleeves & Tattoo Kits, Mirror Symmetry, Square Brush #4, adaptive Line Tool (`Shift+LMB`), and linear `Core/Skin` tattoo model. / Студия камуфляжа, 55 пресетов, рукава и комплекты, зеркальная симметрия, квадратная кисть №4, адаптивный Line Tool (`Shift+ЛКМ`) и линейный шейдер `Core/Skin`. |
+| [v0.4.2](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.4.2) | Design library, canvas editing, automatic brush setup and camera controls. / Библиотека эскизов, редактирование на холсте, автоматическая настройка кисти и управление камерой. |
 | [v0.4.1](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.4.1) | Checked recovery, layer selection and editable packs. / Проверка чекпоинтов, выбор слоёв и редактируемые пакеты. |
 
 [All releases / Все версии](https://github.com/bobberdolle1/WipeInk/releases)
@@ -67,7 +68,7 @@ Windows x64. The workspace declares Rust 1.95 as its minimum; Windows CI and pac
 cargo +1.98.0-x86_64-pc-windows-msvc build --locked --release -p wipeink-app --bin WipeInk
 ```
 
-The v0.5.0 download uses MinGW-w64 and `rust-lld` instead of MSVC. To build this target, put MinGW-w64 on `PATH` and use a separate PowerShell session:
+The v0.6.0 download uses MinGW-w64 and `rust-lld` instead of MSVC. To build this target, put MinGW-w64 on `PATH` and use a separate PowerShell session:
 
 ```powershell
 $env:RUSTFLAGS = "-C linker=$env:USERPROFILE\.rustup\toolchains\stable-x86_64-pc-windows-gnu\lib\rustlib\x86_64-pc-windows-gnu\bin\rust-lld.exe -C linker-flavor=ld.lld"

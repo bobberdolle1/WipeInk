@@ -6,6 +6,12 @@
 
 **Version:** [Download v0.5.0 for Windows x64](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.5.0).
 
+### 0.6.0: All-Biome Rust Camo, Live Symmetry & Auto T-Pose
+
+- **Universal All-Biome Rust Camo:** Select **All-Biome Rust** in **Camo Studio** or **Rust All-Biome Camo** in **Library** for a multi-terrain camouflage matched directly to Rust's Charcoal, Pine Olive, Stone Grey, and Dry Sand swatches. Toggle **Preview on Rust skin** to inspect the `Core/Skin` linear tattoo look in advance.
+- **Body Customization & Layers:** In **Editor**, enable **Live symmetry** so transforming one sleeve or chest piece mirrors its partner layer in real time. Use **Full sleeve** to populate Upper Arm and Forearm (both sides when symmetry is active), **Solo** to isolate the active layer, and **Flatten visible** (`Ctrl+Z` undoable) to merge visible unlocked layers.
+- **Auto T-Pose in Orbit:** Keep **Auto T-pose in Orbit** enabled in **Advanced brush settings** (Tattoo Chair) so WipeInk automatically cycles the character into T-pose before multi-angle Orbit passes.
+
 ### 0.5.0: Line Tool, Square Brush #4, Camo Studio, Kits & Symmetry
 
 - **Line Tool (`Shift+LMB`):** Enabled by default in **Advanced brush settings** (**Line Tool (Shift+LMB)**). Straight spans are drawn with a single `Shift+LMB` line stroke instead of stepped cursor drags, significantly speeding up signs and tattoos.
@@ -50,6 +56,12 @@ In **Settings**, review local diagnostics before sharing. Include the release ta
 ## Русский
 
 **Версия:** [Скачать v0.5.0 для Windows x64](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.5.0).
+
+### 0.6.0: Единый камуфляж Rust, синхронная симметрия и авто Т-поза
+
+- **Универсальный камуфляж для всех биомов:** В **Студии камуфляжа** выберите биом **Все биомы Rust** и рисунок **Универсал Rust** (или пресет/комплект `Универсал (все биомы)` в **Библиотеке**), подобранный точно под слоты палитры Rust (уголь, хвоя, камень, сухая трава). Флажок **Превью на коже Rust** показывает итоговый вид татуировки по шейдеру `Core/Skin`, не меняя экспорт.
+- **Кастомизация тела и работа со слоями:** Включите **Синхронная симметрия** в **Редакторе**, чтобы парные слои двигались, масштабировались и поворачивались зеркально в реальном времени. Кнопка **Весь рукав** накладывает рисунок сразу на плечо и предплечье (и на вторую руку при включённой симметрии). Кнопка **Только этот** изолирует выбранный слой, а **Объединить видимые** сливает видимые слои в один (отменяется по `Ctrl+Z`).
+- **Авто Т-поза в Orbit:** Опция **Авто Т-поза в Orbit** в **Расширенных настройках кисти** автоматически переводит персонажа в Т-позу кнопкой позы перед круговым нанесением.
 
 ### 0.5.0: Линии, квадратная кисть №4, Студия камуфляжа, комплекты и симметрия
 

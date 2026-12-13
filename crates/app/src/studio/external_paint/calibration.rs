@@ -652,6 +652,21 @@ impl ExternalPaint {
                 {
                     *save = true;
                 }
+                if editor == EditorKind::TattooChair
+                    && ui
+                        .checkbox(
+                            &mut p.auto_t_pose,
+                            tr(lang, "Авто Т-поза в Orbit", "Auto T-pose in Orbit"),
+                        )
+                        .on_hover_text(tr(
+                            lang,
+                            "Автоматически переключает персонажа в Т-позу кнопкой позы перед облётом Orbit, чтобы руки не закрывали бока.",
+                            "Automatically cycles into T-pose before Orbit painting so arms do not block the ribcage.",
+                        ))
+                        .changed()
+                {
+                    *save = true;
+                }
                 if editor == EditorKind::SignEditor {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(tr(

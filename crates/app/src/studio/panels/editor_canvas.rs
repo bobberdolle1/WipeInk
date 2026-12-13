@@ -423,6 +423,7 @@ impl Studio {
                     self.editor.inspector = Inspector::Layout;
                 }
                 self.project.layers[selected].placement = next;
+                self.sync_mirrored_partner(selected);
                 self.changed();
             }
         }

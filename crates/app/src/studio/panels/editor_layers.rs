@@ -1,5 +1,10 @@
+use std::sync::Arc;
+
 use eframe::egui::{self, RichText, Ui};
-use wipeink_core::project::{self, Layer, MAX_NAME_BYTES};
+use wipeink_core::{
+    art, body,
+    project::{self, Asset, Layer, MAX_NAME_BYTES, Project, Source},
+};
 
 use super::{Studio, tr};
 use crate::widgets::{self, ACCENT, Icon, MUTED, WARN, icon_button};
@@ -61,6 +66,123 @@ impl Studio {
         self.project.selected += 1;
         self.project.layers.insert(self.project.selected, copy);
         self.changed();
+    }
+
+    fn toggle_solo_layer(&mut self) {
+        let selected = self.project.selected;
+        if selected >= self.project.layers.len() {
+            return;
+        }
+        let solo_active = self.project.layers[selected].visible
+            && self
+                .project
+                .layers
+                .iter()
+                .enumerate()
+                .all(|(i, l)| i == selected || l.locked || !l.visible);
+        self.checkpoint();
+        for (i, layer) in self.project.layers.iter_mut().enumerate() {
+            if !layer.locked {
+                layer.visible = if solo_active { true } else { i == selected };
+            }
+        }
+        self.changed();
+    }
+
+    fn flatten_visible_layers(&mut self) {
+        let unlocked_visible: Vec<usize> = self
+            .project
+            .layers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| (!l.locked && l.visible && l.opacity > 0.0).then_some(i))
+            .collect();
+        if unlocked_visible.len() < 2 {
+            return;
+        }
+        let temp_source = if self.project.source == Source::Mannequin {
+            Source::Mannequin
+        } else {
+            Source::Flat
+        };
+        let temp = Project {
+            layers: unlocked_visible
+                .iter()
+                .map(|&i| self.project.layers[i].clone())
+                .collect(),
+            selected: 0,
+            source: temp_source,
+            ..self.project.clone()
+        };
+        let Some(merged_arc) = crate::render::preview(&temp) else {
+            return;
+        };
+        let merged = (*merged_arc).clone();
+        if merged.pixels().all(|p| p[3] == 0) {
+            self.fail(tr(
+                self.prefs.lang,
+                "На текущем виде нет видимых пикселей для объединения.",
+                "No visible ink on this view to flatten.",
+            ));
+            return;
+        }
+        let insert_at = unlocked_visible[0];
+        let mut insert_offset = 0_usize;
+        self.checkpoint();
+        for idx in unlocked_visible.into_iter().rev() {
+            if idx < insert_at {
+                insert_offset += 1;
+            }
+            self.project.layers.remove(idx);
+        }
+        // Drop assets no longer referenced by any remaining layer before appending the flattened image.
+        let mut remap = vec![None; self.project.assets.len()];
+        let mut kept_assets = Vec::new();
+        for layer in &self.project.layers {
+            if remap[layer.asset].is_none() {
+                let next_idx = kept_assets.len();
+                kept_assets.push(self.project.assets[layer.asset].clone());
+                remap[layer.asset] = Some(next_idx);
+            }
+        }
+        for layer in &mut self.project.layers {
+            layer.asset = remap[layer.asset].expect("referenced asset kept");
+        }
+        let asset_idx = kept_assets.len();
+        kept_assets.push(Asset {
+            name: tr(self.prefs.lang, "Объединённый слой", "Flattened layer").to_owned(),
+            image: Arc::new(merged),
+        });
+        self.project.assets = kept_assets;
+        let final_pos = insert_at
+            .saturating_sub(insert_offset)
+            .min(self.project.layers.len());
+        self.project.layers.insert(
+            final_pos,
+            Layer {
+                asset: asset_idx,
+                settings: art::Adjustments {
+                    style: art::Style::FullColor,
+                    ..Default::default()
+                },
+                placement: body::Placement {
+                    mode: body::Mode::Fit,
+                    ..Default::default()
+                },
+                ..Layer::default()
+            },
+        );
+        if self.project.source == Source::Mannequin || self.project.source == Source::Selected {
+            self.project.source = Source::Flat;
+            self.textures.layout = None;
+        }
+        self.project.selected = final_pos;
+        self.changed();
+        self.tell(tr(
+            self.prefs.lang,
+            "Видимые слои объединены в один (Ctrl+Z отменит).",
+            "Flattened visible layers into one (Ctrl+Z to undo).",
+        ));
     }
 
     fn edit_name(&mut self, index: usize) {
@@ -315,6 +437,38 @@ impl Studio {
                 .clicked()
             {
                 self.edit_name(index);
+            }
+        });
+        let unlocked_visible_count = self
+            .project
+            .layers
+            .iter()
+            .filter(|l| !l.locked && l.visible && l.opacity > 0.0)
+            .count();
+        ui.horizontal_wrapped(|ui| {
+            if self.project.layers.len() > 1
+                && ui
+                    .small_button(tr(lang, "Только этот", "Solo"))
+                    .on_hover_text(tr(
+                        lang,
+                        "Скрыть остальные слои или вернуть видимость всех",
+                        "Hide other layers, or show all unlocked layers again",
+                    ))
+                    .clicked()
+            {
+                self.toggle_solo_layer();
+            }
+            if unlocked_visible_count >= 2
+                && ui
+                    .small_button(tr(lang, "Объединить видимые", "Flatten visible"))
+                    .on_hover_text(tr(
+                        lang,
+                        "Объединить видимые разблокированные слои в один на этом виде (Ctrl+Z отменит)",
+                        "Merge unlocked visible layers in this view into one (Ctrl+Z undoes)",
+                    ))
+                    .clicked()
+            {
+                self.flatten_visible_layers();
             }
         });
     }
