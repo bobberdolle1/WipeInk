@@ -4,7 +4,11 @@
 
 ## English
 
-**Version:** [Download v0.7.0 for Windows x64](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.7.0).
+**Version:** [Download v0.7.1 for Windows x64](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.7.1).
+
+### 0.7.1: Orbit T-Pose & Legs Stability
+
+- Fixed Full-Body Orbit stopping when T-pose fingertips reach viewport edges or when rotating to slim side-profile leg views (`Band::Legs`, views 9-12).
 
 ### 0.7.0: Community Catalog & Pack Sharing
 
@@ -60,7 +64,11 @@ In **Settings**, review local diagnostics before sharing. Include the release ta
 
 ## Русский
 
-**Версия:** [Скачать v0.7.0 для Windows x64](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.7.0).
+**Версия:** [Скачать v0.7.1 для Windows x64](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.7.1).
+
+### 0.7.1: Стабильность Orbit в Т-позе и на ногах
+
+- Исправлена остановка кругового нанесения (Orbit), когда кончики пальцев в Т-позе касались краёв экрана 16:9 и при повороте на узкие боковые ракурсы ног (`Band::Legs`, ракурсы 9-12).
 
 ### 0.7.0: Каталог сообщества и обмен наборами
 

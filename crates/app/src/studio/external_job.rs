@@ -865,10 +865,10 @@ pub(super) fn view_changed(a: &RgbaImage, b: &RgbaImage, viewport_right: u32) ->
             let x = col * w / 40;
             let a = a.get_pixel(x, y).0;
             let b = b.get_pixel(x, y).0;
-            changed += (0..3).any(|i| a[i].abs_diff(b[i]) > 25) as usize;
+            changed += (0..3).any(|i| a[i].abs_diff(b[i]) > 18) as usize;
         }
     }
-    changed * 25 >= 40 * 32
+    changed * 60 >= 40 * 32
 }
 
 const BAD_FRAMING: &str =
@@ -905,12 +905,14 @@ impl OrbitFrame {
         let rect =
             vision::suggest_mask_zone_placement(&mask, BodyZone::FullBody).ok_or(BAD_FRAMING)?;
         let area = mask.marked.iter().filter(|&&inside| inside).count();
+        let min_width = if band == Band::Legs { h / 16 } else { h / 8 };
+        let min_area_div = if band == Band::Legs { 40 } else { 20 };
         if rect.top > bounds.top + bounds.height() / 9
             || rect.bottom < bounds.bottom - bounds.height() * 2 / 9
             || rect.left <= bounds.left
             || rect.right >= bounds.right
-            || rect.width() < h / 8
-            || area * 20 < mask.marked.len()
+            || rect.width() < min_width
+            || area * min_area_div < mask.marked.len()
             || area * 2 > mask.marked.len()
         {
             return Err(BAD_FRAMING.into());
@@ -919,25 +921,52 @@ impl OrbitFrame {
         Ok(Self { mask, rect })
     }
 
-    fn from_mask(mask: Mask) -> Option<Self> {
+    fn from_mask(mut mask: Mask) -> Option<Self> {
         // Inspect the untrimmed outline: deleting pixels under the HUD would
         // turn a cropped model into an apparently safe placement.
-        let rect = vision::suggest_mask_zone_placement(&mask, BodyZone::FullBody)?;
+        let mut rect = vision::suggest_mask_zone_placement(&mask, BodyZone::FullBody)?;
         let viewport = mask.bounds;
         let width = viewport.width();
         let height = viewport.height();
         let margin = (width.min(height) / 100).max(2);
-        // The upper pass ends at the waist. Keep the head and arms clear of controls.
-        if rect.left < viewport.left + margin
-            || rect.right + margin > viewport.right
-            || rect.top < viewport.top + height / 10 + margin
+        // The upper pass ends at the waist. Keep the head clear of the top toolbar
+        // and allow T-pose arms up to 2:1 aspect ratio while rejecting zoomed close-ups.
+        if rect.top < viewport.top + height / 10 + margin
             || rect.height() * 2 < height
             || rect.width() * 10 < rect.height()
-            || rect.width() * 4 > rect.height() * 5
+            || rect.width() > rect.height() * 2
         {
             return None;
         }
         let [w, h] = mask.size.map(|axis| axis as usize);
+        let margin_cols = (w / 100).max(2);
+        let rect_rows = ((rect.height() as usize * h) / height.max(1) as usize).max(1);
+        let mut left_touch_rows = 0_usize;
+        let mut right_touch_rows = 0_usize;
+        for row in mask.marked.chunks_exact(w) {
+            if row[..margin_cols.min(w)].contains(&true) {
+                left_touch_rows += 1;
+            }
+            if row[w.saturating_sub(margin_cols)..].contains(&true) {
+                right_touch_rows += 1;
+            }
+        }
+        let touches_left = rect.left < viewport.left + margin;
+        let touches_right = rect.right + margin > viewport.right;
+        if touches_left || touches_right {
+            if !is_t_pose_rect(rect)
+                || left_touch_rows * 4 > rect_rows
+                || right_touch_rows * 4 > rect_rows
+            {
+                return None;
+            }
+            // Trim edge columns so outstretched fingertips stay off window borders and UI sidebars.
+            for row in mask.marked.chunks_exact_mut(w) {
+                row[..margin_cols.min(w)].fill(false);
+                row[w.saturating_sub(margin_cols)..].fill(false);
+            }
+            rect = vision::suggest_mask_zone_placement(&mask, BodyZone::FullBody)?;
+        }
         let mut samples = 0_usize;
         for (y, row) in mask.marked.chunks_exact(w).enumerate() {
             if (y >= h * 94 / 100 && row[..w / 10].contains(&true))
@@ -947,8 +976,8 @@ impl OrbitFrame {
             }
             samples += row.iter().filter(|&&inside| inside).count();
         }
-        // A T-pose can be as wide as it is tall, but unlike an overhead
-        // close-up it occupies only a fraction of a height-by-height square.
+        // A T-pose can be wider than tall, but unlike an overhead close-up
+        // it occupies only a fraction of a height-by-height square.
         let area = samples as f32 / (w * h) as f32;
         let height_sq = (rect.height() as f32).powi(2);
         let body_area = area * width as f32 * height as f32;
@@ -1504,7 +1533,7 @@ mod tests {
     }
 
     #[test]
-    fn orbit_accepts_outstretched_arms_but_not_a_clipped_hand() {
+    fn orbit_accepts_t_pose_hands_at_edges_but_rejects_clipped_torso() {
         let mut image = RgbaImage::from_pixel(320, 220, Rgba([42, 42, 42, 255]));
         for (x, y, p) in image.enumerate_pixels_mut() {
             if ((18..218).contains(&x) && (62..77).contains(&y))
@@ -1514,12 +1543,43 @@ mod tests {
             }
         }
         assert!(OrbitFrame::detect(&image, 236).is_ok());
+
+        // Narrow outstretched T-pose hands touching the left viewport edge remain valid and trimmed.
         for y in 62..77 {
             for x in 0..18 {
                 image.put_pixel(x, y, Rgba([130, 95, 70, 255]));
             }
         }
+        let fit = OrbitFrame::detect(&image, 236).expect("T-pose hands at left edge");
+        assert!(!fit.mask.at_screen([0, 68]));
+        assert!(!fit.mask.at_screen([1, 68]));
+
+        // A tall clipped torso hitting the left edge must still be rejected.
+        for y in 40..195 {
+            for x in 0..50 {
+                image.put_pixel(x, y, Rgba([130, 95, 70, 255]));
+            }
+        }
         assert!(OrbitFrame::detect(&image, 236).is_err());
+    }
+
+    #[test]
+    fn orbit_legs_side_profile_and_slim_view_change_succeed() {
+        let mut front = RgbaImage::from_pixel(400, 300, Rgba([42, 42, 42, 255]));
+        let mut side = front.clone();
+        for (x, y, p) in front.enumerate_pixels_mut() {
+            if (20..280).contains(&y) && ((120..145).contains(&x) || (160..185).contains(&x)) {
+                *p = Rgba([125, 92, 68, 255]);
+            }
+        }
+        // Slim single side-profile leg ~24 px wide (8% of 300px height), muted camo contrast (+22 RGB).
+        for (x, y, p) in side.enumerate_pixels_mut() {
+            if (20..280).contains(&y) && (140..164).contains(&x) {
+                *p = Rgba([64, 72, 66, 255]);
+            }
+        }
+        assert!(view_changed(&front, &side, 300));
+        assert!(OrbitFrame::for_pass(&side, 300, Band::Legs).is_ok());
     }
 
     #[test]

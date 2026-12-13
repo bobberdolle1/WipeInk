@@ -1,7 +1,7 @@
 <p align="center"><img src="assets/banner.svg" alt="WipeInk Tattoo Studio"></p>
 
 <p align="center">
-  <a href="https://github.com/bobberdolle1/WipeInk/releases/tag/v0.7.0"><img src="https://img.shields.io/github/v/release/bobberdolle1/WipeInk?color=f58b56&label=Release&style=flat-square" alt="Latest release"></a>
+  <a href="https://github.com/bobberdolle1/WipeInk/releases/tag/v0.7.1"><img src="https://img.shields.io/github/v/release/bobberdolle1/WipeInk?color=f58b56&label=Release&style=flat-square" alt="Latest release"></a>
   <a href="https://github.com/bobberdolle1/WipeInk/releases"><img src="https://img.shields.io/github/downloads/bobberdolle1/WipeInk/total?color=3d4048&label=Downloads&style=flat-square" alt="Total downloads"></a>
   <img src="https://img.shields.io/badge/Platform-Windows%20x64-3d4048?style=flat-square" alt="Windows x64">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-3d4048?style=flat-square" alt="MIT License"></a>
@@ -56,8 +56,9 @@ Want to add your own sign, tattoo, sleeve, camo pattern, or `.wipeinkpack` to **
 
 | Windows x64 | Features / Возможности |
 | --- | --- |
-| **[v0.7.0: Latest / Стабильная](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.7.0)** | Community Catalog (8 starter designs, live GitHub refresh, category filters, one-click install to Custom) and `.wipeinkpack` / `catalog.json` sharing tools. / Каталог сообщества (8 стартовых дизайнов, обновление с GitHub, фильтры, установка в «Мои дизайны» в один клик) и экспорт `.wipeinkpack` / `catalog.json`. |
-| [v0.6.0: Previous / Предыдущая](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.6.0) | Universal All-Biome Rust Camo, Camo Studio skin preview, 60 presets, 6 Kits, Live Symmetry, Full Sleeve, Solo/Flatten, and Orbit Auto T-Pose. / Единый камуфляж Rust для всех биомов, превью на коже в Camo Studio, 60 пресетов, 6 комплектов, синхронная симметрия, весь рукав, Solo/слияние и авто Т-поза в Orbit. |
+| **[v0.7.1: Latest / Стабильная](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.7.1)** | Fixed Orbit stopping when T-pose hands reach viewport edges and on slim leg side views (`Band::Legs`, views 9-12). / Исправлена остановка Orbit при касании краёв экрана кистями в Т-позе и на узких боковых ракурсах ног. |
+| [v0.7.0: Previous / Предыдущая](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.7.0) | Community Catalog (8 starter designs, live GitHub refresh, category filters, one-click install to Custom) and `.wipeinkpack` / `catalog.json` sharing tools. / Каталог сообщества (8 стартовых дизайнов, обновление с GitHub, фильтры, установка в «Мои дизайны» в один клик) и экспорт `.wipeinkpack` / `catalog.json`. |
+| [v0.6.0](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.6.0) | Universal All-Biome Rust Camo, Camo Studio skin preview, 60 presets, 6 Kits, Live Symmetry, Full Sleeve, Solo/Flatten, and Orbit Auto T-Pose. / Единый камуфляж Rust для всех биомов, превью на коже в Camo Studio, 60 пресетов, 6 комплектов, синхронная симметрия, весь рукав, Solo/слияние и авто Т-поза в Orbit. |
 | [v0.5.0](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.5.0) | Camo Studio, 55 presets, Sleeves & Tattoo Kits, Mirror Symmetry, Square Brush #4, adaptive Line Tool (`Shift+LMB`), and linear `Core/Skin` tattoo model. / Студия камуфляжа, 55 пресетов, рукава и комплекты, зеркальная симметрия, квадратная кисть №4, адаптивный Line Tool (`Shift+ЛКМ`) и линейный шейдер `Core/Skin`. |
 | [v0.4.2](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.4.2) | Design library, canvas editing, automatic brush setup and camera controls. / Библиотека эскизов, редактирование на холсте, автоматическая настройка кисти и управление камерой. |
 | [v0.4.1](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.4.1) | Checked recovery, layer selection and editable packs. / Проверка чекпоинтов, выбор слоёв и редактируемые пакеты. |
@@ -108,7 +109,7 @@ Windows x64. The workspace declares Rust 1.95 as its minimum; Windows CI and pac
 cargo +1.98.0-x86_64-pc-windows-msvc build --locked --release -p wipeink-app --bin WipeInk
 ```
 
-The v0.6.0 and v0.7.0 downloads use MinGW-w64 and `rust-lld` instead of MSVC. To build this target, put MinGW-w64 on `PATH` and use a separate PowerShell session:
+The v0.6.0 - v0.7.1 downloads use MinGW-w64 and `rust-lld` instead of MSVC. To build this target, put MinGW-w64 on `PATH` and use a separate PowerShell session:
 
 ```powershell
 $env:RUSTFLAGS = "-C linker=$env:USERPROFILE\.rustup\toolchains\stable-x86_64-pc-windows-gnu\lib\rustlib\x86_64-pc-windows-gnu\bin\rust-lld.exe -C linker-flavor=ld.lld"

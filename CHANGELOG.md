@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.1 (Orbit T-Pose & Legs Stability Fix)
+
+- **Orbit T-Pose Edge Hands:** Fixed `OrbitFrame::from_mask` rejecting full-body T-pose silhouettes when outstretched fingertips reach the left/right edges of 16:9 Tattoo Chair viewports; allowed T-pose arm aspect ratios up to `2:1`, automatically trimmed border margin columns before painting, and kept clipped torso rejection intact.
+- **Orbit Legs Side Profile (Views 9-12):** Relaxed `Band::Legs` minimum silhouette width and area thresholds (`h / 16` width, `1/40` area) and `view_changed` sensitivity (`> 18` RGB diff, `>= 22/1280` samples) so rotated side-profile legs on low passes do not stop the run prematurely.
+
 ## 0.7.0 (Community Update)
 
 - **Community Catalog in Library:** Added the **Community** tab in **Library** with a bundled starter pack of 8 SVG designs (signs, tattoos, sleeves, Arctic Slate camo, Wolfpack clan emblem), category filters (`All`, `Tattoos`, `Sleeves`, `Signs`, `Camo`, `Logos`, `Packs`), search support, and optional one-click **Refresh from GitHub** (`community/catalog.json`).
