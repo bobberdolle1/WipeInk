@@ -16,7 +16,7 @@ Free open-source RU/EN studio on Windows x64 for Rust tattoos, wooden and metal 
 
 <p align="center">
   <a href="#downloads">Downloads / Скачать</a> ·
-  <a href="https://github.com/bobberdolle1/WipeInk/releases/download/v0.7.1/WipeInk-0.7.1-demo.mp4">Video Demo / Видео (35s)</a> ·
+  <a href="https://github.com/bobberdolle1/WipeInk/releases/download/v0.7.1/WipeInk-0.7.1-demo.mp4">Video Demo / Видео (31s)</a> ·
   <a href="#screenshots">Screenshots / Скриншоты</a> ·
   <a href="#community-catalog">Community / Каталог</a> ·
   <a href="#english">English</a> ·
@@ -45,7 +45,7 @@ Free open-source RU/EN studio on Windows x64 for Rust tattoos, wooden and metal 
 | **Mannequin Kits & Design Library** | **Editor Live Symmetry & Layer Controls** |
 | ![WipeInk 0.7.0 Design Library and Kits](assets/library-kits-070.png) | ![WipeInk Editor Live Symmetry](assets/symmetry-050.png) |
 
-Video demo and in-game captures: [Video Demo (35s, 1080p60)](https://github.com/bobberdolle1/WipeInk/releases/download/v0.7.1/WipeInk-0.7.1-demo.mp4) · [Sign Paint](assets/sign-050.png) · [Tattoo Paint](assets/tattoo-050.png) · [v0.4.2 Demo](https://github.com/bobberdolle1/WipeInk/releases/download/v0.4.2/WipeInk-0.4.2-demo.mp4)
+Video demo and in-game captures: [Video Demo (31s, 1080p60)](https://github.com/bobberdolle1/WipeInk/releases/download/v0.7.1/WipeInk-0.7.1-demo.mp4) · [Sign Paint](assets/sign-050.png) · [Tattoo Paint](assets/tattoo-050.png) · [v0.4.2 Demo](https://github.com/bobberdolle1/WipeInk/releases/download/v0.4.2/WipeInk-0.4.2-demo.mp4)
 
 ## Community Catalog
 
@@ -78,29 +78,21 @@ Get-FileHash -Algorithm SHA256 -LiteralPath .\WipeInk-portable-win-x64.zip
 Get-FileHash -Algorithm SHA256 -LiteralPath .\WipeInk.exe
 ```
 
-Compare all 64 hex digits with the line for that filename in `SHA256SUMS.txt` (case doesn't matter). If missing or different, **do not run it**. The release is unsigned. A match checks file integrity, not the publisher or safety. Do not bypass SmartScreen or other protections. For the ZIP, extract the entire archive before opening `WipeInk.exe`.
+Compare the output with `SHA256SUMS.txt` to verify file integrity. For the portable ZIP, extract the archive to a folder before opening `WipeInk.exe`.
 
-Сверьте все 64 символа с суммой для того же имени файла в `SHA256SUMS.txt` без учёта регистра. Если суммы нет или она отличается, **не запускайте файл**. У сборки нет цифровой подписи. Совпадение подтверждает целостность, но не личность издателя и не безопасность. Не обходите SmartScreen и другие средства защиты. Перед запуском `WipeInk.exe` из ZIP распакуйте весь архив.
+Сверьте результат с `SHA256SUMS.txt` для проверки целостности файла. Для portable-версии сначала распакуйте ZIP-архив в папку, затем запускайте `WipeInk.exe`.
 
 ## English
 
-**Rust account risk.** [Facepunch ToS §3.1(v)](https://facepunch.com/legal/tos) prohibits creating, using, making available or distributing automation software that interacts with or affects Facepunch Services. WipeInk sends mouse input. Using it with Rust may lead to suspension or a ban, even on a private server. This unofficial project claims neither approval nor anti-cheat safety. Do not automate Rust without authorization.
-
 1. Pick a stencil, camo pattern, kit or community design in **Library**, import an image (`Ctrl+I`), or paste (`Ctrl+V`).
-2. Arrange layers, mirror sleeves, or tweak contrast/palette in **Editor**, then save a `.wipeink` project (`Ctrl+S`), `.wipeinkpack`, or PNG.
-3. For an authorized target only, review [Paint controls and limits](docs/USAGE.md#english). **Stop with `Ctrl+Shift+F10` or `Esc`.**
-
-Start probes the active brush once, matches the 4x8 palette automatically, and routes strokes by brush size. Full Body Orbit switches into T-pose (when enabled) and projects the composition across four sides at three heights. Check seams before saving.
+2. Arrange layers, mirror sleeves, or tweak contrast and palette in **Editor**, then save a `.wipeink` project (`Ctrl+S`), `.wipeinkpack`, or PNG.
+3. Switch to **Paint** (see [Paint Guide](docs/USAGE.md#english)). Start probes the active brush once, matches the 4x8 palette automatically, and routes strokes by brush size. Full Body Orbit switches into T-pose (when enabled) and paints all four sides across three heights. **Stop anytime with `Ctrl+Shift+F10` or `Esc`.**
 
 ## Русский
 
-**Риск блокировки аккаунта Rust.** [Правила Facepunch, §3.1(v)](https://facepunch.com/legal/tos) запрещают создавать, использовать, предоставлять и распространять программы автоматизации, взаимодействующие с сервисами Facepunch или влияющие на них. WipeInk управляет мышью. Использование с Rust может привести к блокировке, в том числе на частном сервере. Проект неофициальный, одобрение Facepunch и безопасность для античита не подтверждены. Не автоматизируйте Rust без разрешения.
-
 1. Выберите эскиз, камуфляж, комплект или работу из каталога сообщества в **Библиотеке**, откройте картинку (`Ctrl+I`) или вставьте из буфера (`Ctrl+V`).
 2. Настройте слои, зеркальные рукава или цвета в **Редакторе**, затем сохраните проект `.wipeink` (`Ctrl+S`), пак `.wipeinkpack` или PNG.
-3. Только если автоматизация разрешена, изучите [руководство по нанесению](docs/USAGE.md#русский). **Остановка: `Ctrl+Shift+F10` или `Esc`.**
-
-При первом запуске программа сама замеряет кисть, находит палитру 4x8 и распределяет штрихи по размеру кисти. В режиме «Всё тело» (Orbit) перед стартом автоматически включается Т-поза, а модель прокрашивается с четырёх сторон.
+3. Перейдите в **Нанесение** (подробнее в [руководстве](docs/USAGE.md#русский)). При первом запуске программа сама замеряет кисть, находит палитру 4x8 и распределяет штрихи по размеру кисти. В режиме «Всё тело» (Orbit) перед стартом автоматически включается Т-поза, а модель прокрашивается с четырёх сторон. **Остановка в любой момент: `Ctrl+Shift+F10` или `Esc`.**
 
 ## Build from source
 
@@ -121,4 +113,4 @@ Output: `target\release\WipeInk.exe`. This local build is not a published releas
 
 ## License
 
-[MIT](LICENSE). Third-party works retain their own terms. The license does not grant permission to automate other services. See [policy and evidence](docs/RESEARCH.md#policy-boundary).
+[MIT](LICENSE). Third-party works retain their own terms. WipeInk is an independent open-source project not affiliated with Facepunch Studios; it does not read or modify game memory/files and works only through standard Windows mouse and keyboard input on the open painting canvas. Use at your own discretion.

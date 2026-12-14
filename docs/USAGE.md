@@ -47,7 +47,7 @@
 
 ### Paint and recovery
 
-**Paint controls the Windows mouse.** [Facepunch ToS §3.1(v)](https://facepunch.com/legal/tos) prohibits automation software that interacts with or affects Facepunch Services. Using it with Rust risks suspension or a ban. No approval or anti-cheat safety is claimed. Use only a target you are authorized to automate.
+**How Paint works:** WipeInk does not read or inject into game memory; it uses standard Windows mouse and keyboard input on the open painting canvas. **Stop anytime with `Ctrl+Shift+F10` or `Esc`.**
 
 - Check the target window, capture, palette, brush controls, mask and bounds before starting. [Detection can be wrong](VISION.md). **Fit** keeps the whole image, **Fill** crops it and **Stretch** changes its proportions. A mural splits the artwork into tiles for separate placements.
 - `Ctrl+Shift+F8` captures a point under the cursor. `Ctrl+Shift+F9` starts or resumes painting. **Stop with `Ctrl+Shift+F10` or `Esc`** if focus or placement changes.
@@ -107,7 +107,7 @@ In **Settings**, review local diagnostics before sharing. Include the release ta
 
 ### Нанесение и восстановление
 
-**Программа управляет мышью Windows.** [Правила Facepunch, §3.1(v)](https://facepunch.com/legal/tos) запрещают автоматизацию, которая взаимодействует с сервисами Facepunch или влияет на них. Использование с Rust грозит блокировкой. Одобрение Facepunch и безопасность для античита не подтверждены. Работайте только с теми приложениями, где автоматизация разрешена.
+**Как работает нанесение:** WipeInk не читает и не меняет память игры, а использует стандартный ввод мыши и клавиатуры Windows поверх открытого холста. **Остановка в любой момент: `Ctrl+Shift+F10` или `Esc`.**
 
 - Проверьте выбранное окно, захваченный кадр, палитру, кисть, маску и границы рисунка. [Распознавание может ошибаться](VISION.md). **Вписать** сохраняет весь рисунок, **Заполнить** обрезает края, **Растянуть** меняет пропорции. Сетка мурала делит картинку на части для раздельного размещения.
 - `Ctrl+Shift+F8` захватывает точку под курсором. `Ctrl+Shift+F9` запускает или продолжает нанесение. При смене фокуса или смещении рисунка **остановите работу: `Ctrl+Shift+F10` или `Esc`**.
