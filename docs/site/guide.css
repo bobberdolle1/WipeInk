@@ -1,0 +1,38 @@
+.top nav{display:flex}
+nav [aria-current]{color:var(--orange)}
+.guide-head,.lesson{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start;gap:6%;padding:clamp(36px,4vw,60px) 0}
+.guide-head{align-items:center;gap:4%}
+h1{width:100%;margin:22px 0;font:600 clamp(38px,4.2vw,62px)/1.12 Oswald,'Arial Narrow',sans-serif;letter-spacing:-.02em;text-wrap:balance}
+.guide-head p{font-size:clamp(17px,1.4vw,20px);color:#dadad3;text-wrap:pretty}
+.actions{flex-wrap:wrap;row-gap:6px;margin-top:24px}
+.guide-head img{display:block;width:100%;height:auto;border:1px solid var(--line)}
+.guide-head a:hover img{border-color:var(--orange)}
+figcaption{margin-top:10px;font-size:14px;color:var(--quiet);text-wrap:pretty}
+.lesson,.transfer{border-top:1px solid var(--line)}
+h2{font-size:clamp(26px,2.1vw,32px);margin-bottom:24px}
+.lesson p,.lesson li,.transfer p{color:#d1d1cb;text-wrap:pretty}
+.lesson p+p,.transfer p+p{margin-top:15px}
+.lesson b,.transfer b{color:var(--ink)}
+.lesson a,.transfer a{color:var(--orange);text-decoration:underline;text-underline-offset:4px}
+.lesson a:hover,.transfer a:hover{color:var(--ink)}
+.transfer{padding:34px 0 42px}
+.transfer p{max-width:85ch}
+.transfer .note{color:var(--quiet);margin-top:0}
+.fit-demo{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:20px 0}
+.fit-demo figcaption{color:var(--ink);font-weight:600;text-align:center}
+.fit-demo span{display:block;aspect-ratio:2;position:relative;overflow:hidden;background:#2c2e2c}
+/* Квадрат с пилотом в gulls.webp: 660 × 660 от точки (15, 15) на листе 1260 × 690. */
+.fit-demo span:before{content:'';position:absolute;inset:0;background:url(gulls.webp) 2.5% 50% / 191% 105% no-repeat}
+.fit-demo .fit:before{inset-inline:25%}
+.fit-demo .fill:before{inset-block:-50%}
+@media(max-width:850px){
+ .guide-head,.lesson{grid-template-columns:1fr;gap:30px}
+ .guide-head{padding-top:32px}
+ .lesson li:last-child{margin-bottom:0}
+}
+@media(max-width:450px){
+ .top{flex-wrap:wrap;min-height:64px;height:auto;gap:8px;padding:8px 0}
+ .top nav{font-size:14px;gap:14px}
+ .fit-demo{gap:6px}
+ .fit-demo figcaption{font-size:13px}
+}

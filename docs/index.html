@@ -4,15 +4,37 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#151615">
-  <title>WipeInk | Тату и вывески для Rust</title>
-  <meta name="description" content="Бесплатный редактор татуировок, вывесок и камуфляжа для Rust. Скачать WipeInk для Windows x64, посмотреть демо и сверить SHA-256.">
+  <title>WipeInk - бесплатная программа для тату и табличек в Rust</title>
+  <meta name="description" content="Скачать WipeInk для Windows. Примерь свой PNG на манекене, собери тату для Раст или раздели картину на несколько табличек. Без подписки, код на GitHub.">
+  <meta name="google-site-verification" content="ai4XG8wOaYP680kPo1apuoOYLl5iBAgN-QtXRSsgwDI">
+  <link rel="canonical" href="https://bobberdolle1.github.io/WipeInk/">
+  <link rel="alternate" hreflang="ru" href="https://bobberdolle1.github.io/WipeInk/">
+  <link rel="alternate" hreflang="en" href="https://bobberdolle1.github.io/WipeInk/?lang=en">
+  <meta property="og:url" content="https://bobberdolle1.github.io/WipeInk/">
+  <meta property="og:type" content="website">
+  <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "SoftwareApplication",
+      "name": "WipeInk",
+      "url": "https://bobberdolle1.github.io/WipeInk/",
+      "applicationCategory": "DesignApplication",
+      "operatingSystem": "Windows x64",
+      "softwareVersion": "0.7.1",
+      "inLanguage": ["ru", "en"],
+      "license": "https://github.com/bobberdolle1/WipeInk/blob/main/LICENSE",
+      "downloadUrl": "https://github.com/bobberdolle1/WipeInk/releases/download/v0.7.1/WipeInk-portable-win-x64.zip",
+      "isAccessibleForFree": true,
+      "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}
+    }
+  </script>
   <meta property="og:title" content="WipeInk | Rust tattoo & sign editor">
   <meta property="og:description" content="Design sleeves, match ink to skin and make signs for your base. Free for Windows x64. Open source under MIT.">
   <meta property="og:image" content="https://bobberdolle1.github.io/WipeInk/site/cover.jpg">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" href="site/mark.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="site/style.css?v=gulls">
-  <script defer src="site/app.js"></script>
+  <link rel="stylesheet" href="site/style.css?v=wave">
+  <script defer src="site/app.js?v=wave"></script>
 </head>
 <body>
   <svg class="icons" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -24,10 +46,10 @@
     <div class="wrap top">
       <a class="brand" href="./"><img src="site/mark.svg" width="40" height="40" alt="">WipeInk</a>
       <nav>
-        <a href="#gulls" data-en="Free artwork">Рисунки</a>
+        <a href="#wave" data-en="Free artwork">Рисунки</a>
         <a href="#examples" data-en="Gallery">Примеры</a>
         <a href="#setup" data-en="Installation">Установка</a>
-        <a href="https://github.com/bobberdolle1/WipeInk/discussions/5"><span data-en="Tattoo guide">Гайд по тату</span><svg aria-hidden="true"><use href="#arrow"/></svg></a>
+        <a href="tattoo/" data-en="Tattoo guide (RU)">Гайд по тату</a>
       </nav>
       <div class="languages"><a lang="ru" href="?lang=ru" aria-label="Русский">RU</a><span>/</span><a lang="en" href="?lang=en" aria-label="English">EN</a></div>
       <a class="source" href="https://github.com/bobberdolle1/WipeInk" aria-label="GitHub"><svg aria-hidden="true"><use href="#gh"/></svg><span>GitHub</span></a>
@@ -38,8 +60,8 @@
       <div class="wrap hero-layout">
         <div class="intro">
           <div class="eyebrow"><i></i><span data-en="Free &amp; open source">Бесплатно и с открытым кодом</span></div>
-          <h1><img src="site/wordmark.webp" width="1210" height="301" alt="WipeInk" fetchpriority="high"></h1>
-          <p data-en="Design tattoos, camo and signs for Rust. Try a sleeve on the mannequin or make a shop sign for your base.">Редактор тату, камуфляжа и вывесок для Rust. Примерь рукав на манекене или сделай табличку для своей базы.</p>
+          <h1><img src="site/wordmark.webp" width="1210" height="301" alt="WipeInk" fetchpriority="high"><span data-en="Tattoo and sign editor for Rust">Программа для тату и табличек в Rust</span></h1>
+          <p data-en="Try your own design on a mannequin or turn a picture into a mural for your base. No subscription or daily limit.">Примерь свой рисунок на манекене или собери из нескольких рам одну картину для базы. Без подписки и лимита на рисунки.</p>
           <div class="actions">
             <a class="primary" id="portable" href="https://github.com/bobberdolle1/WipeInk/releases/download/v0.7.1/WipeInk-portable-win-x64.zip"><svg aria-hidden="true"><use href="#download"/></svg><span data-en="Download for Windows">Скачать для Windows</span></a>
             <a class="play" href="site/demo.mp4" data-modal="demo"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path fill="currentColor" stroke="none" d="m9.5 7.4 7.3 4.6-7.3 4.6Z"/></svg><span data-en="Demo">Демо</span> <small>0:28</small></a>
@@ -52,6 +74,29 @@
         </figure>
       </div>
     </section>
+    <section class="wrap drop" id="wave" aria-labelledby="wave-heading">
+      <figure>
+        <div class="compare">
+          <img src="site/wave-six.webp" width="720" height="497" alt="WipeInk: «Большая волна» в шести цветах" loading="lazy">
+          <img src="site/wave-print.webp" width="1008" height="696" alt="The Great Wave off Kanagawa, Katsushika Hokusai" loading="lazy">
+        </div>
+        <label class="split">
+          <span data-en="WipeInk">6 красок</span>
+          <input type="range" min="0" max="100" value="50" aria-label="Доля оригинала в сравнении" disabled>
+          <span data-en="Original">Оригинал</span>
+        </label>
+      </figure>
+      <div>
+        <h2 id="wave-heading" data-en="Six colors for an ocean">Шесть красок на океан</h2>
+        <p data-en="Watch the sky over Mount Fuji as you drag the slider. WipeInk turns the gradient into three bands of color.">Подвигай ползунок и посмотри на небо над Фудзи. Куда делся плавный переход от песочного к серому?</p>
+        <p data-en="Left: Hokusai's print. Right: WipeInk with a custom palette, no dithering. The ZIP includes the project, both PNG versions and six tiles for a 3 × 2 mural.">Слева гравюра Хокусая, справа эскиз из WipeInk со своей палитрой без дизеринга. В архиве пак, палитра, PNG с дизерингом и без него и шесть частей для стены 3 × 2.</p>
+        <div class="links">
+          <a href="site/Kanagawa.zip" download data-en="Get the Wave (ZIP, 5 MB)">Скачать «Волну» (ZIP, 5 МБ)</a>
+          <a href="signs/" data-en="Fit a picture to a sign (RU)">Как вписать картинку в табличку</a>
+          <a href="https://commons.wikimedia.org/wiki/File:The_Great_Wave_off_Kanagawa.jpg" data-en="Original print">Оригинал гравюры</a>
+        </div>
+      </div>
+    </section>
     <section class="wrap drop" id="gulls" aria-labelledby="gulls-heading">
       <img src="site/gulls.webp" alt="Gulls" width="1260" height="690">
       <div>
@@ -60,6 +105,7 @@
         <p data-en="Grab the pilot portrait, clan emblem and fish sign. Or refresh the Community tab in WipeInk and search for Gulls.">В архиве портрет пилота, герб и вывеска. В WipeInk открой «Сообщество», обнови каталог с GitHub и найди «Чайки».</p>
         <div class="links">
           <a href="site/Gulls.zip" download data-en="Gulls.zip (PNG, SVG, WipeInk pack)">Gulls.zip (PNG, SVG, пак WipeInk)</a>
+          <a href="tattoo/" data-en="Try the emblem as a tattoo (RU)">Как сделать тату из своего PNG</a>
           <a href="https://github.com/bobberdolle1/WipeInk/discussions/6" data-en="Submit a tattoo sketch">Прислать эскиз тату</a>
         </div>
       </div>

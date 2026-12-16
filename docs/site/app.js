@@ -1,10 +1,11 @@
 'use strict';
 
 const requested = new URLSearchParams(location.search).get('lang');
-const english = requested === 'en' || (requested !== 'ru' && !navigator.language.startsWith('ru'));
+const english = requested === 'en';
 if (english) {
   document.documentElement.lang = 'en';
   document.title = 'WipeInk | Tattoo and sign editor for Rust';
+  document.querySelector('link[rel=canonical]').href = document.querySelector('link[hreflang=en]').href;
   document.querySelector('meta[name=description]').content = document.querySelector('meta[property="og:description"]').content;
   for (const element of document.querySelectorAll('[data-en]')) element.textContent = element.dataset.en;
   for (const button of document.querySelectorAll('.close')) button.setAttribute('aria-label', 'Close');
@@ -12,6 +13,16 @@ if (english) {
 const portable = document.querySelector('#portable');
 document.querySelector('a[href="#portable"]').href = portable.href;
 document.querySelector('.brand').href = location.search || './';
+
+const split = document.querySelector('.split input');
+const comparison = document.querySelector('.compare');
+if (english) split.setAttribute('aria-label', 'Original print percentage');
+split.disabled = false;
+function updateSplit() {
+  comparison.style.setProperty('--original', `${split.value}%`);
+}
+split.addEventListener('input', updateSplit);
+updateSplit();
 
 const shot = document.querySelector('#shot');
 const image = shot.querySelector('img');

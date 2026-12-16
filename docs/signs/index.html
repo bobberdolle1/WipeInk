@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#151615">
+  <title>Как перенести картинку на табличку или рамку в Rust | WipeInk</title>
+  <meta name="description" content="WipeInk: бесплатная программа для рисования на табличках Rust. Подгони PNG под деревянную вывеску или рамку, сохрани пропорции и перенеси рисунок вручную.">
+  <link rel="canonical" href="https://bobberdolle1.github.io/WipeInk/signs/">
+  <meta property="og:type" content="article">
+  <meta property="og:url" content="https://bobberdolle1.github.io/WipeInk/signs/">
+  <meta property="og:title" content="Как перенести картинку на табличку или рамку в Rust">
+  <meta property="og:description" content="Сравни три способа вписать PNG в широкую вывеску и подготовь свой рисунок в WipeInk.">
+  <meta property="og:image" content="https://bobberdolle1.github.io/WipeInk/site/shop.webp">
+  <meta property="og:image:alt" content="Вывеска SHOP на стене базы в Rust">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="../site/mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../site/style.css?v=gulls">
+  <link rel="stylesheet" href="../site/guide.css">
+</head>
+<body>
+  <header>
+    <div class="wrap top">
+      <a class="brand" href="../?lang=ru"><img src="../site/mark.svg" width="40" height="40" alt="">WipeInk</a>
+      <nav aria-label="Руководства">
+        <a href="../tattoo/">Тату</a>
+        <a href="./" aria-current="page">Таблички</a>
+      </nav>
+    </div>
+  </header>
+  <main class="wrap">
+    <div class="guide-head">
+      <div>
+        <div class="eyebrow"><i></i>Rust / Вывески и картины</div>
+        <h1>Как перенести картинку на табличку в Rust</h1>
+        <p>Сначала сравни ширину и высоту места под рисунок. Для деревянной таблички бери размеры доски, для картины измерь только холст внутри рамки. Под эти пропорции и готовь PNG в WipeInk.</p>
+        <div class="actions">
+          <a class="primary" href="../?lang=ru#portable">Скачать WipeInk</a>
+          <a class="play" href="../site/shop-editor.webp">SHOP в каталоге</a>
+        </div>
+        <div class="meta"><span>v0.7.1</span><span>Windows x64</span><span>Бесплатно</span></div>
+      </div>
+      <figure>
+        <a href="../site/shop.webp"><img src="../site/shop.webp" width="1536" height="864" alt="Деревянная табличка в Rust с бирюзовой надписью SHOP и жёлтой стрелкой у правого края"></a>
+        <figcaption>Shop Open Sign из каталога сообщества. Между буквами и каймой оставлено место для стрелки к магазину.</figcaption>
+      </figure>
+    </div>
+    <div class="lesson">
+      <section>
+        <h2>Собери вывеску из PNG</h2>
+        <ol>
+          <li>Если ширина холста вдвое больше высоты, бери рисунок <b>2:1</b>. Например, подойдут и 512 × 256, и 1024 × 512 пикселей. Для квадратного холста бери <b>1:1</b>.</li>
+          <li>Перетащи свой PNG в окно WipeInk. Для пробы скачай <a href="../site/Gulls.zip" download>архив «Чайки»</a>: в нём есть широкая вывеска <b>sign-gulls-fish.png</b> и квадратный портрет <b>sign-gulls-pilot.png</b>.</li>
+          <li>Если делаешь ценник, в «Редакторе» сдвинь картинку товара влево, а справа добавь цену отдельным текстовым слоем. Оставь отступ от края хотя бы в ширину одной цифры.</li>
+          <li>Выбери <b>«Все слои»</b>, чтобы в PNG попали и цена, и вывеска. Сохрани проект через <b>Ctrl+S</b>, затем экспортируй PNG в разделе «Проекты».</li>
+        </ol>
+      </section>
+      <section>
+        <h2>Если картинка квадратная</h2>
+        <p>Вот что произойдёт с одним и тем же портретом на табличке 2:1 при разных настройках размещения в «Нанесении».</p>
+        <div class="fit-demo">
+          <figure><span class="fit"></span><figcaption>Вписать</figcaption></figure>
+          <figure><span class="fill"></span><figcaption>Заполнить</figcaption></figure>
+          <figure><span></span><figcaption>Растянуть</figcaption></figure>
+        </div>
+        <p><b>Вписать.</b> Весь портрет на месте. На холсте 512 × 256 он займёт 256 × 256, по бокам останется по 128 пикселей.</p>
+        <p><b>Заполнить.</b> Полей нет, но сверху и снизу срежется по четверти исходника. Для пейзажа годится, для надписи у края вряд ли.</p>
+        <p><b>Растянуть.</b> Всё поместится, но глаза у пилота станут овальными. Для круглого герба лучше выбрать «Вписать».</p>
+      </section>
+    </div>
+    <section class="transfer">
+      <h2>Перенеси рисунок на доску</h2>
+      <p class="note">Rust не загружает PNG через WipeInk. При автоотрисовке программа управляет мышью и клавиатурой. Без разрешения Facepunch это запрещено <a href="https://facepunch.com/legal/tos">п. 3.1(v) правил</a> и может привести к блокировке аккаунта.</p>
+      <p><b>Без разрешения рисуй вручную.</b> Открой PNG как образец, а в Rust открой редактор таблички или картины. Для SHOP сначала наметь рамку и место под стрелку. Проведи мысленно вертикаль по центру: она пройдёт между H и O. От неё разметь буквы в обе стороны, затем закрась их.</p>
+      <p>Для портрета в рамке начни с линии глаз и контура головы. У пилота глаза почти по центру квадрата. Слева от головы оставь место для маяка, справа для хвоста разбитого миника.</p>
+      <p>Проверь вывеску с той стороны, откуда к базе подходят игроки. Если O стала сплошным пятном, увеличь просвет внутри буквы.</p>
+    </section>
+  </main>
+  <footer class="wrap">
+    <span>WipeInk / MIT</span>
+    <a href="../tattoo/">Как сделать тату</a>
+    <a href="https://github.com/bobberdolle1/WipeInk/blob/main/docs/USAGE.md">Инструкция</a>
+    <a href="https://github.com/bobberdolle1/WipeInk">Исходники</a>
+  </footer>
+</body>
+</html>

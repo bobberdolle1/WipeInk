@@ -16,6 +16,8 @@ Free open-source RU/EN studio on Windows x64 for Rust tattoos, wooden and metal 
 
 Бесплатная открытая студия (RU/EN) для Windows x64: татуировки, деревянные и металлические таблички, муралы, бесшовный камуфляж на всё тело и клановые логотипы для Rust. Можно собирать проекты из слоёв локально, брать готовые дизайны из каталога, генерировать свой камуфляж или наносить рисунок в редакторе Rust через компьютерное зрение.
 
+[Как сделать тату в Раст из своего PNG](https://bobberdolle1.github.io/WipeInk/tattoo/) · [Как вписать картинку в табличку](https://bobberdolle1.github.io/WipeInk/signs/) · [Гравюра Хокусая на шести холстах](https://bobberdolle1.github.io/WipeInk/#wave)
+
 <p align="center">
   <a href="#downloads">Downloads / Скачать</a> ·
   <a href="https://github.com/bobberdolle1/WipeInk/releases/download/v0.7.1/WipeInk-0.7.1-demo.mp4">Video Demo / Видео (31s)</a> ·
