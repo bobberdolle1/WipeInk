@@ -10,6 +10,8 @@
 
 # WipeInk
 
+**[Download for Windows / Скачать для Windows](https://github.com/bobberdolle1/WipeInk/releases/download/v0.7.1/WipeInk-portable-win-x64.zip)** (x64, portable ZIP, 6.6 MB) · [Website / Сайт](https://bobberdolle1.github.io/WipeInk/) · [Check SHA-256 / Проверить файл](https://bobberdolle1.github.io/WipeInk/#verify)
+
 Free open-source RU/EN studio on Windows x64 for Rust tattoos, wooden and metal signs, murals, seamless full-body camo, and clan logos. Edit layered compositions locally, browse starter and community designs, generate custom camo textures, or run computer-vision mouse painting in Rust's Tattoo Chair and Sign editors.
 
 Бесплатная открытая студия (RU/EN) для Windows x64: татуировки, деревянные и металлические таблички, муралы, бесшовный камуфляж на всё тело и клановые логотипы для Rust. Можно собирать проекты из слоёв локально, брать готовые дизайны из каталога, генерировать свой камуфляж или наносить рисунок в редакторе Rust через компьютерное зрение.

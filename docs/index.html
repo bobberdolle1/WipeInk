@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#151615">
+  <title>WipeInk | Тату и вывески для Rust</title>
+  <meta name="description" content="Бесплатный редактор татуировок, вывесок и камуфляжа для Rust. Скачать WipeInk для Windows x64, посмотреть демо и сверить SHA-256.">
+  <meta property="og:title" content="WipeInk | Rust tattoo & sign editor">
+  <meta property="og:description" content="Design sleeves, match ink to skin and make signs for your base. Free for Windows x64. Open source under MIT.">
+  <meta property="og:image" content="https://bobberdolle1.github.io/WipeInk/site/cover.jpg">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="site/mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="site/style.css">
+  <script defer src="site/app.js"></script>
+</head>
+<body>
+  <svg class="icons" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+    <symbol id="download" viewBox="0 0 24 24"><path d="M12 2v13m-5-5 5 5 5-5M4 15v6h16v-6"/></symbol>
+    <symbol id="gh" viewBox="0 0 24 24"><path stroke="none" fill="currentColor" d="M12 .7a11.5 11.5 0 0 0-3.63 22.41c.58.1.79-.25.79-.55v-2.14c-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.04-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.74.4-1.25.73-1.54-2.55-.29-5.23-1.28-5.23-5.69 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.16 1.19a10.94 10.94 0 0 1 5.76 0c2.2-1.5 3.16-1.19 3.16-1.19.64 1.59.24 2.76.12 3.05.74.81 1.19 1.84 1.19 3.1 0 4.42-2.69 5.39-5.25 5.68.41.36.78 1.06.78 2.14v3.15c0 .31.21.66.8.55A11.5 11.5 0 0 0 12 .7Z"/></symbol>
+  </svg>
+  <header>
+    <div class="wrap top">
+      <a class="brand" href="./"><img src="site/mark.svg" width="40" height="40" alt="">WipeInk</a>
+      <nav>
+        <a href="#examples" data-en="Gallery">Примеры</a>
+        <a href="#setup" data-en="Installation">Установка</a>
+        <a href="https://github.com/bobberdolle1/WipeInk/discussions/5"><span data-en="Tattoo guide">Гайд по тату</span><svg aria-hidden="true"><use href="#arrow"/></svg></a>
+      </nav>
+      <div class="languages"><a lang="ru" href="?lang=ru" aria-label="Русский">RU</a><span>/</span><a lang="en" href="?lang=en" aria-label="English">EN</a></div>
+      <a class="source" href="https://github.com/bobberdolle1/WipeInk" aria-label="GitHub"><svg aria-hidden="true"><use href="#gh"/></svg><span>GitHub</span></a>
+    </div>
+  </header>
+  <main>
+    <section class="hero">
+      <div class="wrap hero-layout">
+        <div class="intro">
+          <div class="eyebrow"><i></i><span data-en="Free &amp; open source">Бесплатно и с открытым кодом</span></div>
+          <h1><img src="site/wordmark.webp" width="1210" height="301" alt="WipeInk" fetchpriority="high"></h1>
+          <p data-en="Design tattoos, camo and signs for Rust. Try a sleeve on the mannequin or make a shop sign for your base.">Редактор тату, камуфляжа и вывесок для Rust. Примерь рукав на манекене или сделай табличку для своей базы.</p>
+          <div class="actions">
+            <a class="primary" id="portable" href="https://github.com/bobberdolle1/WipeInk/releases/download/v0.7.1/WipeInk-portable-win-x64.zip"><svg aria-hidden="true"><use href="#download"/></svg><span data-en="Download for Windows">Скачать для Windows</span></a>
+            <a class="play" href="site/demo.mp4" data-modal="demo"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path fill="currentColor" stroke="none" d="m9.5 7.4 7.3 4.6-7.3 4.6Z"/></svg><span data-en="Demo">Демо</span> <small>0:28</small></a>
+          </div>
+          <div class="meta"><span>v0.7.1</span><span>Windows x64</span><span data-en="ZIP 6.6 MB">ZIP 6,6 МБ</span><a href="#verify">SHA-256</a></div>
+        </div>
+        <figure class="hero-art">
+          <img src="site/ink.webp" width="1200" height="960" fetchpriority="high" alt="All-Biome Rust">
+          <figcaption><span>All-Biome Rust</span><i></i></figcaption>
+        </figure>
+      </div>
+    </section>
+    <section class="wrap gallery" id="examples" aria-labelledby="gallery-heading">
+      <h2 id="gallery-heading" data-en="From sketch to Rust">От эскиза до игры</h2>
+      <div class="shots">
+        <a href="site/shop.webp" data-modal="shot" data-editor="site/shop-editor.webp">
+          <img src="site/shop.webp" width="1536" height="864" alt="SHOP">
+          <h3><span data-en="Shop sign">Вывеска магазина</span><svg aria-hidden="true"><use href="#arrow"/></svg></h3>
+          <p data-en="Shop Open Sign from the Community tab. The lettering and border took 871 brush strokes on a local server.">Shop Open Sign из каталога сообщества. На буквы и рамку ушёл 871 штрих на локальном сервере.</p>
+        </a>
+        <a href="site/palette.webp" data-modal="shot" data-editor="site/studio.webp">
+          <img src="site/palette.webp" width="1080" height="608" alt="All-Biome Rust">
+          <h3><span data-en="Camo on skin">Камуфляж на коже</span><svg aria-hidden="true"><use href="#arrow"/></svg></h3>
+          <p data-en="Same pattern, same seed. The skin preview on the right estimates how the ink will look. It leaves the exported PNG alone.">Один узор, одно зерно. Справа примерка на условном тоне кожи. В PNG остаются исходные цвета.</p>
+        </a>
+        <a href="site/kits.webp" data-modal="shot" data-editor="site/kits-editor.webp">
+          <img src="site/kits.webp" width="1200" height="675" alt="Storm Yakuza, Nordic Warrior, Bio-Mech">
+          <h3><span data-en="Tattoo sets">Комплекты тату</span><svg aria-hidden="true"><use href="#arrow"/></svg></h3>
+          <p data-en="Pick one of six sets. Move a design from chest to back, mirror a sleeve or keep just the shoulder piece.">Выбери один из шести комплектов. Перенеси рисунок с груди на спину, отзеркаль рукав или оставь только плечо.</p>
+        </a>
+      </div>
+    </section>
+    <section class="wrap setup" id="setup" aria-labelledby="setup-heading">
+      <div>
+        <h2 id="setup-heading" data-en="First launch">Первый запуск</h2>
+        <ol>
+          <li><a href="#portable" data-en="Download the ZIP">Скачай ZIP</a><span data-en=" and extract it to a folder."> и распакуй в отдельную папку.</span></li>
+          <li><span data-en="Open ">Запусти </span><b>WipeInk.exe</b><span data-en=" inside that folder. No installer needed."> из этой папки. Установщик не нужен.</span></li>
+          <li data-en="Open Library, choose a design and select Open in Editor. You can export a PNG without running Rust.">Открой «Библиотеку», выбери рисунок и нажми «В редактор». Сохранить PNG можно без запуска Rust.</li>
+        </ol>
+        <p class="note"><span data-en="WipeInk is unofficial. Automatic painting sends mouse and keyboard input. This requires permission under ">WipeInk не связан с Facepunch. Для автоотрисовки программа управляет мышью и клавиатурой. На это нужно разрешение по </span><a href="https://facepunch.com/legal/tos" data-en="section 3.1(v) of the Facepunch terms">п. 3.1(v) правил Facepunch</a>.</p>
+      </div>
+      <div id="verify">
+        <h2 data-en="Check a download">Проверка файла</h2>
+        <p data-en="Select the v0.7.1 ZIP or EXE. Your browser checks the SHA-256 locally. The file stays on your computer.">Выбери ZIP или EXE версии 0.7.1. Браузер сверит SHA-256 на твоём компьютере. Файл никуда не отправляется.</p>
+        <label class="pick"><input type="file" accept=".zip,.exe" id="file"><span data-en="Choose ZIP or EXE">Выбрать ZIP или EXE</span></label>
+        <output for="file" id="result" aria-live="polite"></output>
+        <div class="links"><a href="https://github.com/bobberdolle1/WipeInk/releases/download/v0.7.1/SHA256SUMS.txt">SHA256SUMS.txt</a><a href="https://github.com/bobberdolle1/WipeInk/releases/tag/v0.7.1" data-en="Release files">Файлы релиза</a></div>
+      </div>
+    </section>
+  </main>
+  <footer class="wrap"><span>WipeInk / MIT</span><a href="https://github.com/bobberdolle1/WipeInk" data-en="Source code">Исходники</a><a href="https://github.com/bobberdolle1/WipeInk/blob/main/docs/USAGE.md" data-en="Manual">Инструкция</a><a href="https://www.youtube.com/@WipeInkRust">YouTube</a><a href="https://github.com/bobberdolle1/WipeInk/issues" data-en="Report a bug">Сообщить об ошибке</a></footer>
+  <dialog id="demo" aria-labelledby="video-title">
+    <div class="dialog-head"><b id="video-title" data-en="WipeInk in Rust">WipeInk в Rust</b><button class="close" aria-label="Закрыть">×</button></div>
+    <video preload="none" controls playsinline poster="site/shop.webp" src="site/demo.mp4"></video>
+    <small>WipeInk v0.7.0 / <a href="https://onsound.eu/">Night Drive by Alex-Productions</a> · <a href="https://www.free-stock-music.com/">Free Stock Music</a> · <a href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a> <span data-en="(edited excerpt)">(фрагмент, монтаж)</span></small>
+  </dialog>
+  <dialog id="shot" aria-labelledby="image-title">
+    <div class="dialog-head"><b id="image-title"></b><button class="close" aria-label="Закрыть">×</button></div>
+    <img alt="">
+    <div class="views"><button data-en="Result" aria-pressed="true">Результат</button><button data-en="Editor" aria-pressed="false">Редактор</button></div>
+  </dialog>
+</body>
+</html>
