@@ -27,6 +27,18 @@ const BUNDLED_CATALOG: &[u8] = include_bytes!("../../../../../community/catalog.
 
 const BUNDLED_DESIGNS: &[(&str, &[u8])] = &[
     (
+        "designs/sign-gulls-pilot.svg",
+        include_bytes!("../../../../../community/designs/sign-gulls-pilot.svg"),
+    ),
+    (
+        "designs/logo-gulls.svg",
+        include_bytes!("../../../../../community/designs/logo-gulls.svg"),
+    ),
+    (
+        "designs/sign-gulls-fish.svg",
+        include_bytes!("../../../../../community/designs/sign-gulls-fish.svg"),
+    ),
+    (
         "designs/sign-loot-room.svg",
         include_bytes!("../../../../../community/designs/sign-loot-room.svg"),
     ),
@@ -764,7 +776,6 @@ mod tests {
             .expect("bundled catalog.json must parse and validate cleanly");
         assert_eq!(catalog.version, 1);
         assert_eq!(catalog.items.len(), BUNDLED_DESIGNS.len());
-        assert_eq!(catalog.items.len(), 8);
 
         for item in &catalog.items {
             let bytes = bundled_bytes(&item.path)

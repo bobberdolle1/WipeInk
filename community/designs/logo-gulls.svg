@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 640" width="640" height="640">
+  <g stroke="#102134" stroke-width="17" stroke-linejoin="round" stroke-linecap="round">
+    <g id="buoy">
+      <circle cx="309" cy="334" r="270" fill="#fff2cd"/>
+      <circle cx="309" cy="334" r="218" fill="#188e9a" stroke="#ed4632" stroke-width="93"/>
+      <path d="M91 334a218 218 0 0 1 436 0" fill="none" stroke="#ff6335" stroke-width="93"/>
+      <path d="M58 249L166 290 266 185 219 85A263 263 0 0 0 58 249M399 86L354 190 459 290 560 244A266 266 0 0 0 399 86M558 426L460 382 349 486 397 582A261 261 0 0 0 558 426M219 582L259 485 158 379 61 428A265 265 0 0 0 219 582" fill="#fff2cd" stroke="none"/>
+      <circle cx="309" cy="334" r="178" fill="#177985"/>
+      <path d="M106 204Q134 158 186 129M449 141L475 164" stroke="#fffdf2" stroke-width="11" fill="none"/>
+    </g>
+    <path id="ribbons" d="M206 407Q87 338 21 388L75 416 37 459Q123 460 181 446Q92 470 79 528L147 510 155 557Q224 509 237 454Z" fill="#eb4933"/>
+    <g id="gull">
+      <path fill="#fff8e0" d="M187 441Q257 379 197 325L133 280 196 275Q129 245 118 188L221 205Q151 164 161 110Q207 142 267 137L234 73Q311 81 334 119L344 54Q398 77 400 153Q475 193 464 290L384 350Q377 405 411 464L321 508Q257 486 187 441Z"/>
+      <path d="M173 224L262 251 227 276 295 304 280 325 337 370 268 357 292 405 372 424 396 460 302 477 226 436Q253 372 222 336L187 304 249 309 219 274 232 262Z" stroke="none" fill="#9ac8c7"/>
+      <path d="M295 149L280 121 334 147M374 156L360 101 388 138" stroke="none" fill="#9ac8c7"/>
+      <path d="M310 243C321 214 362 213 379 240C401 284 345 314 317 282Z" fill="#fffdfa" stroke-width="11"/>
+      <ellipse cx="363" cy="258" rx="13" ry="20" fill="#102134" stroke="none"/>
+      <path d="M262 181Q300 229 393 232" fill="none" stroke-width="24"/>
+      <path d="M287 289L280 300M309 306L304 314" fill="none" stroke-width="8"/>
+    </g>
+    <g id="beak">
+      <path d="M365 330L488 304 535 403Q478 423 391 371Z" fill="#ff9b23"/>
+      <path fill="#842c30" stroke-width="12" d="M377 333L497 318 540 385Q483 350 448 376Z"/>
+      <path d="M340 315Q371 329 405 266C512 261 601 279 622 369Q559 321 443 345Q382 359 340 315Z" fill="#ffbc2c"/>
+      <path d="M395 327Q465 297 555 314Q525 287 414 285Z" fill="#ffe66b" stroke="none"/>
+      <path d="M440 305L458 303" fill="none" stroke-width="11"/>
+    </g>
+    <g id="scarf">
+      <path d="M211 386Q267 418 395 394L433 445Q371 499 301 553Q227 501 173 451Z" fill="#fb5637"/>
+      <path d="M188 449L208 415Q244 457 365 449L302 484 381 468 300 533Z" fill="#b32e34" stroke="none"/>
+      <path d="M274 440L296 439 306 419 316 438 338 438 322 454 326 476 306 464 287 476 291 455Z" fill="#fff2cd" stroke="none"/>
+    </g>
+    <path d="M517 16L535 70 586 85 535 102 517 156 500 102 451 85 500 70Z" fill="#ffbc2c" stroke-width="12"/>
+  </g>
+</svg>

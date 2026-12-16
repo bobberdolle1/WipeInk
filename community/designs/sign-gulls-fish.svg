@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 480" width="960" height="480">
+  <path fill="#0e2438" d="M0 0H960V480H0Z"/>
+  <path d="M19 54L54 19H906L941 54V426L906 461H54L19 426Z" fill="none" stroke="#62d5c6" stroke-width="14"/>
+  <g fill="#f7edc9">
+    <circle cx="60" cy="60" r="8"/><circle cx="60" cy="420" r="8"/><circle cx="900" cy="60" r="8"/><circle cx="900" cy="420" r="8"/>
+  </g>
+  <g id="fish" transform="rotate(-10 230 220)">
+    <circle cx="222" cy="214" r="151" fill="#f85833"/>
+    <path d="M102 154A137 137 0 0 1 274 86M303 101L322 119" stroke="#ffae49" stroke-linecap="round" stroke-width="9" fill="none"/>
+    <path d="M197 226H343M226 230L253 168M274 225L293 188M225 229L248 282M274 226L296 265" fill="none" stroke="#0e2438" stroke-width="32" stroke-linecap="round"/>
+    <path d="M197 226H343M226 230L253 168M274 225L293 188M225 229L248 282M274 226L296 265" fill="none" stroke="#fff1c8" stroke-width="17" stroke-linecap="round"/>
+    <g fill="#fff1c8" stroke="#0e2438" stroke-width="13" stroke-linejoin="round">
+      <path d="M326 227L406 162 390 229 410 294Z"/>
+      <path d="M41 222Q94 128 211 137Q177 231 204 307Q112 299 47 240L100 229Z"/>
+    </g>
+    <circle cx="138" cy="202" r="28" fill="#0e2438"/>
+    <circle cx="146" cy="193" r="8" fill="#fff1c8"/>
+    <path d="M129 180L112 113 154 131 166 75 188 130 225 115 205 169Z" fill="#ffcb39" stroke="#0e2438" stroke-width="11" stroke-linejoin="round"/>
+  </g>
+  <g fill="none" stroke="#62d5c6" stroke-linecap="round">
+    <path d="M94 350Q125 381 159 350Q191 381 225 350Q257 381 292 350Q321 381 354 350M140 393Q169 417 202 393Q234 417 267 393Q295 417 324 393" stroke-width="15"/>
+  </g>
+  <g id="letters" fill="#fff1c8" transform="translate(26 0) skewX(-5)">
+    <path d="M423 311V84H546V136H474V173H535V222H474V311Z"/>
+    <path d="M560 84H613V311H560Z"/>
+    <path d="M631 106L653 84H737L759 106V156H708V132H681V170L739 183 759 203V288L736 311H652L630 289V235H681V261H708V225L650 212 631 192Z"/>
+    <path d="M777 84H827V168H855V84H905V311H855V220H827V311H777Z"/>
+  </g>
+  <g id="arrow" fill="#ffbd30">
+    <path d="M431 347H466L447 399H412ZM486 347H521L502 399H467ZM541 347H782L764 323 907 372 746 425 771 399H522Z"/>
+  </g>
+</svg>

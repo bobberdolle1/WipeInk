@@ -50,6 +50,13 @@ h1 img,.hero-art img{width:100%;height:auto;display:block}
 .hero-art figcaption{position:absolute;right:9.5%;bottom:16%;display:grid;gap:7px;background:#151615ed;padding:11px 15px;border-left:3px solid var(--orange);font:bold 12px var(--mono);letter-spacing:.1em;text-transform:uppercase;transform:rotate(-4deg)}
 .hero-art figcaption i{height:10px;background:linear-gradient(90deg,#29282e 24%,transparent 24% 26%,#32683e 26% 49%,transparent 49% 51%,#80878b 51% 74%,transparent 74% 76%,#d89b55 76%)}
 .gallery,.setup{padding:49px 0 58px;border-top:1px solid var(--line)}
+.drop{display:grid;grid-template-columns:1.04fr 1fr;align-items:center;gap:4%;padding:44px 0;border-top:1px solid var(--line)}
+.drop img{display:block;width:100%;height:auto}
+.drop p{margin-top:14px;color:var(--quiet);text-wrap:pretty}
+.drop p:first-of-type{font-size:20px;line-height:1.35;color:var(--ink)}
+.drop a{color:var(--orange);text-decoration:underline;text-underline-offset:4px}
+.drop a:hover{color:var(--ink)}
+@media(max-width:850px){.drop{grid-template-columns:1fr;padding:32px 0;gap:22px}.drop p:first-of-type{font-size:18px}}
 h2{gap:15px;font-size:clamp(30px,2.6vw,40px);line-height:1.17;text-transform:uppercase;letter-spacing:-.02em}
 h2:before{width:7px;height:.91em;background:var(--orange)}
 .shots,.setup{display:grid;gap:clamp(18px,2.25vw,38px)}

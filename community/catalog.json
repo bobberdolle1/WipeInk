@@ -2,6 +2,42 @@
   "version": 1,
   "items": [
     {
+      "id": "sign-gulls-pilot",
+      "title_ru": "Чайки: я сто раз летал",
+      "title_en": "Gulls: Trust Me, I Can Fly",
+      "description_ru": "Портрет пилота через пять секунд после взлёта. Для квадратной картины.",
+      "description_en": "A portrait of the clan pilot five seconds after takeoff. For a square canvas.",
+      "author": "WipeInk",
+      "category": "signs",
+      "tags": ["gulls", "pilot", "painting", "чайки", "миник"],
+      "format": "svg",
+      "path": "designs/sign-gulls-pilot.svg"
+    },
+    {
+      "id": "logo-gulls",
+      "title_ru": "Герб клана «Чайки»",
+      "title_en": "Gulls Clan Emblem",
+      "description_ru": "Чайка в красной косынке. Прозрачный фон под клановый тег.",
+      "description_en": "A gull in a red neckerchief. Transparent background for a clan tag.",
+      "author": "WipeInk",
+      "category": "logos",
+      "tags": ["gulls", "clan", "logo", "чайки"],
+      "format": "svg",
+      "path": "designs/logo-gulls.svg"
+    },
+    {
+      "id": "sign-gulls-fish",
+      "title_ru": "Чайки: рыбная лавка",
+      "title_en": "Gulls: Fish Counter",
+      "description_ru": "Вывеска для торгового автомата. Рыба в короне и стрелка направо.",
+      "description_en": "A crowned fish and a right arrow for a vending machine sign.",
+      "author": "WipeInk",
+      "category": "signs",
+      "tags": ["gulls", "fish", "vending", "чайки", "рыба"],
+      "format": "svg",
+      "path": "designs/sign-gulls-fish.svg"
+    },
+    {
       "id": "sign-loot-room",
       "title_ru": "Табличка «Лут»",
       "title_en": "Loot Room Sign",
