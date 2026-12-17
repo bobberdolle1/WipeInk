@@ -1,7 +1,17 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:video="http://www.google.com/schemas/sitemap-video/1.1">
   <url><loc>https://bobberdolle1.github.io/WipeInk/</loc></url>
   <url><loc>https://bobberdolle1.github.io/WipeInk/?lang=en</loc></url>
   <url><loc>https://bobberdolle1.github.io/WipeInk/tattoo/</loc></url>
   <url><loc>https://bobberdolle1.github.io/WipeInk/signs/</loc></url>
+  <url>
+    <loc>https://bobberdolle1.github.io/WipeInk/video/</loc>
+    <video:video>
+      <video:thumbnail_loc>https://bobberdolle1.github.io/WipeInk/video/cover.webp</video:thumbnail_loc>
+      <video:title>Тату и картины из своего PNG в Rust | Обзор WipeInk</video:title>
+      <video:description>Примерка тату на манекене, палитра Хокусая, сравнение штрихов и картина для стены из шести рамок.</video:description>
+      <video:content_loc>https://bobberdolle1.github.io/WipeInk/video/review.mp4</video:content_loc>
+      <video:duration>248</video:duration>
+    </video:video>
+  </url>
 </urlset>

@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#151615">
+  <title>Как сделать тату и картину в Rust из своего PNG | Видеообзор WipeInk</title>
+  <meta name="description" content="За 4 минуты примерим портрет тиммейта на манекене WipeInk, сравним два варианта гравюры Хокусая и соберём картину из шести частей для базы в Rust.">
+  <link rel="canonical" href="https://bobberdolle1.github.io/WipeInk/video/">
+  <meta property="og:type" content="video.other">
+  <meta property="og:url" content="https://bobberdolle1.github.io/WipeInk/video/">
+  <meta property="og:title" content="Тату и картины из своего PNG в Rust | Обзор WipeInk">
+  <meta property="og:image" content="https://bobberdolle1.github.io/WipeInk/video/cover.webp">
+  <meta property="og:video" content="https://bobberdolle1.github.io/WipeInk/video/review.mp4">
+  <meta property="og:video:type" content="video/mp4">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="../site/mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../site/style.css?v=gulls">
+  <link rel="stylesheet" href="../site/guide.css">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "VideoObject",
+    "name": "Тату и картины из своего PNG в Rust | Обзор WipeInk",
+    "description": "Как примерить портрет на спину, сохранить эскиз и собрать картину из шести рамок. Сравнение гравюры Хокусая с дизерингом и без него в симуляторе WipeInk.",
+    "thumbnailUrl": "https://bobberdolle1.github.io/WipeInk/video/cover.webp",
+    "contentUrl": "https://bobberdolle1.github.io/WipeInk/video/review.mp4",
+    "uploadDate": "2026-12-17",
+    "duration": "PT4M8S",
+    "inLanguage": "ru",
+    "isFamilyFriendly": true,
+    "isAccessibleForFree": true,
+    "potentialAction": {
+      "@type": "SeekToAction",
+      "target": "https://bobberdolle1.github.io/WipeInk/video/?t={seek_to_second_number}",
+      "startOffset-input": "required name=seek_to_second_number"
+    }
+  }
+  </script>
+</head>
+<body>
+  <header>
+    <div class="wrap top">
+      <a class="brand" href="../"><img src="../site/mark.svg" width="40" height="40" alt="">WipeInk</a>
+      <nav aria-label="Руководства">
+        <a href="../tattoo/">Тату</a>
+        <a href="../signs/">Таблички</a>
+      </nav>
+    </div>
+  </header>
+  <main class="wrap watch">
+    <div class="eyebrow"><i></i>Обзор WipeInk / 04:08 / RU</div>
+    <h1>Тату и картины из своего PNG в Rust</h1>
+    <div class="cinema">
+      <video controls playsinline preload="metadata" poster="cover.webp" src="review.mp4" aria-label="Видеообзор WipeInk с русской озвучкой">
+        <track kind="captions" label="Русский" srclang="ru" src="ru.vtt">
+        <a href="review.mp4">Смотреть MP4</a>
+      </video>
+      <ol aria-label="Главы обзора">
+        <li><a href="?t=0"><time datetime="PT0S">0:00</time> Заказ тиммейта</a></li>
+        <li><a href="?t=20"><time datetime="PT20S">0:20</time> Установка WipeInk</a></li>
+        <li><a href="?t=34"><time datetime="PT34S">0:34</time> PNG без фона</a></li>
+        <li><a href="?t=61"><time datetime="PT1M1S">1:01</time> Тату на спине</a></li>
+        <li><a href="?t=84"><time datetime="PT1M24S">1:24</time> Проект или PNG</a></li>
+        <li><a href="?t=93"><time datetime="PT1M33S">1:33</time> Камуфляж в игре</a></li>
+        <li><a href="?t=116"><time datetime="PT1M56S">1:56</time> Как не закрасить Фудзи</a></li>
+        <li><a href="?t=140"><time datetime="PT2M20S">2:20</time> Шесть красок</a></li>
+        <li><a href="?t=149"><time datetime="PT2M29S">2:29</time> Повтор штрихов</a></li>
+        <li><a href="?t=182"><time datetime="PT3M2S">3:02</time> Цена дизеринга</a></li>
+        <li><a href="?t=207"><time datetime="PT3M27S">3:27</time> Картина из шести рам</a></li>
+        <li><a href="?t=233"><time datetime="PT3M53S">3:53</time> Где взять файлы</a></li>
+      </ol>
+    </div>
+    <div class="lesson">
+      <section>
+        <h2>Портрет Лысого</h2>
+        <p>Тиммейт просил набить на спине самого опасного зверя на пляже. Кто ещё побежит с камнем на клан?</p>
+        <p>В архиве три эмоции на прозрачном фоне и пак для примерки. В ролике портрет показан на манекене WipeInk 0.7.1. Кадры из Rust сняты с другим рисунком, камуфляжем из версии 0.7.0.</p>
+        <div class="links"><a href="beach.zip" download>Забрать Лысого (ZIP, 3 МБ)</a><a href="../tattoo/">Гайд по тату</a></div>
+      </section>
+      <section>
+        <h2>Большая волна</h2>
+        <p>На рисунке 720 × 497 с шестью красками симулятор WipeInk насчитал 45 140 штрихов без дизеринга и 147 971 с ним. Это расчёт вне игры, не время нанесения в Rust.</p>
+        <p>Сравни небо над Фудзи, а потом собери выбранный вариант на стене. В архиве обе версии PNG, пак с палитрой и шесть частей варианта без дизеринга.</p>
+        <div class="links"><a href="../site/Kanagawa.zip" download>Забрать «Волну» (ZIP, 5 МБ)</a><a href="../#wave">Сравнить с оригиналом</a></div>
+      </section>
+    </div>
+    <section class="transfer">
+      <h2>Материалы</h2>
+      <p>Сценка с тиммейтом постановочная. Русская речь синтезирована голосом «Денис» (Piper). Гравюра: Кацусика Хокусай, <a href="https://commons.wikimedia.org/wiki/File:The_Great_Wave_off_Kanagawa.jpg">«Большая волна в Канагаве»</a>, общественное достояние.</p>
+      <p>Музыка: Night Drive и Ascend by <a href="https://onsound.eu/">Alex-Productions</a>. Royalty Free Music by <a href="https://www.free-stock-music.com/">Free Stock Music</a>. <a href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a>. Фрагменты смонтированы, громкость изменена.</p>
+    </section>
+  </main>
+  <footer class="wrap">
+    <span>WipeInk / MIT</span>
+    <a href="../#portable">Скачать WipeInk</a>
+    <a href="../signs/">Гайд по табличкам</a>
+    <a href="review.mp4" download>Скачать видео</a>
+    <a href="ru.vtt" download>Русские субтитры</a>
+  </footer>
+  <script>
+    const player = document.querySelector('video');
+    const chapters = document.querySelectorAll('.cinema a[href^="?t="]');
+    const seconds = link => Number(new URL(link.href).searchParams.get('t'));
+    function seek() {
+      const start = seconds(location);
+      if (start >= 0 && start < player.duration && player.currentTime !== start) player.currentTime = start;
+    }
+    if (player.readyState) seek();
+    else player.addEventListener('loadedmetadata', seek, {once: true});
+    window.addEventListener('popstate', seek);
+    for (const link of chapters) {
+      link.addEventListener('click', event => {
+        if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        if (link.href !== location.href) history.pushState(null, '', link.href);
+        player.currentTime = seconds(link);
+        player.scrollIntoView({block: 'nearest'});
+        player.play();
+      });
+    }
+  </script>
+</body>
+</html>

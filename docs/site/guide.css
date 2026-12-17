@@ -25,6 +25,17 @@ h2{font-size:clamp(26px,2.1vw,32px);margin-bottom:24px}
 .fit-demo span:before{content:'';position:absolute;inset:0;background:url(gulls.webp) 2.5% 50% / 191% 105% no-repeat}
 .fit-demo .fit:before{inset-inline:25%}
 .fit-demo .fill:before{inset-block:-50%}
+.watch{padding-top:32px}
+.watch h1{font-size:clamp(34px,3vw,48px)}
+.cinema{display:grid;grid-template-columns:minmax(0,1fr) minmax(270px,26%);gap:24px;align-items:start;margin-bottom:32px}
+.cinema video{aspect-ratio:16/9}
+.cinema ol{list-style:none;padding:0;margin:0}
+.cinema a{display:flex;align-items:baseline;gap:14px;padding:8px 0;border-bottom:1px solid var(--line);font-size:15px}
+.cinema time{color:var(--orange);font:700 14px var(--mono)}
+@media(max-width:1020px){
+ .cinema{grid-template-columns:1fr}
+ .cinema ol{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,268px),1fr));column-gap:24px}
+}
 @media(max-width:850px){
  .guide-head,.lesson{grid-template-columns:1fr;gap:30px}
  .guide-head{padding-top:32px}
