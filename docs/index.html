@@ -20,10 +20,11 @@
       "url": "https://bobberdolle1.github.io/WipeInk/",
       "applicationCategory": "DesignApplication",
       "operatingSystem": "Windows x64",
-      "softwareVersion": "0.7.1",
+      "softwareVersion": "0.8.0",
       "inLanguage": ["ru", "en"],
       "license": "https://github.com/bobberdolle1/WipeInk/blob/main/LICENSE",
-      "downloadUrl": "https://github.com/bobberdolle1/WipeInk/releases/download/v0.7.1/WipeInk-portable-win-x64.zip",
+      "downloadUrl": "https://github.com/bobberdolle1/WipeInk/releases/download/v0.8.0/WipeInk-portable-win-x64.zip",
+      "releaseNotes": "https://github.com/bobberdolle1/WipeInk/releases/tag/v0.8.0",
       "isAccessibleForFree": true,
       "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}
     }
@@ -34,7 +35,7 @@
   <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" href="site/mark.svg" type="image/svg+xml">
   <link rel="stylesheet" href="site/style.css?v=wave">
-  <script defer src="site/app.js?v=wave"></script>
+  <script defer src="site/app.js?v=0.8.0"></script>
 </head>
 <body>
   <svg class="icons" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -63,11 +64,14 @@
           <h1><img src="site/wordmark.webp" width="1210" height="301" alt="WipeInk" fetchpriority="high"><span data-en="Tattoo and sign editor for Rust">Программа для тату и табличек в Rust</span></h1>
           <p data-en="Try your own design on a mannequin or turn a picture into a mural for your base. No subscription or daily limit.">Примерь свой рисунок на манекене или собери из нескольких рам одну картину для базы. Без подписки и лимита на рисунки.</p>
           <div class="actions">
-            <a class="primary" id="portable" href="https://github.com/bobberdolle1/WipeInk/releases/download/v0.7.1/WipeInk-portable-win-x64.zip"><svg aria-hidden="true"><use href="#download"/></svg><span data-en="Download for Windows">Скачать для Windows</span></a>
+            <a class="primary" id="portable" href="https://github.com/bobberdolle1/WipeInk/releases/download/v0.8.0/WipeInk-portable-win-x64.zip"><svg aria-hidden="true"><use href="#download"/></svg><span data-en="Download for Windows">Скачать для Windows</span></a>
             <a class="play" href="site/demo.mp4" data-modal="demo"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path fill="currentColor" stroke="none" d="m9.5 7.4 7.3 4.6-7.3 4.6Z"/></svg><span data-en="Demo">Демо</span> <small>0:28</small></a>
           </div>
-          <div class="meta"><span>v0.7.1</span><span>Windows x64</span><span data-en="ZIP 6.6 MB">ZIP 6,6 МБ</span><a href="#verify">SHA-256</a></div>
-          <div class="links"><a href="video/" data-en="Watch the full walkthrough (RU, 4:08)">Обзор с озвучкой: тату и картины (4:08)</a></div>
+          <div class="meta"><span>v0.8.0</span><span>Windows x64</span><span data-en="ZIP 6.8 MB">ZIP 6,8 МБ</span><a href="#verify">SHA-256</a></div>
+          <div class="links">
+            <a href="https://github.com/bobberdolle1/WipeInk/releases/tag/v0.8.0" data-en="What’s new in 0.8.0">Что нового в 0.8.0</a>
+            <a href="video/" data-en="Watch the walkthrough (RU, 4:08)">Видеообзор (4:08)</a>
+          </div>
         </div>
         <figure class="hero-art">
           <img src="site/ink.webp" width="1200" height="960" fetchpriority="high" alt="All-Biome Rust">
@@ -143,10 +147,14 @@
       </div>
       <div id="verify">
         <h2 data-en="Check a download">Проверка файла</h2>
-        <p data-en="Select the v0.7.1 ZIP or EXE. Your browser checks the SHA-256 locally. The file stays on your computer.">Выбери ZIP или EXE версии 0.7.1. Браузер сверит SHA-256 на твоём компьютере. Файл никуда не отправляется.</p>
+        <p data-en="Select the v0.8.0 ZIP or EXE. Your browser checks the SHA-256 locally. The file stays on your computer.">Выбери ZIP или EXE версии 0.8.0. Браузер сверит SHA-256 на твоём компьютере. Файл никуда не отправляется.</p>
         <label class="pick"><input type="file" accept=".zip,.exe" id="file"><span data-en="Choose ZIP or EXE">Выбрать ZIP или EXE</span></label>
         <output for="file" id="result" aria-live="polite"></output>
-        <div class="links"><a href="https://github.com/bobberdolle1/WipeInk/releases/download/v0.7.1/SHA256SUMS.txt">SHA256SUMS.txt</a><a href="https://github.com/bobberdolle1/WipeInk/releases/tag/v0.7.1" data-en="Release files">Файлы релиза</a></div>
+        <div class="links">
+          <a href="https://github.com/bobberdolle1/WipeInk/releases/download/v0.8.0/SHA256SUMS.txt">SHA256SUMS.txt</a>
+          <a href="https://github.com/bobberdolle1/WipeInk/releases/download/v0.8.0/WipeInk.exe">WipeInk.exe</a>
+          <a href="https://github.com/bobberdolle1/WipeInk/releases/tag/v0.8.0" data-en="Release files">Файлы релиза</a>
+        </div>
       </div>
     </section>
   </main>

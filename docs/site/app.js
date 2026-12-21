@@ -64,11 +64,11 @@ for (const modal of document.querySelectorAll('dialog')) {
 }
 document.querySelector('#demo').addEventListener('close', () => video.pause());
 
-// Release v0.7.1, SHA256SUMS.txt. Pin the digests to the same build as the download link.
-const hashes = new Map([
-  ['a1f2f4b19e959017175daa9b423b5c56c1adc82b7fa1b9c850a24d3af3272762', 'WipeInk-portable-win-x64.zip'],
-  ['98e16e258261c968acf52fca4e1fb3868b57eebc927c6e1a4bb1bb8c832287c4', 'WipeInk.exe']
-]);
+// v0.8.0: reject unrelated files by size before reading them into memory.
+const releaseFiles = [
+  {name: 'WipeInk-portable-win-x64.zip', size: 6838171, sha256: '156156d24e280a58e4e5786aa80a940f0bb094d6283762950155eff81e85e897'},
+  {name: 'WipeInk.exe', size: 16573440, sha256: '47c2f9bdddb35c48451d81d872286d99e0d669c4a8e6fe76a6e445187060fa9f'}
+];
 const result = document.querySelector('#result');
 document.querySelector('#file').addEventListener('change', async event => {
   const input = event.target;
@@ -78,16 +78,16 @@ document.querySelector('#file').addEventListener('change', async event => {
   result.textContent = english ? 'Checking...' : 'Проверяем...';
   try {
     let match;
-    if (file.size === 6946787 || file.size === 16188928) {
+    if (releaseFiles.some(asset => asset.size === file.size)) {
       const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
       const hex = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
-      match = hashes.get(hex);
+      match = releaseFiles.find(asset => asset.sha256 === hex)?.name;
     }
     if (input.files[0] !== file) return;
     result.classList.toggle('good', Boolean(match));
     result.textContent = match
       ? `${match}: ${english ? 'SHA-256 matches' : 'SHA-256 совпадает'}.`
-      : (english ? 'Not a v0.7.1 release file. Check the version before opening.' : 'Файл не совпадает с релизом v0.7.1. Проверь версию перед запуском.');
+      : (english ? 'Not a v0.8.0 release file. Check the version before opening.' : 'Файл не совпадает с релизом v0.8.0. Проверь версию перед запуском.');
   } catch (error) {
     if (input.files[0] !== file) return;
     result.textContent = english ? 'Could not verify the file. Compare against SHA256SUMS.txt.' : 'Не удалось проверить файл. Сверь хеш с SHA256SUMS.txt.';

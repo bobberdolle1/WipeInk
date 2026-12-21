@@ -4,7 +4,12 @@
 
 ## English
 
-**Version:** [Download v0.7.1 for Windows x64](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.7.1).
+**Version:** [Download v0.8.0 for Windows x64](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.8.0).
+
+### 0.8.0: Tattoo shading, Orbit and sign details
+
+- Try **Black & Grey** for portraits or select **Flecktarn**, **Izlom** or **Yellow Dubok** in Camo Studio. Orbit checks all 12 views before painting. Inspect the seams before saving.
+- **Rebuild older square-brush plans** before resuming. Brush #4 now fits the grid more precisely. Keep the editor window on one display and capture it again after changing monitors.
 
 ### 0.7.1: Orbit T-Pose & Legs Stability
 
@@ -77,7 +82,12 @@ In **Settings**, review local diagnostics before sharing. Include the release ta
 
 ## Русский
 
-**Версия:** [Скачать v0.7.1 для Windows x64](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.7.1).
+**Версия:** [Скачать v0.8.0 для Windows x64](https://github.com/bobberdolle1/WipeInk/releases/tag/v0.8.0).
+
+### 0.8.0: Оттенки тату, Orbit и детали табличек
+
+- Для портретов попробуйте **Black & Grey**. В студии камуфляжа появились **«Флектарн»**, **«Излом»** и **«Жёлтый дубок»**. Orbit проверяет все 12 ракурсов перед нанесением. Перед сохранением осмотрите стыки.
+- **Создайте старые планы для квадратной кисти заново.** Кисть №4 теперь точнее попадает в размер ячейки. Держите окно редактора целиком на одном экране. После смены монитора повторите захват.
 
 ### 0.7.1: Стабильность Orbit в Т-позе и на ногах
 
