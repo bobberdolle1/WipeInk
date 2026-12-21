@@ -3,6 +3,9 @@
 
 #![allow(unsafe_code)]
 
+mod display;
+mod hdr;
+
 use std::mem::size_of;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
@@ -36,10 +39,10 @@ use windows_sys::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetActiveWindow, GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
-    IsWindowEnabled, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSE_EVENT_FLAGS,
-    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_MOVE_NOCOALESCE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    GetActiveWindow, GetAsyncKeyState, GetKeyboardLayout, INPUT, INPUT_0, INPUT_KEYBOARD,
+    INPUT_MOUSE, IsWindowEnabled, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
+    MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_MOVE_NOCOALESCE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
     MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_LWIN,
     VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RWIN, VK_SHIFT, VK_XBUTTON1, VK_XBUTTON2,
 };
@@ -62,6 +65,13 @@ unsafe extern "system" {
 }
 
 pub type Point = [i32; 2];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SliderMode {
+    Manual,
+    Verified,
+    SquareTiles,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TattooView {
@@ -377,6 +387,7 @@ impl Window {
 
 struct Identity {
     root: Window,
+    display: display::Display,
     process: Option<OwnedHandle>,
     process_sync: bool,
     thread: Option<OwnedHandle>,
@@ -484,8 +495,7 @@ impl DesktopTarget {
             .filter(|window| window.process != current_process)
             .ok_or("Bring Rust, Microsoft Paint, or your target window to the foreground.")?;
 
-        let target = Self::from_root_window(root);
-        target.geometry()?;
+        let target = Self::from_root_window(root)?;
         if root_ancestor(foreground()) != root.hwnd() {
             return Err(FOREGROUND.into());
         }
@@ -510,12 +520,11 @@ impl DesktopTarget {
             .filter(|window| window.process != current_process)
             .ok_or("Cannot attach to WipeInk's own window or an invalid window.")?;
 
-        let target = Self::from_root_window(root);
-        target.geometry()?;
-        Ok(target)
+        Self::from_root_window(root)
     }
 
-    fn from_root_window(root: Window) -> Self {
+    fn from_root_window(root: Window) -> Result<Self, String> {
+        let _dpi = DpiScope::physical()?;
         // OpenProcess / OpenThread may be restricted on anti-cheat protected targets (e.g. EAC).
         // Retain handles when permitted, and fall back to User32 window checks otherwise.
         let (process, process_sync) = open_process_optional(root.process);
@@ -529,8 +538,9 @@ impl DesktopTarget {
         let title = read_window_title(root.hwnd());
 
         let (kind, label) = classify_target(root.hwnd(), exe_name.as_deref(), &title);
-        Self(Arc::new(Identity {
+        let target = Self(Arc::new(Identity {
             root,
+            display: display::Display::attach(windows::Win32::Foundation::HWND(root.hwnd()))?,
             process,
             process_sync,
             thread,
@@ -539,7 +549,17 @@ impl DesktopTarget {
             kind,
             label,
             title,
-        }))
+        }));
+        target.geometry_in_context()?;
+        Ok(target)
+    }
+
+    pub fn sdr_white_level(&self) -> Option<u32> {
+        self.0.display.white()
+    }
+
+    pub(crate) fn display_output(&self) -> Option<[u32; 3]> {
+        self.0.display.output_id()
     }
 
     #[allow(dead_code)]
@@ -601,6 +621,12 @@ impl DesktopTarget {
         if !geometry.contains(point) {
             return Err("The point is outside the calibrated client area.".into());
         }
+        if self.sdr_white_level().is_some() {
+            let frame = self.0.display.read(point, [1, 1])?;
+            self.check_ready(geometry, false)?;
+            let [r, g, b, _] = frame.get_pixel(0, 0).0;
+            return Ok([r, g, b]);
+        }
         // SAFETY: NULL HWND requests the screen DC; release immediately on this same thread.
         let pixel = unsafe {
             let dc = GetDC(null_mut());
@@ -630,49 +656,61 @@ impl DesktopTarget {
 
     /// Captures the attached window's full client area along with its physical `Geometry`.
     pub fn capture_client_with_geometry(&self) -> Result<(Geometry, RgbaImage), String> {
+        self.capture(None)
+    }
+
+    fn capture(&self, region: Option<(Point, [u32; 2])>) -> Result<(Geometry, RgbaImage), String> {
         let _dpi = DpiScope::physical()?;
         let geometry = self.geometry_in_context()?;
-        validate_capture_size(geometry.size)?;
+        let (origin, size) = region.unwrap_or((geometry.origin, geometry.size));
+        validate_capture_size(size)?;
+        if !geometry.contains_rect(origin, size) {
+            return Err("Capture region falls outside the attached window's client area.".into());
+        }
         let root = self.0.root.hwnd();
+        let rust = self.0.kind == TargetKind::Rust;
         let fg_match = root_ancestor(foreground()) == root;
-        let overlapped = own_window_overlaps(
-            root,
-            geometry.origin,
-            geometry.size,
-            self.0.kind == TargetKind::Rust,
-        );
-        if self.0.kind == TargetKind::Rust {
+        let overlapped = own_window_overlaps(root, origin, size, rust && region.is_none());
+        // Rust need not answer PrintWindow. On HDR neither PrintWindow nor GDI
+        // preserves the channels above SDR white, even for a one-pixel sample.
+        if rust || self.sdr_white_level().is_some() {
             if !fg_match || overlapped {
                 return Err(
-                    "Bring Rust to the foreground without overlapping windows to capture it."
+                    "Bring the target to the foreground without overlapping windows to capture it."
                         .into(),
                 );
             }
-            // PrintWindow sends a synchronous request to the game window. Rust's
-            // renderer need not answer it, so read the composed screen instead.
-            return bitblt_screen(geometry.origin, geometry.size).map(|image| (geometry, image));
-        }
-        let image = if fg_match && !overlapped {
-            bitblt_screen(geometry.origin, geometry.size)
-                .or_else(|_| print_window_client(root, geometry.size))?
-        } else {
-            match print_window_client(root, geometry.size) {
-                Ok(image) => image,
-                Err(pw_err) => {
-                    if overlapped {
-                        return Err(format!(
-                            "{pw_err} Bring the target window to the foreground or use focus capture."
-                        ));
-                    }
-                    bitblt_screen(geometry.origin, geometry.size).map_err(|_| pw_err)?
-                }
+            let image = self.0.display.read(origin, size)?;
+            if root_ancestor(foreground()) != root || self.geometry_in_context()? != geometry {
+                return Err("Target changed during capture. Capture the window again.".into());
             }
+            return Ok((geometry, image));
+        }
+        let print = || {
+            validate_capture_size(geometry.size)?;
+            let full = print_window_client(root, geometry.size)?;
+            Ok::<_, String>(if region.is_some() {
+                let offset =
+                    std::array::from_fn(|axis| origin[axis].abs_diff(geometry.origin[axis]));
+                crop_rgba(&full, offset, size)
+            } else {
+                full
+            })
+        };
+        let image = if fg_match && !overlapped {
+            bitblt_screen(origin, size).or_else(|_| print())?
+        } else if overlapped {
+            print().map_err(|e| {
+                format!("{e} Bring the target window to the foreground or use focus capture.")
+            })?
+        } else {
+            print().or_else(|_| bitblt_screen(origin, size))?
         };
         Ok((geometry, image))
     }
 
     /// Briefly brings this target window to the foreground, waits for compositor/DX11 frame
-    /// presentation, captures via `BitBlt`, and restores focus back to `restore_hwnd` if given.
+    /// presentation, captures and restores focus back to `restore_hwnd` if given.
     #[allow(dead_code)]
     pub fn focus_and_capture(
         &self,
@@ -721,46 +759,7 @@ impl DesktopTarget {
     /// Captures a rectangle `[origin, origin + size]` in physical desktop coordinates inside
     /// the attached window's client area.
     pub fn capture_region(&self, origin: Point, size: [u32; 2]) -> Result<RgbaImage, String> {
-        let _dpi = DpiScope::physical()?;
-        validate_capture_size(size)?;
-        let geometry = self.geometry_in_context()?;
-        if !geometry.contains_rect(origin, size) {
-            return Err("Capture region falls outside the attached window's client area.".into());
-        }
-        let root = self.0.root.hwnd();
-        let fg_match = root_ancestor(foreground()) == root;
-        let overlapped = own_window_overlaps(root, origin, size, false);
-        if self.0.kind == TargetKind::Rust {
-            if !fg_match || overlapped {
-                return Err(
-                    "Bring Rust to the foreground without overlapping windows to capture it."
-                        .into(),
-                );
-            }
-            return bitblt_screen(origin, size);
-        }
-        if fg_match
-            && !overlapped
-            && let Ok(image) = bitblt_screen(origin, size)
-        {
-            return Ok(image);
-        }
-        match print_window_client(root, geometry.size) {
-            Ok(full) => {
-                let offset = [
-                    (i64::from(origin[0]) - i64::from(geometry.origin[0])) as u32,
-                    (i64::from(origin[1]) - i64::from(geometry.origin[1])) as u32,
-                ];
-                Ok(crop_rgba(&full, offset, size))
-            }
-            Err(pw_err) => {
-                if overlapped {
-                    Err(pw_err)
-                } else {
-                    bitblt_screen(origin, size).map_err(|_| pw_err)
-                }
-            }
-        }
+        self.capture(Some((origin, size))).map(|(_, frame)| frame)
     }
 
     #[allow(dead_code)]
@@ -796,6 +795,7 @@ impl DesktopTarget {
         let _dpi = DpiScope::physical()?;
         let pacing = Pacing {
             root: self.0.root.hwnd(),
+            geometry,
             stop,
         };
         self.check_ready(geometry, false)?;
@@ -808,11 +808,11 @@ impl DesktopTarget {
         wait_precise(profile.move_delay, || {
             pacing.check_near(point, point, false)
         })?;
-        let button = MouseHold::left()?;
+        let button = press_mouse(false)?;
         let result = wait_precise(profile.click_dwell, || {
             pacing.check_near(point, point, true)
         });
-        release_mouse_hold(result, button)
+        button.finish(result)
     }
 
     /// Clicks a target UI element (palette swatch or tool button) with Unity/game-safe timing:
@@ -827,6 +827,7 @@ impl DesktopTarget {
         let _dpi = DpiScope::physical()?;
         let pacing = Pacing {
             root: self.0.root.hwnd(),
+            geometry,
             stop,
         };
         self.check_ready(geometry, false)?;
@@ -837,9 +838,9 @@ impl DesktopTarget {
         pacing.check(false)?;
         pacing.move_and_settle(desktop, point, false, INITIAL_SETTLE_WAIT)?;
         wait_precise(UI_HOVER_SETTLE, || pacing.check_near(point, point, false))?;
-        let button = MouseHold::left()?;
+        let button = press_mouse(false)?;
         let hold = wait_precise(UI_CLICK_HOLD, || pacing.check_near(point, point, true));
-        release_mouse_hold(hold, button)?;
+        button.finish(hold)?;
         wait_precise(UI_POST_CLICK_SETTLE, || {
             pacing.check_near(point, point, false)
         })
@@ -859,6 +860,7 @@ impl DesktopTarget {
         let _dpi = DpiScope::physical()?;
         let pacing = Pacing {
             root: self.0.root.hwnd(),
+            geometry,
             stop,
         };
         self.check_ready(geometry, false)?;
@@ -870,7 +872,7 @@ impl DesktopTarget {
         pacing.move_and_settle(desktop, from, false, INITIAL_SETTLE_WAIT)?;
         wait_precise(profile.move_delay, || pacing.check_near(from, from, false))?;
 
-        let button = MouseHold::left()?;
+        let button = press_mouse(false)?;
         let draw = (|| {
             wait_precise(profile.press_dwell, || pacing.check_near(from, from, true))?;
             let step_px = u64::from(profile.step_px.max(1));
@@ -907,7 +909,7 @@ impl DesktopTarget {
             }
             Ok(())
         })();
-        release_mouse_hold(draw, button)
+        button.finish(draw)
     }
 
     /// Draws a straight segment in Rust using Shift+LMB (Line Tool) with LeftShift (0x2a).
@@ -925,6 +927,7 @@ impl DesktopTarget {
         let _dpi = DpiScope::physical()?;
         let pacing = Pacing {
             root: self.0.root.hwnd(),
+            geometry,
             stop,
         };
         self.check_ready(geometry, false)?;
@@ -936,22 +939,26 @@ impl DesktopTarget {
         pacing.move_and_settle(desktop, from, false, INITIAL_SETTLE_WAIT)?;
 
         let shift = KeyHold::press(0x2a)?;
-        let check = |held| pacing.check_except(held, Some(VK_SHIFT));
+        let check = |held, start, end| {
+            pacing.check_except(held, Some(VK_SHIFT))?;
+            check_cursor_path(physical_cursor()?, start, end)
+        };
         wait_precise(profile.move_delay.max(Duration::from_millis(8)), || {
-            check(HeldButton::None)
+            check(HeldButton::None, from, from)
         })?;
-        let button = MouseHold::left()?;
+        let button = press_mouse(false)?;
         let draw = (|| {
             wait_precise(profile.press_dwell.max(Duration::from_millis(20)), || {
-                check(HeldButton::Left)
+                check(HeldButton::Left, from, from)
             })?;
             pacing.send_move(desktop, to)?;
             wait_precise(profile.release_dwell.max(Duration::from_millis(18)), || {
-                check(HeldButton::Left)
-            })
+                check(HeldButton::Left, from, to)
+            })?;
+            check(HeldButton::Left, to, to)
         })();
-        release_mouse_hold(draw, button)?;
-        wait_precise(Duration::from_millis(4), || check(HeldButton::None))?;
+        button.finish(draw)?;
+        wait_precise(Duration::from_millis(4), || check(HeldButton::None, to, to))?;
         shift.release()?;
         wait_precise(Duration::from_millis(4), || pacing.check(false))?;
         pacing.check(false)
@@ -967,8 +974,10 @@ impl DesktopTarget {
         stop: &AtomicBool,
     ) -> Result<(), String> {
         self.drag_with_profile(geometry, from, to, profile.slider_profile(), stop)?;
+        let _dpi = DpiScope::physical()?;
         let pacing = Pacing {
             root: self.0.root.hwnd(),
+            geometry,
             stop,
         };
         wait_precise(UI_POST_CLICK_SETTLE, || pacing.check_near(to, to, false))
@@ -985,6 +994,7 @@ impl DesktopTarget {
         self.check_ready(geometry, false)?;
         let pacing = Pacing {
             root: self.0.root.hwnd(),
+            geometry,
             stop,
         };
         pacing.check(false)?;
@@ -1011,8 +1021,16 @@ impl DesktopTarget {
         wait_precise(Duration::from_millis(350), || pacing.check(false))
     }
 
+    pub fn require_english_keyboard(&self) -> Result<(), String> {
+        // SAFETY: User32 accepts a window thread ID, including one that just exited.
+        let layout = unsafe { GetKeyboardLayout(self.0.root.thread) };
+        if (layout as usize & 0x3ff) != 9 {
+            return Err("Switch Rust to the English keyboard layout for HEX input.".into());
+        }
+        Ok(())
+    }
+
     /// Sends a keyboard shortcut (with optional LeftCtrl / LeftShift modifiers) to the target window.
-    #[allow(dead_code)]
     pub fn send_hotkey(
         &self,
         geometry: Geometry,
@@ -1025,6 +1043,7 @@ impl DesktopTarget {
         self.check_ready(geometry, false)?;
         let pacing = Pacing {
             root: self.0.root.hwnd(),
+            geometry,
             stop,
         };
         pacing.check(false)?;
@@ -1071,6 +1090,7 @@ impl DesktopTarget {
         let desktop = VirtualScreen::read()?;
         let pacing = Pacing {
             root: self.0.root.hwnd(),
+            geometry,
             stop,
         };
         // Re-anchor released between batches; Windows pointer acceleration must
@@ -1086,8 +1106,11 @@ impl DesktopTarget {
             wait_precise(UI_HOVER_SETTLE, || pacing.check_near(center, center, false))?;
             let shift = KeyHold::press(0x2a)?;
             let check = |held| pacing.check_except(held, Some(VK_SHIFT));
-            wait_precise(UI_POST_CLICK_SETTLE, || check(HeldButton::None))?;
-            let button = MouseHold::press(true)?;
+            wait_precise(UI_POST_CLICK_SETTLE, || {
+                check(HeldButton::None)?;
+                check_cursor_path(physical_cursor()?, center, center)
+            })?;
+            let button = press_mouse(true)?;
             let steps = orbit_magnitude(chunk).div_ceil(ORBIT_PACKET_COUNTS);
             let orbit = (|| {
                 let mut last = center;
@@ -1117,7 +1140,7 @@ impl DesktopTarget {
                 }
                 wait_precise(ORBIT_MOVE_DWELL, || check(HeldButton::Right))
             })();
-            release_mouse_hold(orbit, button)?;
+            button.finish(orbit)?;
             // SendInput queues the release. Do not start the next batch
             // until Windows has observed it; otherwise our own right button
             // can be mistaken for a competing user press.
@@ -1150,6 +1173,7 @@ impl DesktopTarget {
         ]);
         let pacing = Pacing {
             root: self.0.root.hwnd(),
+            geometry,
             stop,
         };
         pacing.move_and_settle(VirtualScreen::read()?, center, false, INITIAL_SETTLE_WAIT)?;
@@ -1173,10 +1197,11 @@ impl DesktopTarget {
         geometry: Geometry,
         [start, end]: [Point; 2],
         ratio: f32,
-        verify_green_fill: bool,
+        mode: SliderMode,
         profile: SpeedProfile,
         stop: &AtomicBool,
     ) -> Result<(), String> {
+        let verify_green_fill = mode != SliderMode::Manual;
         if !geometry.contains(start) || !geometry.contains(end) {
             return Err(
                 "The Size slider is outside the calibrated client area. Recapture it first.".into(),
@@ -1186,9 +1211,22 @@ impl DesktopTarget {
             return Err("The calibrated Size track is invalid. Recapture it first.".into());
         }
         let ratio = ratio.clamp(0.0, 1.0);
-        let target = slider_point(start, end, ratio);
-        let span = start[0].abs_diff(end[0]);
-        let requested_offset = start[0].abs_diff(target[0]);
+        let (target, left, requested_offset) = if mode == SliderMode::SquareTiles {
+            square_slider_target(start, end, geometry.origin[0], ratio)
+        } else {
+            let target = slider_point(start, end, ratio);
+            let offset = start[0].abs_diff(target[0]);
+            (
+                target,
+                slider_readback_left(start[0], geometry.origin[0], offset),
+                offset,
+            )
+        };
+        let span = if mode == SliderMode::SquareTiles {
+            left.abs_diff(end[0])
+        } else {
+            start[0].abs_diff(end[0])
+        };
         let observe = || -> Result<u32, String> {
             let _dpi = DpiScope::physical()?;
             self.check_ready(geometry, false)?;
@@ -1196,13 +1234,23 @@ impl DesktopTarget {
             let bottom = (start[1] + 6).min(geometry.origin[1] + geometry.size[1] as i32);
             // Calibration excludes the editable numeric field. Do not sample its
             // background or bright digits as part of the track, even at maximum.
-            let strip = bitblt_screen([start[0], top], [span + 1, (bottom - top) as u32])?;
+            let strip = self
+                .0
+                .display
+                .read([left, top], [span + 1, (bottom - top) as u32])?;
+            self.check_ready(geometry, false)?;
             slider_fill_edge(&strip).ok_or_else(|| {
                 "Size slider: the track is unreadable. No further strokes sent; recapture the slider before resuming."
                     .into()
             })
         };
-        let matches = |edge| slider_position_matches(edge, requested_offset, span);
+        let matches = |edge| {
+            if mode == SliderMode::SquareTiles {
+                edge == requested_offset
+            } else {
+                slider_position_matches(edge, requested_offset, span)
+            }
+        };
         if verify_green_fill && matches(observe()?) {
             return Ok(());
         }
@@ -1218,12 +1266,19 @@ impl DesktopTarget {
             if edge.abs_diff(requested_offset) < 4 {
                 fallback
             } else {
-                [start[0] + edge as i32, start[1]]
+                [(left + edge as i32).max(start[0]), start[1]]
             }
         } else {
             fallback
         };
-        self.drag_slider(geometry, anchor, target, profile, stop)?;
+        // The first detected column can be just inside Unity's handle travel.
+        // Drag through the left stop, then require an exactly empty fill.
+        let end_point = if verify_green_fill && requested_offset == 0 {
+            [start[0].saturating_sub(3).max(geometry.origin[0]), start[1]]
+        } else {
+            target
+        };
+        self.drag_slider(geometry, anchor, end_point, profile, stop)?;
         if verify_green_fill {
             let observed = observe()?;
             if !matches(observed) {
@@ -1296,7 +1351,12 @@ impl DesktopTarget {
         if !visible || is_cloaked(root) == Some(true) {
             return Err("The calibrated window is hidden or minimized.".into());
         }
-        client_geometry(root).ok_or_else(|| "Could not read the target client geometry.".into())
+        let client = client_geometry(root).ok_or("Could not read the target client geometry.")?;
+        self.0.display.validate(
+            windows::Win32::Foundation::HWND(root),
+            (self.0.kind == TargetKind::Rust).then_some(client),
+        )?;
+        Ok(client)
     }
 
     fn check_ready(&self, geometry: Geometry, pressed: bool) -> Result<(), String> {
@@ -1331,18 +1391,6 @@ impl DesktopTarget {
             return Err("Release the mouse buttons before using the calibrated target.".into());
         }
         Ok(())
-    }
-}
-
-fn release_mouse_hold(result: Result<(), String>, button: MouseHold) -> Result<(), String> {
-    match (result, button.release()) {
-        (res, Ok(())) => res,
-        (Ok(()), Err(release)) => Err(format!(
-            "Could not release the Windows mouse button: {release}"
-        )),
-        (Err(error), Err(release)) => Err(format!(
-            "{error} Could not release the Windows mouse button: {release}"
-        )),
     }
 }
 
@@ -1449,6 +1497,7 @@ pub(crate) fn with_escape_stop<T>(
 
 struct Pacing<'a> {
     root: HWND,
+    geometry: Geometry,
     stop: &'a AtomicBool,
 }
 
@@ -1469,22 +1518,39 @@ impl Pacing<'_> {
         )
     }
 
+    fn check_target(
+        &self,
+        escape: bool,
+        focused: bool,
+        current: Option<Geometry>,
+    ) -> Result<(), String> {
+        if escape {
+            self.stop.store(true, Ordering::Release);
+            return Err("Emergency stop requested.".into());
+        }
+        if self.stop.load(Ordering::Acquire) {
+            return Err("External drawing was stopped.".into());
+        }
+        if !focused {
+            return Err(FOREGROUND.into());
+        }
+        if current != Some(self.geometry) {
+            return Err(GEOMETRY_CHANGED.into());
+        }
+        Ok(())
+    }
+
     fn check_except_modifiers(
         &self,
         held: HeldButton,
         allow_ctrl: bool,
         allow_shift: bool,
     ) -> Result<(), String> {
-        if self.stop.load(Ordering::Acquire) {
-            return Err("External drawing was stopped.".into());
-        }
-        if root_ancestor(foreground()) != self.root {
-            return Err(FOREGROUND.into());
-        }
-        if key_down(VK_ESCAPE) {
-            self.stop.store(true, Ordering::Release);
-            return Err("Emergency stop requested.".into());
-        }
+        self.check_target(
+            key_down(VK_ESCAPE),
+            root_ancestor(foreground()) == self.root,
+            client_geometry(self.root),
+        )?;
         if mouse_buttons_down_with(held)
             || [
                 (VK_SHIFT, allow_shift),
@@ -1507,11 +1573,7 @@ impl Pacing<'_> {
 
     fn check_near_with(&self, seg_a: Point, seg_b: Point, held: HeldButton) -> Result<(), String> {
         self.check_with(held)?;
-        let cursor = physical_cursor()?;
-        if !cursor_on_segment(cursor, seg_a, seg_b, USER_OVERRIDE_TOLERANCE_PX) {
-            return Err(POINTER_MOVED.into());
-        }
-        Ok(())
+        check_cursor_path(physical_cursor()?, seg_a, seg_b)
     }
 
     fn send_move(&self, desktop: VirtualScreen, point: Point) -> Result<(), String> {
@@ -1579,8 +1641,7 @@ impl Pacing<'_> {
                 return Err(POINTER_MOVED.into());
             }
             if Instant::now() >= deadline {
-                // Cursor is still on-segment near the target; avoid spinning longer.
-                return Ok(());
+                return Err(POINTER_MOVED.into());
             }
             thread::yield_now();
         }
@@ -1609,6 +1670,13 @@ fn wait_precise(duration: Duration, check: impl Fn() -> Result<(), String>) -> R
 fn cursor_within(cursor: Point, target: Point, tolerance: i64) -> bool {
     (i64::from(cursor[0]) - i64::from(target[0])).abs() <= tolerance
         && (i64::from(cursor[1]) - i64::from(target[1])).abs() <= tolerance
+}
+
+fn check_cursor_path(cursor: Point, a: Point, b: Point) -> Result<(), String> {
+    if !cursor_on_segment(cursor, a, b, USER_OVERRIDE_TOLERANCE_PX) {
+        return Err(POINTER_MOVED.into());
+    }
+    Ok(())
 }
 
 fn cursor_on_segment(cursor: Point, a: Point, b: Point, tolerance: i64) -> bool {
@@ -1647,6 +1715,34 @@ fn slider_point(start: Point, end: Point, ratio: f32) -> Point {
         let e = f64::from(end[axis]);
         (s + (e - s) * t).round() as i32
     })
+}
+
+// Vision insets the first safe click by one column, but the ratio describes
+// the entire fill. Interpolating between clicks selected Size 2.40 for a
+// 2 px square at 1080p. A zero fill and the first column share a click point;
+// distinguish them by readback and drag through the stop only for zero.
+fn square_slider_target(
+    start: Point,
+    end: Point,
+    client_left: i32,
+    ratio: f32,
+) -> (Point, i32, u32) {
+    let left = slider_readback_left(start[0], client_left, 0);
+    let span = left.abs_diff(end[0]);
+    let offset = ((f64::from(span + 1) * f64::from(ratio)).round() as u32).min(span);
+    (
+        [(left + offset as i32).max(start[0]), start[1]],
+        left,
+        offset,
+    )
+}
+
+fn slider_readback_left(click_start: i32, client_left: i32, offset: u32) -> i32 {
+    if offset == 0 {
+        click_start.saturating_sub(1).max(client_left)
+    } else {
+        click_start
+    }
 }
 
 fn slider_fill_edge(strip: &RgbaImage) -> Option<u32> {
@@ -1744,39 +1840,46 @@ impl Drop for KeyHold {
     }
 }
 
-struct MouseHold {
+struct MouseHold<F: FnMut() -> Result<(), String>> {
     active: bool,
-    up_flag: MOUSE_EVENT_FLAGS,
+    release: F,
 }
 
-impl MouseHold {
-    fn left() -> Result<Self, String> {
-        Self::press(false)
-    }
+fn press_mouse(right: bool) -> Result<MouseHold<impl FnMut() -> Result<(), String>>, String> {
+    let (down_flag, up_flag) = if right {
+        (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
+    } else {
+        (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
+    };
+    send_mouse(down_flag, [0; 2])?;
+    Ok(MouseHold {
+        active: true,
+        release: move || send_mouse(up_flag, [0; 2]),
+    })
+}
 
-    fn press(right_button: bool) -> Result<Self, String> {
-        let (down_flag, up_flag) = if right_button {
-            (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
-        } else {
-            (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
+impl<F: FnMut() -> Result<(), String>> MouseHold<F> {
+    fn finish(mut self, result: Result<(), String>) -> Result<(), String> {
+        // Keep Drop armed if Windows rejected the release. Never retry the stroke.
+        let Err(release) = (self.release)() else {
+            self.active = false;
+            return result;
         };
-        send_mouse(down_flag, [0; 2])?;
-        Ok(Self {
-            active: true,
-            up_flag,
-        })
-    }
-
-    fn release(mut self) -> Result<(), String> {
-        self.active = false;
-        send_mouse(self.up_flag, [0; 2])
+        match result {
+            Ok(()) => Err(format!(
+                "Could not release the Windows mouse button: {release}"
+            )),
+            Err(error) => Err(format!(
+                "{error} Could not release the Windows mouse button: {release}"
+            )),
+        }
     }
 }
 
-impl Drop for MouseHold {
+impl<F: FnMut() -> Result<(), String>> Drop for MouseHold<F> {
     fn drop(&mut self) {
         if self.active {
-            let _ = send_mouse(self.up_flag, [0; 2]);
+            let _ = (self.release)();
         }
     }
 }
@@ -1910,22 +2013,22 @@ impl Drop for SelectedObject {
     }
 }
 
-fn bitblt_screen(origin: Point, [w, h]: [u32; 2]) -> Result<RgbaImage, String> {
+fn bitblt_screen(origin: Point, size: [u32; 2]) -> Result<RgbaImage, String> {
     let screen = ScreenDc::acquire()?;
-    let mem = CompatibleDc::create(screen.0)?;
-    let bitmap = CompatibleBitmap::create(screen.0, w as i32, h as i32)?;
+    bitblt_rgba(screen.0, origin, size)
+}
+
+fn bitblt_rgba(source: HDC, [x, y]: Point, [w, h]: [u32; 2]) -> Result<RgbaImage, String> {
+    let mem = CompatibleDc::create(source)?;
+    let bitmap = CompatibleBitmap::create(source, w as i32, h as i32)?;
     let selected = SelectedObject::select(mem.0, bitmap.0 as HGDIOBJ)?;
-    // SAFETY: mem.0 has bitmap selected and coordinates were validated.
-    let ok = unsafe {
-        BitBlt(
-            mem.0, 0, 0, w as i32, h as i32, screen.0, origin[0], origin[1], SRCCOPY,
-        )
-    };
+    // SAFETY: source is live on this thread; the destination bitmap has the requested size.
+    let ok = unsafe { BitBlt(mem.0, 0, 0, w as i32, h as i32, source, x, y, SRCCOPY) };
     drop(selected);
     if ok == 0 {
         return Err("BitBlt screen capture failed.".into());
     }
-    read_dib_rgba(screen.0, bitmap.0, w, h)
+    read_dib_rgba(source, bitmap.0, w, h)
 }
 
 fn print_window_client(hwnd: HWND, [w, h]: [u32; 2]) -> Result<RgbaImage, String> {
@@ -1986,7 +2089,7 @@ fn read_dib_bgra(dc: HDC, bitmap: HBITMAP, w: u32, h: u32) -> Result<Vec<u8>, St
             DIB_RGB_COLORS,
         )
     };
-    if lines == 0 {
+    if lines != h as i32 {
         return Err("GetDIBits failed to read captured pixels.".into());
     }
     Ok(buf)
@@ -2429,6 +2532,66 @@ mod tests {
     }
 
     #[test]
+    fn physical_pixels_survive_mixed_desktop_layouts() {
+        for (origin, size) in [
+            ([-1920, -180], [4480, 1620]),
+            ([-3840, -2160], [7280, 3600]),
+            ([0, -1080], [3840, 3240]),
+        ] {
+            let screen = VirtualScreen { origin, size };
+            for axis in 0..2 {
+                for offset in 0..size[axis] {
+                    let mut point = origin;
+                    point[axis] += offset;
+                    let absolute = screen.normalize(point).unwrap();
+                    assert_eq!(absolute[axis] * size[axis] / 65_536, offset);
+                }
+            }
+        }
+        let output = Geometry {
+            origin: [-3840, -240],
+            size: [3840, 2160],
+            dpi: 144,
+        };
+        assert!(output.contains_rect([-1920, 0], [1920, 1080]));
+        assert!(!output.contains_rect([-1919, 0], [1920, 1080]));
+        assert!(!output.contains_rect([-3840, -241], [3840, 2160]));
+    }
+
+    #[test]
+    fn sdr_bitblt_reads_each_channel_top_down_without_losing_highlights() {
+        use windows_sys::Win32::Graphics::Gdi::SetPixelV;
+
+        // A private memory DC exercises the GDI path without reading the desktop.
+        let screen = ScreenDc::acquire().unwrap();
+        let src = CompatibleDc::create(screen.0).unwrap();
+        let bitmap = CompatibleBitmap::create(screen.0, 256, 2).unwrap();
+        let _selected = SelectedObject::select(src.0, bitmap.0 as HGDIOBJ).unwrap();
+        let rgb = |x: u8, y| {
+            if y == 0 {
+                [x, 255 - x, 255]
+            } else {
+                [247, x, x]
+            }
+        };
+        for y in 0..2 {
+            for x in 0..=255_u8 {
+                let [r, g, b] = rgb(x, y);
+                // SAFETY: the selected source bitmap spans all of these points.
+                assert_ne!(
+                    unsafe { SetPixelV(src.0, i32::from(x), y, u32::from_le_bytes([r, g, b, 0])) },
+                    0
+                );
+            }
+        }
+        let frame = bitblt_rgba(src.0, [0, 0], [256, 2]).unwrap();
+        for (x, y, p) in frame.enumerate_pixels() {
+            let [r, g, b] = rgb(x as u8, y as i32);
+            assert_eq!(p.0, [r, g, b, 255]);
+        }
+    }
+
+    #[test]
     fn geometry_contains_points_and_subrects() {
         let geo = Geometry {
             origin: [-100, 50],
@@ -2447,6 +2610,82 @@ mod tests {
     }
 
     #[test]
+    fn interruption_during_motion_only_releases_the_button() {
+        let geometry = Geometry {
+            origin: [-100, 50],
+            size: [800, 600],
+            dpi: 96,
+        };
+        let stop = AtomicBool::new(false);
+        let pacing = Pacing {
+            root: std::ptr::null_mut(),
+            geometry,
+            stop: &stop,
+        };
+        let scaled = Geometry {
+            dpi: 120,
+            ..geometry
+        };
+        let interrupted = |blocked, reason: &str| {
+            let mut releases = 0;
+            let button = MouseHold {
+                active: true,
+                release: || {
+                    releases += 1;
+                    Ok(())
+                },
+            };
+            assert_eq!(button.finish(blocked).unwrap_err(), reason);
+            assert_eq!(releases, 1);
+        };
+        interrupted(
+            pacing.check_target(false, false, Some(geometry)),
+            FOREGROUND,
+        );
+        interrupted(
+            pacing.check_target(false, true, Some(scaled)),
+            GEOMETRY_CHANGED,
+        );
+        interrupted(pacing.check_target(false, true, None), GEOMETRY_CHANGED);
+        interrupted(
+            check_cursor_path([50, 113], [0, 100], [100, 100]),
+            POINTER_MOVED,
+        );
+        interrupted(
+            check_cursor_path([50, 100], [100, 100], [100, 100]),
+            POINTER_MOVED,
+        );
+        interrupted(
+            pacing.check_target(true, true, Some(geometry)),
+            "Emergency stop requested.",
+        );
+        interrupted(
+            pacing.check_target(false, true, Some(geometry)),
+            "External drawing was stopped.",
+        );
+    }
+
+    #[test]
+    fn rejected_release_keeps_cleanup_armed_without_losing_the_motion_error() {
+        let mut releases = 0;
+        let button = MouseHold {
+            active: true,
+            release: || {
+                releases += 1;
+                if releases == 1 {
+                    Err("release rejected".into())
+                } else {
+                    Ok(())
+                }
+            },
+        };
+        let error = button.finish(Err(POINTER_MOVED.into())).unwrap_err();
+        assert_eq!(releases, 2);
+        assert!(error.contains(POINTER_MOVED));
+        assert!(error.contains("release rejected"));
+    }
+
+    #[test]
     fn point_to_segment_sq_detects_user_grab_outside_tolerance() {
         assert_eq!(point_to_segment_sq([150, 100], [100, 100], [200, 100]), 0);
         assert!(cursor_on_segment([150, 110], [100, 100], [200, 100], 12));
@@ -2461,6 +2700,41 @@ mod tests {
         assert_eq!(slider_point([100, 50], [300, 50], 0.0), [100, 50]);
         assert_eq!(slider_point([100, 50], [300, 50], 0.5), [200, 50]);
         assert_eq!(slider_point([100, 50], [300, 50], 1.5), [300, 50]);
+    }
+
+    #[test]
+    fn square_tiles_use_the_nearest_fill_column_including_the_left_inset() {
+        for (start, span, scale, column) in [(1649, 186, 1.0, 2), (-362, 249, 4.0 / 3.0, 1)] {
+            let a = [start, 383];
+            let b = [start + span, 383];
+            let target = |ratio| square_slider_target(a, b, -1920, ratio);
+            let ratio = (2.0 - scale) / (99.0 * scale);
+            let (click, left, fill) = target(ratio);
+            assert_eq!(fill, column);
+            assert_eq!(click[0], start - 1 + column as i32);
+            assert_eq!(left, start - 1);
+            assert_eq!(target(0.0), (a, left, 0));
+            assert_eq!(target(1.0), (b, left, span as u32 + 1));
+        }
+    }
+
+    #[test]
+    fn minimum_brush_rejects_a_single_green_column_before_the_click_point() {
+        let start = 1649;
+        let left = slider_readback_left(start, 0, 0);
+        let strip = RgbaImage::from_fn(187, 11, |x, _| {
+            image::Rgba(if left + (x as i32) == 1648 {
+                [115, 140, 68, 255]
+            } else {
+                [71, 83, 53, 255]
+            })
+        });
+        assert!(!slider_position_matches(
+            slider_fill_edge(&strip).unwrap(),
+            0,
+            186
+        ));
+        assert_eq!(slider_readback_left(-1920, -1920, 0), -1920);
     }
 
     #[test]

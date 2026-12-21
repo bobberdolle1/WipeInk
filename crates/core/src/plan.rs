@@ -92,8 +92,16 @@ pub enum BrushShape {
 pub struct Stroke {
     pub start: [u32; 2],
     pub end: [u32; 2],
+    /// Physical translation of both endpoints within their grid cells. Only
+    /// used by measured fixed nibs; logical replay still records the cells.
+    #[serde(default, skip_serializing_if = "no_offset")]
+    pub offset_px: [u8; 2],
     pub radius: u8,
     pub color: Color,
+}
+
+fn no_offset(offset: &[u8; 2]) -> bool {
+    *offset == [0; 2]
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -187,6 +195,10 @@ impl Plan {
                 || !inside(stroke.end)
                 || (dx != 0 && dy != 0)
                 || dx.max(dy) >= MAX_STROKE_LENGTH as u32
+                || (stroke.offset_px != [0; 2]
+                    && (stroke.radius != 0
+                        || brush_shape != BrushShape::Disk
+                        || stroke.offset_px.iter().any(|&v| v > 1)))
                 || stroke.color[3] == 0
             {
                 return Err(PlanError::InvalidStroke(index));
@@ -199,30 +211,7 @@ impl Plan {
         }
 
         let mut preview = RgbaImage::new(width, height);
-        let rgba: &mut [u8] = preview.as_mut();
-        let mut matched_pixels = 0;
-        for (index, &stroke) in strokes.iter().enumerate() {
-            let mut conflict = false;
-            visit_spans_with_shape(
-                stroke,
-                brush_shape,
-                width as usize,
-                height as usize,
-                |start, end| {
-                    for pixel in rgba[start * 4..end * 4].as_chunks_mut::<4>().0 {
-                        if pixel[3] == 0 {
-                            *pixel = stroke.color;
-                            matched_pixels += 1;
-                        } else if *pixel != stroke.color {
-                            conflict = true;
-                        }
-                    }
-                },
-            );
-            if conflict {
-                return Err(PlanError::InvalidStroke(index));
-            }
-        }
+        let matched_pixels = raster_recording(&mut preview, &strokes, brush_shape)?;
         let comparison = CanvasComparison {
             matched_pixels,
             missed_pixels: reference_pixels
@@ -240,6 +229,83 @@ impl Plan {
             started,
         ))
     }
+
+    /// Polish the final dispatch list only. Packing depends on the order in
+    /// which neighboring runs are consumed; a checkpoint must never be rerouted.
+    pub(crate) fn shorten_travel(&mut self) {
+        let started = Instant::now();
+        let mut changed = false;
+        for batch in self.strokes.chunk_by_mut(|a, b| {
+            a.color == b.color && a.radius == b.radius && a.offset_px == b.offset_px
+        }) {
+            changed |= shorten_detours(batch);
+        }
+        if changed {
+            self.metrics.travel_pixels = route_metrics(&self.strokes).1;
+        }
+        self.metrics.planning_time += started.elapsed();
+    }
+
+    /// Rebuild the centerline recording after splitting fixed-nib drags. A
+    /// checkpoint replays this exact grid. The original, denser ink target is
+    /// still needed to verify the surface between the remaining centers.
+    pub(crate) fn replace_detail_runs(
+        &mut self,
+        strokes: Vec<Stroke>,
+        mut centers: RgbaImage,
+        started: Instant,
+    ) -> Result<RgbaImage, PlanError> {
+        let route = route_metrics(&strokes);
+        centers.as_mut().fill(0);
+        let matched_pixels = raster_recording(&mut centers, &strokes, self.brush_shape)?;
+        let comparison = CanvasComparison {
+            matched_pixels,
+            ..CanvasComparison::default()
+        };
+        let mut next = finish_plan(
+            strokes,
+            centers,
+            comparison.with_totals(),
+            route,
+            self.brush_shape,
+            started,
+        );
+        next.metrics.planning_time += self.metrics.planning_time;
+        Ok(std::mem::replace(self, next).preview)
+    }
+}
+
+fn raster_recording(
+    preview: &mut RgbaImage,
+    strokes: &[Stroke],
+    brush_shape: BrushShape,
+) -> Result<usize, PlanError> {
+    let (width, height) = preview.dimensions();
+    let rgba: &mut [u8] = preview.as_mut();
+    let mut matched_pixels = 0;
+    for (index, &stroke) in strokes.iter().enumerate() {
+        let mut conflict = false;
+        visit_spans_with_shape(
+            stroke,
+            brush_shape,
+            width as usize,
+            height as usize,
+            |start, end| {
+                for pixel in rgba[start * 4..end * 4].as_chunks_mut::<4>().0 {
+                    if pixel[3] == 0 {
+                        *pixel = stroke.color;
+                        matched_pixels += 1;
+                    } else if *pixel != stroke.color {
+                        conflict = true;
+                    }
+                }
+            },
+        );
+        if conflict {
+            return Err(PlanError::InvalidStroke(index));
+        }
+    }
+    Ok(matched_pixels)
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -271,7 +337,10 @@ fn canvas_area(width: u32, height: u32) -> Result<usize, PlanError> {
 }
 
 pub fn plan(target: &RgbaImage, quality: Quality, custom_radius: u8) -> Result<Plan, PlanError> {
-    plan_with_options(target, quality, custom_radius, None, BrushShape::Disk)
+    let mut result =
+        plan_with_options(target, quality, custom_radius, None, BrushShape::Disk, true)?;
+    result.shorten_travel();
+    Ok(result)
 }
 
 #[allow(dead_code)]
@@ -281,7 +350,14 @@ pub(crate) fn plan_with_radius_limit(
     custom_radius: u8,
     max_radius: Option<u8>,
 ) -> Result<Plan, PlanError> {
-    plan_with_options(target, quality, custom_radius, max_radius, BrushShape::Disk)
+    plan_with_options(
+        target,
+        quality,
+        custom_radius,
+        max_radius,
+        BrushShape::Disk,
+        true,
+    )
 }
 
 pub(crate) fn plan_with_options(
@@ -290,6 +366,7 @@ pub(crate) fn plan_with_options(
     custom_radius: u8,
     max_radius: Option<u8>,
     brush_shape: BrushShape,
+    allow_bridges: bool,
 ) -> Result<Plan, PlanError> {
     let started = Instant::now();
     let (width, height) = target.dimensions();
@@ -314,9 +391,13 @@ pub(crate) fn plan_with_options(
         planner.refine(
             profile.min_detail_run,
             reference_pixels * profile.loss_percent / 100,
+            allow_bridges,
         )?;
     }
-    let route = batch_strokes(&mut strokes);
+    let route = batch_strokes(
+        &mut strokes,
+        (brush_shape == BrushShape::Square).then_some(target),
+    );
     let comparison = compare_same_size(target, &preview);
     Ok(finish_plan(
         strokes,
@@ -446,10 +527,14 @@ impl Planner<'_> {
         Ok(())
     }
 
-    fn refine(&mut self, min_run: usize, mut loss_budget: usize) -> Result<(), PlanError> {
-        // Finish in the axis covering the most unpainted pixels of the target color.
-        // Rays may bridge over already-painted pixels of the same color so coarse
-        // disk notches along a straight edge collapse into one continuous stroke.
+    fn refine(
+        &mut self,
+        min_run: usize,
+        mut loss_budget: usize,
+        allow_bridges: bool,
+    ) -> Result<(), PlanError> {
+        // Bridging same-color notches saves strokes on opaque fills but deposits
+        // a second coat across an entire band on a translucent surface.
         for y in 0..self.height {
             for x in 0..self.width {
                 let i = y * self.width + x;
@@ -468,6 +553,8 @@ impl Planner<'_> {
                     if self.painted[4 * j + 3] == 0 {
                         h_end = step;
                         h_unpainted += 1;
+                    } else if !allow_bridges {
+                        break;
                     }
                 }
                 let v_limit = MAX_STROKE_LENGTH.min(self.height - y);
@@ -481,6 +568,8 @@ impl Planner<'_> {
                     if self.painted[4 * j + 3] == 0 {
                         v_end = step;
                         v_unpainted += 1;
+                    } else if !allow_bridges {
+                        break;
                     }
                 }
                 if h_unpainted.max(v_unpainted) < min_run && loss_budget != 0 {
@@ -511,6 +600,7 @@ impl Planner<'_> {
         let stroke = Stroke {
             start: start.map(|v| v as u32),
             end: end.map(|v| v as u32),
+            offset_px: [0; 2],
             radius,
             color,
         };
@@ -575,21 +665,70 @@ fn clearance(target: &[u8], width: usize, height: usize, cap: u8) -> Vec<u8> {
     distances
 }
 
-fn batch_strokes(strokes: &mut [Stroke]) -> (usize, f64) {
+// A square stamp can hit the same surface texel as its neighbour even at
+// minimum size. Preserve narrow ridges of either polarity, not just dark ink.
+fn thin_accent(stroke: Stroke, target: &RgbaImage) -> bool {
+    if stroke.radius != 0 {
+        return false;
+    }
+    let luminance =
+        |[r, g, b, _]: Color| (54 * i32::from(r) + 183 * i32::from(g) + 19 * i32::from(b)) / 256;
+    let center = luminance(stroke.color);
+    let [x, y] = stroke.start;
+    let [end_x, end_y] = stroke.end;
+    let x = x.midpoint(end_x);
+    let y = y.midpoint(end_y);
+    // Inspect across a run, not along it. A single dot has no preferred axis.
+    let ridge = |dx, dy| {
+        let Some(a) = target.get_pixel_checked(x.wrapping_sub(dx), y.wrapping_sub(dy)) else {
+            return false;
+        };
+        let Some(b) = target.get_pixel_checked(x + dx, y + dy) else {
+            return false;
+        };
+        if a[3] == 0 || b[3] == 0 {
+            return false;
+        }
+        let (u, v) = (luminance(a.0) - center, luminance(b.0) - center);
+        // A colored hairline can have the same luminance as the flat ink
+        // on both sides. Draw it last when the two share a texture texel.
+        u.min(v) >= 16
+            || u.max(v) <= -16
+            || (a == b && (0..3).any(|c| a[c].abs_diff(stroke.color[c]) >= 32))
+    };
+    (1..=2).any(|r| {
+        (stroke.start[0] == end_x && ridge(r, 0)) || (stroke.start[1] == end_y && ridge(0, r))
+    })
+}
+
+fn batch_strokes(strokes: &mut [Stroke], square_target: Option<&RgbaImage>) -> (usize, f64) {
     if strokes.is_empty() {
         return (0, 0.0);
     }
-    // Keep detail last across all colors, then route within each radius/color batch.
-    strokes.sort_unstable_by_key(|stroke| {
-        (
-            std::cmp::Reverse(stroke.radius),
-            stroke.color,
-            stroke.start[1],
-            stroke.start[0],
-            stroke.end[1],
-            stroke.end[0],
-        )
-    });
+    // Partition once, before sorting. The finishing pass uses existing strokes
+    // and never revisits an extra pixel or paints into a transparent mask.
+    let mut split = strokes.len();
+    if let Some(target) = square_target {
+        for i in (0..strokes.len()).rev() {
+            if thin_accent(strokes[i], target) {
+                split -= 1;
+                strokes.swap(i, split);
+            }
+        }
+    }
+    let (base, accents) = strokes.split_at_mut(split);
+    for pass in [base, accents] {
+        pass.sort_unstable_by_key(|stroke| {
+            (
+                std::cmp::Reverse(stroke.radius),
+                stroke.color,
+                stroke.start[1],
+                stroke.start[0],
+                stroke.end[1],
+                stroke.end[0],
+            )
+        });
+    }
 
     let mut anchor: Option<[u32; 2]> = None;
     let mut batch_start = 0;
@@ -606,6 +745,47 @@ fn batch_strokes(strokes: &mut [Stroke]) -> (usize, f64) {
     }
 
     route_metrics(strokes)
+}
+
+/// Repair short detours left by greedy routing within one ink and radius.
+/// Reversing a chain and its strokes changes only the two outside jumps.
+/// Keep both batch endpoints and the short hops between adjacent lanes.
+fn shorten_detours(batch: &mut [Stroke]) -> bool {
+    const WINDOW: usize = 12;
+    let mut changed = false;
+    for i in 1..batch.len().saturating_sub(1) {
+        let from = batch[i - 1].end;
+        let entry = distance_squared(from, batch[i].start);
+        if entry <= 1.0 {
+            continue;
+        }
+        let entry = entry.sqrt();
+        let mut best = 0.0;
+        let mut end = i;
+        for j in i..(i + WINDOW).min(batch.len() - 1) {
+            let to = batch[j + 1].start;
+            let exit = distance_squared(batch[j].end, to);
+            if exit <= 1.0 {
+                continue;
+            }
+            let old = entry + exit.sqrt();
+            let new = distance_squared(from, batch[j].end).sqrt()
+                + distance_squared(batch[i].start, to).sqrt();
+            if old - new > best {
+                best = old - new;
+                end = j + 1;
+            }
+        }
+        if end > i {
+            changed = true;
+            let chain = &mut batch[i..end];
+            chain.reverse();
+            for stroke in chain {
+                std::mem::swap(&mut stroke.start, &mut stroke.end);
+            }
+        }
+    }
+    changed
 }
 
 fn route_metrics(strokes: &[Stroke]) -> (usize, f64) {
@@ -715,8 +895,10 @@ fn route_batch_spatial(batch: &mut [Stroke], anchor: Option<[u32; 2]>) -> [u32; 
     let cell_w = ((u64::from(max_x - min_x) + 1).div_ceil(GRID as u64)).max(1) as u32;
     let cell_h = ((u64::from(max_y - min_y) + 1).div_ceil(GRID as u64)).max(1) as u32;
     let bucket_of = |p: [u32; 2]| -> (usize, usize) {
-        let bx = ((p[0] - min_x) / cell_w) as usize;
-        let by = ((p[1] - min_y) / cell_h) as usize;
+        // The previous color's endpoint can lie outside this batch. Clamp only the
+        // search origin, not the position used for distance comparisons.
+        let bx = (p[0].saturating_sub(min_x) / cell_w) as usize;
+        let by = (p[1].saturating_sub(min_y) / cell_h) as usize;
         (bx.min(GRID - 1), by.min(GRID - 1))
     };
 
@@ -1327,6 +1509,7 @@ mod tests {
         let dot = Stroke {
             start: [2, 2],
             end: [2, 2],
+            offset_px: [0; 2],
             radius: 1,
             color: BLACK.0,
         };
@@ -1456,6 +1639,7 @@ mod tests {
         let stroke = Stroke {
             start: [2, 2],
             end: [2, 2],
+            offset_px: [0; 2],
             radius: 2,
             color: RED.0,
         };
@@ -1595,23 +1779,26 @@ mod tests {
             Stroke {
                 start: [10, 0],
                 end: [50, 0],
+                offset_px: [0; 2],
                 radius: 0,
                 color: BLACK.0,
             },
             Stroke {
                 start: [0, 9],
                 end: [48, 9],
+                offset_px: [0; 2],
                 radius: 0,
                 color: BLACK.0,
             },
             Stroke {
                 start: [10, 1],
                 end: [49, 1],
+                offset_px: [0; 2],
                 radius: 0,
                 color: BLACK.0,
             },
         ];
-        let (color_changes, travel) = batch_strokes(&mut strokes);
+        let (color_changes, travel) = batch_strokes(&mut strokes, None);
         assert_eq!(color_changes, 0);
         // Starts at [10,0]->[50,0], flips [10,1]->[49,1] to [49,1]->[10,1], then [0,9]->[48,9].
         assert_eq!(strokes[0].start, [10, 0]);
@@ -1619,6 +1806,69 @@ mod tests {
         assert_eq!(strokes[1].end, [10, 1]);
         assert_eq!(strokes[2].start, [0, 9]);
         assert!(travel < 20.0, "expected minimal travel, got {travel}");
+    }
+
+    #[test]
+    fn shortens_greedy_backtracking_between_isolated_details_without_bridging() {
+        let mut target = RgbaImage::new(5, 11);
+        for (x, y) in [(0, 0), (0, 4), (4, 0), (0, 10)] {
+            target.put_pixel(x, y, BLACK);
+        }
+        let result = plan(&target, Quality::Custom, 0).unwrap();
+        // Taking the nearest vertical dot first would require a final jump
+        // from (4, 0) to (0, 10), for more than 20 pixels in total.
+        assert!(result.metrics.travel_pixels < 16.0);
+        let replay = Plan::replay([5, 11], result.strokes, 4).unwrap();
+        assert_eq!(replay.preview(), &target);
+    }
+
+    #[test]
+    fn square_brush_finishes_dark_lines_and_bright_highlights_after_their_surrounds() {
+        let base = [172, 142, 110, 255];
+        let shadow = [52, 33, 23, 255];
+        let specular = [252, 251, 242, 255];
+        let equal_luma = [20, 185, 124, 255];
+        let target = RgbaImage::from_fn(13, 11, |x, y| {
+            image::Rgba(match (x, y) {
+                (4..=8, 3) => shadow,
+                (6, 7) => specular,
+                (2, 6..=8) => equal_luma,
+                (0, 0) => [0; 4],
+                _ => base,
+            })
+        });
+        let plan =
+            plan_with_options(&target, Quality::Custom, 0, None, BrushShape::Square, true).unwrap();
+        let last_fill = plan.strokes.iter().rposition(|s| s.color == base).unwrap();
+        for accent in [shadow, specular, equal_luma] {
+            assert!(plan.strokes.iter().position(|s| s.color == accent).unwrap() > last_fill);
+        }
+        let replay = Plan::replay_with_shape(
+            [target.width(), target.height()],
+            plan.strokes,
+            plan.metrics.reference_pixels,
+            BrushShape::Square,
+        )
+        .unwrap();
+        assert_eq!(replay.preview(), &target);
+    }
+
+    #[test]
+    fn spatial_route_uses_the_previous_colors_endpoint_outside_the_batch() {
+        let strokes = [[10, 52], [30, 30], [50, 10]].map(|point| Stroke {
+            start: point,
+            end: point,
+            offset_px: [0; 2],
+            radius: 0,
+            color: BLACK.0,
+        });
+        for anchor in [[0, 0], [0, 30], [30, 0], [100, 100]] {
+            let mut expected = strokes;
+            let mut actual = strokes;
+            route_batch_scan(&mut expected, Some(anchor));
+            route_batch_spatial(&mut actual, Some(anchor));
+            assert_eq!(actual, expected, "anchor: {anchor:?}");
+        }
     }
 
     #[test]
@@ -1631,6 +1881,7 @@ mod tests {
                     Stroke {
                         start: [x, y],
                         end: [x + 5, y],
+                        offset_px: [0; 2],
                         radius: 0,
                         color: BLACK.0,
                     }
@@ -1647,7 +1898,7 @@ mod tests {
                 stroke.end[0],
             )
         });
-        let (_, travel_spatial) = batch_strokes(&mut a);
+        let (_, travel_spatial) = batch_strokes(&mut a, None);
         let travel_scan_pos = route_batch_scan(&mut b, None);
         assert_eq!(a.len(), 2200);
         assert_eq!(a.last().unwrap().end, travel_scan_pos);
@@ -1659,9 +1910,16 @@ mod tests {
     fn square_brush_reduces_coarse_strokes_with_full_coverage_and_replay_round_trip() {
         let target = RgbaImage::from_pixel(80, 60, BLACK);
         let disk =
-            plan_with_options(&target, Quality::Balanced, 0, None, BrushShape::Disk).unwrap();
-        let square =
-            plan_with_options(&target, Quality::Balanced, 0, None, BrushShape::Square).unwrap();
+            plan_with_options(&target, Quality::Balanced, 0, None, BrushShape::Disk, true).unwrap();
+        let square = plan_with_options(
+            &target,
+            Quality::Balanced,
+            0,
+            None,
+            BrushShape::Square,
+            true,
+        )
+        .unwrap();
         assert_eq!(square.brush_shape, BrushShape::Square);
         let disk_coarse = disk.strokes.iter().filter(|s| s.radius > 0).count();
         let square_coarse = square.strokes.iter().filter(|s| s.radius > 0).count();

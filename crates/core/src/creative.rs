@@ -337,10 +337,13 @@ pub enum CamoPattern {
     TigerStripe,
     HexTech,
     RustDisruptive,
+    Flecktarn,
+    Izlom,
+    Dubok,
 }
 
 impl CamoPattern {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 10] = [
         Self::RustDisruptive,
         Self::Woodland,
         Self::DigitalEmr,
@@ -348,6 +351,9 @@ impl CamoPattern {
         Self::Splinter,
         Self::TigerStripe,
         Self::HexTech,
+        Self::Flecktarn,
+        Self::Izlom,
+        Self::Dubok,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -359,6 +365,9 @@ impl CamoPattern {
             Self::TigerStripe => "Tiger Stripe",
             Self::HexTech => "Hex Tech",
             Self::RustDisruptive => "Rust Disruptive",
+            Self::Flecktarn => "Flecktarn",
+            Self::Izlom => "Izlom",
+            Self::Dubok => "Dubok",
         }
     }
 }
@@ -375,10 +384,13 @@ pub enum CamoBiome {
     RustMetal,
     AllBiome,
     Custom,
+    Beech,
+    Taiga,
+    DryGrass,
 }
 
 impl CamoBiome {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 11] = [
         Self::AllBiome,
         Self::Forest,
         Self::Snow,
@@ -386,6 +398,9 @@ impl CamoBiome {
         Self::Night,
         Self::Swamp,
         Self::RustMetal,
+        Self::Beech,
+        Self::Taiga,
+        Self::DryGrass,
         Self::Custom,
     ];
 
@@ -398,6 +413,9 @@ impl CamoBiome {
             Self::Swamp => "Swamp",
             Self::RustMetal => "Rust Metal",
             Self::AllBiome => "All-Biome Rust",
+            Self::Beech => "Beech",
+            Self::Taiga => "Taiga",
+            Self::DryGrass => "Dry Grass",
             Self::Custom => "Custom",
         }
     }
@@ -424,6 +442,14 @@ impl CamoBiome {
             // Matched directly to real Rust 32-swatch Tattoo Chair tones:
             // Charcoal shadow, Deep pine olive, Universal stone grey, Dry sand tan.
             Self::AllBiome => [[34, 34, 38], [28, 73, 42], [106, 110, 112], [192, 138, 79]],
+            Self::Beech => [[31, 34, 28], [116, 62, 40], [70, 92, 55], [153, 159, 99]],
+            Self::Taiga => [[35, 34, 29], [53, 78, 53], [128, 118, 76], [196, 183, 123]],
+            Self::DryGrass => [
+                [66, 47, 31],
+                [100, 104, 52],
+                [185, 151, 64],
+                [222, 203, 134],
+            ],
             Self::Custom => [[24, 24, 28], [76, 78, 84], [142, 144, 150], [214, 212, 206]],
         }
     }
@@ -484,6 +510,9 @@ pub fn generate_camo(spec: &CamoSpec) -> RgbaImage {
             CamoPattern::TigerStripe => camo_tiger_stripe(u, v, base_x, base_y, spec.seed),
             CamoPattern::HexTech => camo_hex_tech(u, v, base_x, base_y, spec.seed),
             CamoPattern::RustDisruptive => camo_rust_disruptive(u, v, base_x, base_y, spec.seed),
+            CamoPattern::Flecktarn => camo_flecktarn(u, v, base_x, base_y, spec.seed),
+            CamoPattern::Izlom => camo_izlom(u, v, base_x, base_y, spec.seed),
+            CamoPattern::Dubok => camo_dubok(u, v, base_x, base_y, spec.seed),
         };
         let [r, g, b] = spec.colors[idx.min(3)];
         Rgba([r, g, b, 255])
@@ -509,20 +538,18 @@ fn hash_unit(ix: i32, iy: i32, seed: u32) -> f32 {
     (hash_2d(ix, iy, seed) >> 8) as f32 * (1.0 / 16_777_216.0)
 }
 
+fn periodic_axis(t: f32, period: i32) -> (i32, i32, f32) {
+    let pos = t.rem_euclid(1.0) * period as f32;
+    let cell = pos.floor() as i32;
+    let start = cell.rem_euclid(period);
+    (start, (start + 1) % period, pos - cell as f32)
+}
+
 fn periodic_value_noise(u: f32, v: f32, px: i32, py: i32, seed: u32) -> f32 {
-    let fx = u.rem_euclid(1.0) * px as f32;
-    let fy = v.rem_euclid(1.0) * py as f32;
-    let x0 = fx.floor() as i32;
-    let y0 = fy.floor() as i32;
-    let tx = fx - x0 as f32;
-    let ty = fy - y0 as f32;
+    let (ix0, ix1, tx) = periodic_axis(u, px);
+    let (iy0, iy1, ty) = periodic_axis(v, py);
     let sx = tx * tx * (3.0 - 2.0 * tx);
     let sy = ty * ty * (3.0 - 2.0 * ty);
-
-    let ix0 = x0.rem_euclid(px);
-    let ix1 = (ix0 + 1) % px;
-    let iy0 = y0.rem_euclid(py);
-    let iy1 = (iy0 + 1) % py;
 
     let v00 = hash_unit(ix0, iy0, seed);
     let v10 = hash_unit(ix1, iy0, seed);
@@ -693,6 +720,97 @@ fn camo_hex_tech(u: f32, v: f32, px: i32, py: i32, seed: u32) -> usize {
     let jitter = (hash_unit(best_cell.0, best_cell.1, seed ^ 0xDDDD_4444) - 0.5) * 0.35;
     let val = ((macro_val - 0.5) * 2.2 + 0.5 + jitter).clamp(0.0, 1.0);
     1 + quantize_band(val, 0.33, 0.67, 2.0).min(2)
+}
+
+// Each grid vertex carries a round print. Jitter plus radius stays below one
+// cell, so only the four corners can cover this point, even across a tile edge.
+fn fleck_sample(u: f32, v: f32, px: i32, py: i32, seed: u32) -> Option<(f32, f32)> {
+    let (x0, x1, tx) = periodic_axis(u, px);
+    let (y0, y1, ty) = periodic_axis(v, py);
+    for (y, dy) in [(y0, ty), (y1, ty - 1.0)] {
+        for (x, dx) in [(x0, tx), (x1, tx - 1.0)] {
+            let hash = hash_2d(x, y, seed);
+            let jx = ((hash & 255) as f32 - 127.5) * (0.84 / 255.0);
+            let jy = (((hash >> 8) & 255) as f32 - 127.5) * (0.84 / 255.0);
+            let radius = 0.18 + ((hash >> 16) & 255) as f32 * (0.38 / 255.0);
+            if (dx - jx).powi(2) + (dy - jy).powi(2) < radius * radius {
+                // Pick up a nearby patch's ink, constant over the entire print.
+                return Some((
+                    (x as f32 - 3.0 * jx) / px as f32,
+                    (y as f32 - 3.0 * jy) / py as f32,
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn camo_flecktarn(u: f32, v: f32, px: i32, py: i32, seed: u32) -> usize {
+    let (u, v) = fleck_sample(u, v, px * 8, py * 8, seed ^ 0x4F35_2781)
+        .or_else(|| fleck_sample(u, v, px * 4, py * 4, seed ^ 0x2BB6_408F))
+        .unwrap_or((u, v));
+    let spots = periodic_fbm(u, v, px * 2, py * 2, 2, seed ^ 0xE462_1317);
+    if spots < 0.34 {
+        0
+    } else if spots > 0.64 {
+        1
+    } else if periodic_value_noise(u, v, px, py, seed ^ 0xBA54_70F3) < 0.57 {
+        2
+    } else {
+        3
+    }
+}
+
+// Linear interpolation on triangles keeps the cut edges straight at every scale.
+fn triangle_noise(u: f32, v: f32, px: i32, py: i32, seed: u32) -> f32 {
+    let (x0, x1, tx) = periodic_axis(u, px);
+    let (y0, y1, ty) = periodic_axis(v, py);
+    let b = hash_unit(x1, y0, seed);
+    let c = hash_unit(x0, y1, seed);
+    if tx + ty <= 1.0 {
+        let a = hash_unit(x0, y0, seed);
+        a + tx * (b - a) + ty * (c - a)
+    } else {
+        let d = hash_unit(x1, y1, seed);
+        d + (1.0 - tx) * (c - d) + (1.0 - ty) * (b - d)
+    }
+}
+
+fn camo_izlom(u: f32, v: f32, px: i32, py: i32, seed: u32) -> usize {
+    let ground = triangle_noise(u, v, px, py * 2, seed ^ 0xA938_4751);
+    let shards = triangle_noise(-u, v, px * 3, py * 5, seed ^ 0x826D_B713);
+    let chips = triangle_noise(u, v, px * 8, py * 10, seed ^ 0xBB71_34AC);
+    let cut = shards + (chips - 0.5) * 0.55;
+    if cut < 0.29 {
+        0
+    } else if cut > 0.75 || chips > 0.86 {
+        3
+    } else if ground + (chips - 0.5) * 0.28 < 0.5 {
+        1
+    } else {
+        2
+    }
+}
+
+fn camo_dubok(u: f32, v: f32, px: i32, py: i32, seed: u32) -> usize {
+    // Scallop two overlapping, elongated leaf masks in local cell units.
+    let lobes = periodic_value_noise(u, v, px * 5, py * 4, seed ^ 0x293A_B4E9);
+    let bend = periodic_value_noise(u, v, px * 3, py * 4, seed ^ 0x6293_E027);
+    let x = u + (bend - 0.5) * 0.56 / px as f32;
+    let y = v + (lobes - 0.5) * 0.42 / py as f32;
+    let leaf = periodic_fbm(x, y, px, py * 2, 2, seed ^ 0xD5ED_3721);
+    if leaf < 0.38 {
+        1
+    } else {
+        let bark = periodic_fbm(x, y, px * 2, py, 2, seed ^ 0xA252_9D87);
+        if bark > 0.66 {
+            0
+        } else if bark < 0.36 {
+            3
+        } else {
+            2
+        }
+    }
 }
 
 /// Dual-scale multi-terrain disruptive camo breaking human silhouettes across

@@ -38,8 +38,44 @@ pub(in crate::studio) fn error_text(lang: Lang, error: &str) -> Cow<'_, str> {
         "Could not sample the target's visible pixel." => {
             "Не удалось определить цвет пикселя окна."
         }
-        "Bring Rust to the foreground without overlapping windows to capture it." => {
-            "Переключитесь на Rust и уберите перекрывающие окна перед захватом."
+        "Bring the target to the foreground without overlapping windows to capture it." => {
+            "Переключитесь на целевое окно и уберите перекрывающие окна перед захватом."
+        }
+        "Display or HDR settings changed. Capture the window again."
+        | "The HDR display geometry changed. Capture the target again." => {
+            "Изменился монитор или настройки HDR. Захватите окно заново."
+        }
+        "Target changed during capture. Capture the window again." => {
+            "Во время захвата изменилось окно или пропал фокус. Захватите окно заново."
+        }
+        "Move the entire Rust window onto one display and capture again." => {
+            "Перенесите окно Rust целиком на один монитор и захватите его заново."
+        }
+        "Move the entire capture area onto one HDR display and capture again." => {
+            "Перенесите всю область захвата на один HDR-монитор и захватите окно заново."
+        }
+        "Cannot read the display's SDR white level. Capture the window again."
+        | "Windows reported no SDR white level. Check the HDR display settings." => {
+            "Windows не вернула уровень белого SDR. Проверьте настройки HDR и повторите захват."
+        }
+        "No live display image. Turn on or reconnect the monitor, then capture the window again." => {
+            "Нет изображения с экрана. Включите или переподключите монитор и захватите окно заново."
+        }
+        "No new HDR desktop image. Bring the target to the foreground and capture again."
+        | "DXGI did not return a desktop image. Capture again." => {
+            "Нет свежего HDR-кадра. Переключитесь на целевое окно и повторите захват."
+        }
+        "HDR capture stopped. Reattach the window." => {
+            "Захват HDR остановлен. Подключите окно заново."
+        }
+        "HDR capture requires an unrotated display. Use landscape orientation or turn off Windows HDR." => {
+            "Захват HDR поддерживает только мониторы без поворота. Выберите альбомную ориентацию или отключите HDR."
+        }
+        "DXGI did not deliver FP16 HDR pixels. Use borderless windowed mode or turn off Windows HDR." => {
+            "Не получен HDR-кадр FP16. Выберите оконный режим без рамки или отключите HDR в Windows."
+        }
+        _ if error.starts_with("HDR capture failed (") => {
+            return format!("Не удалось захватить HDR-кадр. Повторите захват или отключите HDR в Windows. {error}").into();
         }
         "The target window is not responding. Wait for it before capturing."
         | "The target window is not responding." => "Окно не отвечает. Дождитесь отклика.",
@@ -144,6 +180,12 @@ pub(in crate::studio) fn error_text(lang: Lang, error: &str) -> Cow<'_, str> {
         "The artwork has no paintable pixels in the box. Check fit, transparency and the silhouette." => {
             "В рамке нечего наносить. Проверьте размещение, прозрачность и силуэт."
         }
+        "Black & Grey needs a brush measurement and at least two neutral inks in the Tattoo Chair." => {
+            "Для Black & Grey нужны замер кисти и хотя бы два оттенка серого в палитре тату-кресла."
+        }
+        "Only highlights remain. Turn off Skin highlights to paint the light areas." => {
+            "Весь эскиз попал в блики. Отключите «Тату: блики без чернил», чтобы нанести светлые участки."
+        }
         "Rust editor missing or changed. Input halted. Check the palette and Size slider before resuming." => {
             "Редактор Rust закрыт или изменился. Ввод остановлен. Перед продолжением проверьте палитру и ползунок «Размер»."
         }
@@ -153,14 +195,32 @@ pub(in crate::studio) fn error_text(lang: Lang, error: &str) -> Cow<'_, str> {
         "Rust editor capture is too old. Check window responsiveness before resuming." => {
             "Кадр редактора Rust устарел. Перед продолжением проверьте, что окно отвечает."
         }
+        "Switch Rust to the English keyboard layout for HEX input." => {
+            "Для ввода HEX переключите раскладку в окне Rust на английскую."
+        }
+        "The Rust HEX field is not selected. No color was typed." => {
+            "Поле HEX в Rust не выделено. Ввод цвета отменён."
+        }
+        "Rust did not confirm the requested HEX color. Check the picker and English keyboard layout." => {
+            "Цвет в Rust не совпал с нужным HEX. Проверьте палитру и английскую раскладку."
+        }
         "Cannot confirm the selected color. Check for one selection frame on the requested swatch and recapture the palette if needed." => {
             "Не удалось подтвердить выбранный цвет. Проверьте, что рамкой выделена только нужная ячейка. При необходимости захватите палитру заново."
+        }
+        "Cannot confirm square brush #4. Check for one selection frame on slot #4 and recapture the brush row if needed." => {
+            "Не удалось подтвердить квадратную кисть №4. Проверьте, что выделена только она, и обновите захват."
         }
         "Cannot confirm hard brush #3. Check for one selection frame on slot #3 and recapture the brush row if needed." => {
             "Не удалось подтвердить твёрдую кисть №3. Проверьте, что рамкой выделен только третий слот. При необходимости захватите панель кистей заново."
         }
+        "Orbit detected a repeated view. Reset the camera and capture the Tattoo Chair again." => {
+            "Круговое нанесение: ракурс повторился. Сбросьте камеру и заново захватите тату-кресло."
+        }
         "Rust did not change the view. Check Num Lock and the Tattoo Chair." => {
             "Ракурс не изменился. Проверьте Num Lock и окно тату-кресла."
+        }
+        "Cannot confirm T-pose. Select it with CyclePose and capture the Tattoo Chair again." => {
+            "Не удалось подтвердить Т-позу. Выберите её кнопкой CyclePose и заново захватите тату-кресло."
         }
         "Orbit could not frame the model safely. Reset the view and capture the Tattoo Chair again." => {
             "Не удалось безопасно выделить модель. Выровняйте вид и заново захватите тату-кресло."
@@ -197,6 +257,9 @@ pub(in crate::studio) fn error_text(lang: Lang, error: &str) -> Cow<'_, str> {
         }
         "Checkpoint progress belongs to a different plan." => {
             "Сохранённый прогресс относится к другому плану."
+        }
+        "Checkpoint progress changed. Review the saved position before resuming." => {
+            "Прогресс изменился. Перед продолжением проверьте сохранённую позицию."
         }
         "Checkpoint cursor is not resumable." => "Нельзя продолжить с сохранённой позиции.",
         "Checkpoint progress cannot move backwards." => {
@@ -289,6 +352,7 @@ fn detailed_error(error: &str) -> Cow<'_, str> {
         "Cannot read checkpoint progress" => "Не удалось прочитать прогресс",
         "Invalid checkpoint progress" => "Некорректные данные о прогрессе",
         "Cannot save checkpoint" => "Не удалось сохранить контрольную точку",
+        "Cannot delete checkpoint" => "Не удалось удалить контрольную точку",
         "Cannot create checkpoint directory" => "Не удалось создать папку контрольных точек",
         "Cannot read checkpoint" => "Не удалось прочитать контрольную точку",
         "Incompatible or damaged checkpoint. Older plans lack target identity" => {

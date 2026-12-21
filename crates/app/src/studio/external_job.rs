@@ -1,9 +1,12 @@
 mod eta;
-mod guard;
+pub(super) mod guard;
+#[cfg(test)]
+mod orbit_tests;
 
 use std::{
     borrow::Cow,
-    collections::VecDeque,
+    collections::{VecDeque, hash_map::DefaultHasher},
+    hash::{Hash, Hasher},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -32,7 +35,9 @@ use super::session::{CheckpointTarget, CheckpointWriter, PaintCheckpoint};
 use super::session::{
     TIMELAPSE_MAX_FRAMES, TimelapseFrames, encode_timelapse_gif, timelapse_output_path,
 };
-use crate::external_win::{DesktopTarget, Geometry, Point, SpeedPreset, SpeedProfile, TattooView};
+use crate::external_win::{
+    DesktopTarget, Geometry, Point, SliderMode, SpeedPreset, SpeedProfile, TattooView,
+};
 use guard::{Selection, Watchdog, capture_editor};
 
 #[derive(Clone, Copy)]
@@ -40,6 +45,12 @@ pub(super) enum Command {
     StartResume,
     ArmStartResume,
     Pause,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PickerInput {
+    pub inks: external::InkPicker,
+    pub sample: Point,
 }
 
 pub(super) struct CheckpointResume {
@@ -78,6 +89,8 @@ pub(super) struct Config {
     pub editor: Option<EditorKind>,
     pub canvas: Canvas,
     pub brush: u32,
+    pub fixed_diameter: Option<u32>,
+    pub measured_fixed: bool,
     pub brush_slider: Option<[Point; 2]>,
     pub verify_brush_slider: bool,
     pub brush_points: [Option<Point>; 2],
@@ -95,6 +108,7 @@ pub(super) struct Config {
     pub body_mask: Option<Arc<Mask>>,
     pub artwork_fit: ArtworkFit,
     pub swatches: Vec<Swatch>,
+    pub picker: Option<PickerInput>,
     pub mode: Mode,
     pub artwork: Option<Arc<RgbaImage>>,
     pub delay: Duration,
@@ -128,12 +142,15 @@ enum Detail {
     Running,
     Paused,
     StoppedBeforeStart,
-    Stopped,
+    Stopped {
+        view: Option<usize>,
+        reason: Option<String>,
+    },
     Completed,
+    Surveying(usize),
     Turning(usize),
     PaintingView(usize),
     OrbitCompleted,
-    OrbitStopped(String),
     Error(String),
 }
 
@@ -231,11 +248,28 @@ impl Progress {
                 "Stopped before sending strokes.",
             )
             .into(),
-            Detail::Stopped => format!(
-                "{}: {sent}.",
-                tr(lang, "Остановлено. Штрихов", "Stopped. Strokes sent")
-            )
-            .into(),
+            Detail::Stopped { view, reason } => {
+                let mut text = if let Some(view) = view {
+                    let pass = view + 1;
+                    if lang.is_ru() {
+                        format!(
+                            "Круговое нанесение остановлено на проходе {pass}/{views}. Штрихов: {sent}."
+                        )
+                    } else {
+                        format!("Orbit stopped on pass {pass}/{views}. Strokes sent: {sent}.")
+                    }
+                } else {
+                    format!(
+                        "{}: {sent}.",
+                        tr(lang, "Остановлено. Штрихов", "Stopped. Strokes sent")
+                    )
+                };
+                if let Some(error) = reason {
+                    text.push(' ');
+                    text.push_str(&error_text(lang, error));
+                }
+                text.into()
+            }
             Detail::Completed => {
                 let seconds = self.elapsed.as_secs_f64();
                 if lang.is_ru() {
@@ -244,6 +278,11 @@ impl Progress {
                     format!("Finished {sent} strokes in {seconds:.1} s. Verify coverage before saving.")
                 }.into()
             }
+            Detail::Surveying(view) => format!(
+                "{} {view}/{views}…",
+                tr(lang, "Сверяем ракурсы до нанесения", "Checking views before painting")
+            )
+            .into(),
             Detail::Turning(view) => format!(
                 "{} {view}/{views}…",
                 tr(lang, "Переход к проходу", "Preparing pass")
@@ -262,21 +301,11 @@ impl Progress {
                     tr(lang, "Штрихов", "Strokes"),
                     tr(
                         lang,
-                        "Пройдены 4 ракурса на трёх уровнях. Проверьте руки и ступни перед сохранением.",
-                        "Painted four angles at three heights. Check hands and feet before saving.",
+                        "Пройдены 4 ракурса на трёх уровнях. Скрытые участки не проверены. Перед сохранением проверьте стыки, кисти и ступни.",
+                        "Painted four angles at three heights. Hidden areas are unverified. Check seams, hands and feet before saving.",
                     )
                 ).into()
             }
-            Detail::OrbitStopped(error) => format!(
-                "{} ({sent}): {}",
-                tr(
-                    lang,
-                    "Круговое нанесение остановлено. Штрихов",
-                    "Orbit stopped. Strokes sent"
-                ),
-                error_text(lang, error),
-            )
-            .into(),
             Detail::Error(error) => error_text(lang, error),
         }
     }
@@ -375,7 +404,6 @@ impl Job {
         exports: &TimelapseExports,
     ) -> Result<Self, String> {
         let exports = exports.clone();
-        stop.store(false, Ordering::Release);
         let ctx = ctx.clone();
         let status = Arc::new(Mutex::new(Progress::default()));
         let handle = Arc::clone(&status);
@@ -402,7 +430,6 @@ impl Job {
                     drop(progress);
                     ctx.request_repaint();
                 }
-                interrupt.store(false, Ordering::Release);
             })
             .map_err(|error| format!("Cannot start external painting worker: {error}"))?;
         Ok(Self {
@@ -447,11 +474,10 @@ fn run(
 ) -> Result<(), String> {
     let mut prepared = match config.prepared.take() {
         Some(view) => view,
-        None => prepare_view(&config)?,
+        None => prepare_view(&config, None)?,
     };
     if config.orbit.is_none() {
         config.artwork = None;
-        config.body_mask = None;
     }
     let mut bucket = config
         .bucket_tool
@@ -471,7 +497,7 @@ fn run(
     let expected_target = config
         .orbit
         .is_none()
-        .then(|| Arc::new(prepared.plan.preview().clone()));
+        .then(|| Arc::new(prepared.take_verification_ink()));
     let profile = SpeedProfile::preset(config.speed_preset);
     let mut total_strokes = prepared.plan.strokes.len();
     let mut details = Detail::Ready;
@@ -483,7 +509,9 @@ fn run(
     let mut last_checkpoint_cursor = execution.cursor();
 
     let mut capture = CaptureSchedule::default();
-    let mut view = 0;
+    let mut orbit_sequence = OrbitSequence::default();
+    let mut references = VecDeque::new();
+    let mut surveying = config.orbit.is_some();
     let mut orbit_initialized = false;
     let mut finished_strokes = 0;
     let mut elapsed_views = Duration::ZERO;
@@ -491,7 +519,9 @@ fn run(
     let mut watchdog = Watchdog::default();
 
     loop {
-        let before = execution.status().state;
+        let prior = execution.status();
+        let before = prior.state;
+        let prior_elapsed = prior.elapsed;
         let mut started = false;
         if stop.load(Ordering::Acquire) {
             execution.stop();
@@ -559,6 +589,17 @@ fn run(
                 }
             }
         }
+        // Check after the focus handoff, not just when the preview was built.
+        // On conflict, leave the newer files alone even during stop cleanup.
+        if started
+            && let Some(writer) = &checkpoint.writer
+            && let Err(error) =
+                writer.verify_resume(execution.cursor(), prior_elapsed.as_millis() as u64)
+        {
+            execution.interrupt(error);
+            execution.stop();
+            config.checkpoint_target = None;
+        }
         let now = Instant::now();
         if execution.status().state == ExecutionState::Running {
             let dispatch_due = now >= next_dispatch && now >= not_before;
@@ -581,12 +622,58 @@ fn run(
                 if let Some(orbit) = config.orbit
                     && !orbit_initialized
                 {
-                    if let Err(error) = capture_orbit_view(&mut config, orbit, view, stop)
-                        .and_then(|()| prepare_view(&config))
-                        .map(|first| prepared = first)
-                    {
-                        stop_orbit(ctx, output, error, finished_strokes, elapsed_views);
-                        return Ok(());
+                    let result = capture_orbit_view(&mut config, orbit, &mut orbit_sequence, stop)
+                        .and_then(|frame| {
+                            let mask = config.body_mask.as_ref().ok_or(BAD_FRAMING)?;
+                            if surveying {
+                                references.push_back(OrbitReference::new(mask, &frame));
+                                return Ok(None);
+                            }
+                            let reference = references.pop_front().ok_or(BAD_FRAMING)?;
+                            let remaining = reference.unpainted(mask, &frame)?;
+                            let view =
+                                prepare_masked_view(&config, Some(&frame), Some(&remaining))?;
+                            if view.plan.strokes.is_empty() && finished_strokes == 0 {
+                                return Err(external::ExternalError::NoPaintablePixels.to_string());
+                            }
+                            Ok(Some(view))
+                        });
+                    match result {
+                        Ok(None) => {
+                            // Return to the command loop between views, including during
+                            // the survey. Neither the stroke count nor the GIF advances.
+                            surveying = orbit_sequence.advance();
+                            if !surveying {
+                                orbit_sequence = OrbitSequence::default();
+                            }
+                            *output.lock().unwrap() = Progress {
+                                state: ExecutionState::Running,
+                                detail: if surveying {
+                                    Detail::Surveying(orbit_sequence.view + 1)
+                                } else {
+                                    Detail::Turning(1)
+                                },
+                                orbit_fraction: Some(0.0),
+                                preparing: surveying,
+                                ..Progress::default()
+                            };
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        Ok(Some(view))
+                            if view.plan.strokes.is_empty() && orbit_sequence.advance() =>
+                        {
+                            // A previous angle already covered this part. Keep the
+                            // running transition until we reach a non-empty view.
+                            continue;
+                        }
+                        Ok(Some(view)) => prepared = view,
+                        Err(error) => {
+                            *output.lock().unwrap() =
+                                orbit_sequence.stopped(error, finished_strokes, elapsed_views);
+                            ctx.request_repaint();
+                            return Ok(());
+                        }
                     }
                     orbit_initialized = true;
                     watchdog.swatch = None;
@@ -627,7 +714,9 @@ fn run(
                     } else {
                         hb
                     };
-                    match click_ui(&config, pt, stop) {
+                    match click_ui(&config, pt, stop)
+                        .and_then(|_| guard::after_brush_click(&config))
+                    {
                         Ok(()) => hard_brush_done = true,
                         Err(reason) => {
                             execution.interrupt(reason);
@@ -658,7 +747,7 @@ fn run(
                 }
 
                 let cur = execution.cursor();
-                if cur >= last_checkpoint_cursor + 25
+                if (cur >= last_checkpoint_cursor + 25 || (last_checkpoint_cursor == 0 && cur > 0))
                     && cur < total_strokes
                     && execution.status().state == ExecutionState::Running
                 {
@@ -674,18 +763,21 @@ fn run(
         {
             recording.capture(&config);
         }
-        if config.orbit.is_some() && state == ExecutionState::Completed && view + 1 < ORBIT_VIEWS {
+        if config.orbit.is_some() && state == ExecutionState::Completed && orbit_sequence.advance()
+        {
             elapsed_views += status.elapsed;
             finished_strokes += status.completed_strokes;
-            view += 1;
             orbit_initialized = false;
-            let mut progress = output.lock().unwrap();
-            progress.sent = finished_strokes;
-            progress.total = finished_strokes + total_strokes;
-            progress.elapsed = elapsed_views;
-            progress.orbit_fraction = Some(view as f32 / ORBIT_VIEWS as f32);
-            progress.detail = Detail::Turning(view + 1);
-            drop(progress);
+            *output.lock().unwrap() = Progress {
+                state: ExecutionState::Running,
+                sent: finished_strokes,
+                total: finished_strokes,
+                elapsed: elapsed_views,
+                orbit_fraction: Some(orbit_sequence.fraction(0.0)),
+                detail: Detail::Turning(orbit_sequence.view + 1),
+                preparing: false,
+                ..Progress::default()
+            };
             ctx.request_repaint();
             execution = Execution::new(Arc::clone(&prepared.plan));
             execution.start();
@@ -715,10 +807,10 @@ fn run(
             let delivered = finished_strokes + status.completed_strokes;
             if final_state {
                 if state == ExecutionState::Completed {
-                    if config.checkpoint_target.is_some() {
-                        PaintCheckpoint::clear();
+                    if let Some(writer) = &checkpoint.writer {
+                        checkpoint.error = writer.finish().err();
                     }
-                } else {
+                } else if before != ExecutionState::Paused || started {
                     checkpoint.save(&config, &prepared, &execution);
                 }
             }
@@ -726,14 +818,23 @@ fn run(
             let detail = match state {
                 ExecutionState::Completed if config.orbit.is_some() => Detail::OrbitCompleted,
                 ExecutionState::Completed => Detail::Completed,
-                ExecutionState::Stopped => Detail::Stopped,
+                ExecutionState::Stopped => Detail::Stopped {
+                    view: config.orbit.map(|_| orbit_sequence.view),
+                    reason: status.interruption_reason.map(str::to_owned),
+                },
                 ExecutionState::Paused if matches!(details, Detail::Armed | Detail::Expired) => {
                     details.clone()
                 }
                 _ => status.interruption_reason.map_or_else(
                     || {
                         if config.orbit.is_some() && state == ExecutionState::Running {
-                            Detail::PaintingView(view)
+                            if surveying {
+                                Detail::Surveying(orbit_sequence.view + 1)
+                            } else if orbit_initialized {
+                                Detail::PaintingView(orbit_sequence.view)
+                            } else {
+                                Detail::Turning(orbit_sequence.view + 1)
+                            }
                         } else {
                             details.clone()
                         }
@@ -741,7 +842,12 @@ fn run(
                     |error| Detail::Error(error.to_owned()),
                 ),
             };
-            let observed_eta = eta.remaining(&config, &prepared, &status);
+            let turning = config.orbit.is_some() && !orbit_initialized;
+            let observed_eta = if turning {
+                Duration::ZERO
+            } else {
+                eta.remaining(&config, &prepared, &status)
+            };
             *output.lock().unwrap() = Progress {
                 state,
                 sent: delivered,
@@ -753,10 +859,9 @@ fn run(
                 detail,
                 preparing: false,
                 armed: arm_until.is_some(),
-                orbit_fraction: config.orbit.map(|_| {
-                    let progress = status.completed_strokes as f32 / status.total_strokes as f32;
-                    (view as f32 + progress) / ORBIT_VIEWS as f32
-                }),
+                orbit_fraction: config
+                    .orbit
+                    .map(|_| orbit_sequence.fraction(status.progress)),
                 expected_target: expected_target.clone(),
             };
             last_publish = Some(Instant::now());
@@ -788,7 +893,15 @@ fn run(
     }
 }
 
-pub(super) fn prepare_view(config: &Config) -> Result<Prepared, String> {
+pub(super) fn prepare_view(config: &Config, frame: Option<&RgbaImage>) -> Result<Prepared, String> {
+    prepare_masked_view(config, frame, None)
+}
+
+fn prepare_masked_view(
+    config: &Config,
+    frame: Option<&RgbaImage>,
+    unpainted: Option<&Mask>,
+) -> Result<Prepared, String> {
     let mut options = PrepareOptions::new(
         config.canvas,
         config.brush,
@@ -796,6 +909,7 @@ pub(super) fn prepare_view(config: &Config) -> Result<Prepared, String> {
         config.mode,
         config.coarse_radius,
     );
+    options.picker = config.picker.map(|p| p.inks);
     options.quality = config.quality;
     options.dither = config.dither;
     options.ordered_dither = config.ordered_dither;
@@ -808,19 +922,41 @@ pub(super) fn prepare_view(config: &Config) -> Result<Prepared, String> {
     options.alpha_threshold = config.alpha_threshold.max(1);
     options.artwork_fit = config.artwork_fit;
     options.brush_range = config.brush_range;
+    options.fixed_diameter = config.fixed_diameter;
+    if config.measured_fixed {
+        options.layer_stroke_limit = Some(super::session::MAX_CHECKPOINT_STROKES);
+        options.stacked_band = config.orbit.is_some();
+    }
+    if options.brush_shape == BrushShape::Square
+        && config
+            .brush_range
+            .is_some_and(|r| r.min_diameter_px <= config.brush as f32)
+        && config.substrate.is_none()
+        && config.overlap == 1.0
+    {
+        options.square_timing = Some(super::external_paint::preflight::plan_timing(
+            config,
+            config.brush,
+        ));
+    }
     options.substrate = config.substrate;
     options.skin_tint = config.skin_tint;
+    if config.editor == Some(EditorKind::TattooChair) {
+        options.skin_capture = frame.map(|image| (image, config.geometry.origin));
+    }
     options.overlap = config.overlap;
-    options.body_mask = config.body_mask.as_ref().map(|mask| BodyMask {
+    let capture_mask = |mask| BodyMask {
         mask,
         space: MaskSpace::Capture {
             origin: config.geometry.origin,
         },
-    });
+    };
+    options.body_mask = config.body_mask.as_deref().map(capture_mask);
+    options.unpainted = unpainted.map(capture_mask);
     let prepared = external::prepare_with_options(config.artwork.as_deref(), &options)
         .map_err(|error| error.to_string())?;
-    if prepared.plan.strokes.is_empty() {
-        return Err("The artwork has no paintable pixels in the box. Check fit, transparency and the silhouette.".into());
+    if prepared.plan.strokes.is_empty() && unpainted.is_none() {
+        return Err(external::ExternalError::NoPaintablePixels.to_string());
     }
     Ok(prepared)
 }
@@ -852,23 +988,116 @@ impl CaptureSchedule {
     }
 }
 
-pub(super) fn view_changed(a: &RgbaImage, b: &RgbaImage, viewport_right: u32) -> bool {
-    if a.dimensions() != b.dimensions() {
-        return false;
+const UNCHANGED_VIEW: &str = "Rust did not change the view. Check Num Lock and the Tattoo Chair.";
+const REPEATED_VIEW: &str =
+    "Orbit detected a repeated view. Reset the camera and capture the Tattoo Chair again.";
+
+#[derive(Default)]
+struct OrbitSequence {
+    view: usize,
+    // Recognize a return to an earlier view both before and after it received ink.
+    captures: [[u64; 2]; ORBIT_VIEWS],
+}
+
+impl OrbitSequence {
+    fn axis(&self) -> TattooView {
+        AXES[self.view % AXES.len()]
     }
-    let w = viewport_right.min(a.width());
-    let h = a.height();
-    let mut changed = 0;
-    for row in 0..32 {
-        let y = h / 8 + row * (h - h / 8) / 32;
-        for col in 0..40 {
-            let x = col * w / 40;
-            let a = a.get_pixel(x, y).0;
-            let b = b.get_pixel(x, y).0;
-            changed += (0..3).any(|i| a[i].abs_diff(b[i]) > 18) as usize;
+
+    fn band(&self) -> Band {
+        BANDS[self.view / AXES.len()].0
+    }
+
+    fn pan(&self, height: u32) -> Option<i32> {
+        self.view.is_multiple_of(AXES.len()).then(|| {
+            let counts = BANDS[self.view / AXES.len()].1;
+            (height * counts / 1080) as i32
+        })
+    }
+
+    fn advance(&mut self) -> bool {
+        if self.view + 1 == ORBIT_VIEWS {
+            return false;
+        }
+        self.view += 1;
+        true
+    }
+
+    fn fraction(&self, current: f32) -> f32 {
+        (self.view as f32 + current) / ORBIT_VIEWS as f32
+    }
+
+    fn stopped(&self, error: String, sent: usize, elapsed: Duration) -> Progress {
+        Progress {
+            state: ExecutionState::Stopped,
+            sent,
+            total: sent,
+            elapsed,
+            preparing: false,
+            detail: Detail::Stopped {
+                view: Some(self.view),
+                reason: Some(error),
+            },
+            orbit_fraction: Some(self.fraction(0.0)),
+            ..Progress::default()
         }
     }
-    changed * 60 >= 40 * 32
+
+    fn inspect(
+        &mut self,
+        before: &RgbaImage,
+        frame: &RgbaImage,
+        sidebar_x: u32,
+        previous: Option<&Mask>,
+    ) -> Result<OrbitFrame, String> {
+        if before.dimensions() != frame.dimensions() {
+            return Err(BAD_FRAMING.into());
+        }
+        let fit = OrbitFrame::for_pass(frame, sidebar_x, self.band())?;
+        let w = sidebar_x.min(frame.width());
+        let h = frame.height();
+        let mut old = DefaultHasher::new();
+        let mut new = DefaultHasher::new();
+        let mut changed = 0;
+        // A panel can extend left of sidebar_x. Only count changes on the model
+        // or where it used to be, retaining the slim-profile change threshold.
+        for row in 0..32 {
+            let y = h / 8 + row * (h - h / 8) / 32;
+            for col in 0..40 {
+                let x = col * w / 40;
+                let point = [x as i32, y as i32];
+                let was = self.view != 0 && previous.is_some_and(|mask| mask.at_screen(point));
+                let now = fit.mask.at_screen(point);
+                if !was && !now {
+                    continue;
+                }
+                let a = before.get_pixel(x, y).0;
+                let b = frame.get_pixel(x, y).0;
+                if was {
+                    (point, &a[..3]).hash(&mut old);
+                }
+                if now {
+                    (point, &b[..3]).hash(&mut new);
+                }
+                changed += usize::from((0..3).any(|i| a[i].abs_diff(b[i]) > 18));
+            }
+        }
+        let fingerprint = new.finish();
+        if self.view != 0 {
+            self.captures[self.view - 1][1] = old.finish();
+            if changed * 60 < 40 * 32 {
+                return Err(UNCHANGED_VIEW.into());
+            }
+            if self.captures[..self.view]
+                .iter()
+                .any(|pair| pair.contains(&fingerprint))
+            {
+                return Err(REPEATED_VIEW.into());
+            }
+        }
+        self.captures[self.view][0] = fingerprint;
+        Ok(fit)
+    }
 }
 
 const BAD_FRAMING: &str =
@@ -879,7 +1108,83 @@ struct OrbitFrame {
     rect: PixelRect,
 }
 
+// A single patch of skin can be visible from multiple directions and heights.
+// Keep only samples inside each silhouette, never a set of full desktop frames.
+struct OrbitReference {
+    mask: Arc<Mask>,
+    colors: Vec<[u8; 3]>,
+}
+
+impl OrbitReference {
+    fn new(mask: &Arc<Mask>, frame: &RgbaImage) -> Self {
+        let colors = mask
+            .marked
+            .iter()
+            .enumerate()
+            .filter(|&(_, &inside)| inside)
+            .map(|(i, _)| Self::sample(frame, mask, i))
+            .collect();
+        Self {
+            mask: Arc::clone(mask),
+            colors,
+        }
+    }
+
+    fn sample(frame: &RgbaImage, mask: &Mask, index: usize) -> [u8; 3] {
+        let [w, h] = mask.size;
+        let i = index as u32;
+        let center = |cell: u32, span: u32, count: u32| ((2 * cell + 1) * span) / (2 * count);
+        let x = mask.bounds.left + center(i % w, mask.bounds.width(), w);
+        let y = mask.bounds.top + center(i / w, mask.bounds.height(), h);
+        let [r, g, b, _] = frame.get_pixel(x, y).0;
+        [r, g, b]
+    }
+
+    fn unpainted(self, live: &Mask, frame: &RgbaImage) -> Result<Mask, String> {
+        if self.mask.bounds != live.bounds
+            || self.mask.size != live.size
+            || !same_view(&self.mask, live)
+        {
+            return Err(BAD_FRAMING.into());
+        }
+        // Keep the full live silhouette for camera checks and artwork placement.
+        // Only the planning mask loses cells. Existing tattoos present in both
+        // captures are not evidence of paint applied during this orbit.
+        let mut remaining = Arc::unwrap_or_clone(self.mask);
+        let mut colors = self.colors.into_iter();
+        for (i, inside) in remaining.marked.iter_mut().enumerate() {
+            if *inside {
+                let base = colors.next().expect("one sample per marked cell");
+                *inside = live.marked[i]
+                    && Self::sample(frame, live, i)
+                        .into_iter()
+                        .zip(base)
+                        .all(|(now, old)| now.abs_diff(old) < 16);
+            }
+        }
+        Ok(remaining)
+    }
+}
+
 impl OrbitFrame {
+    fn canvas(&self, origin: Point, measured_fixed: bool) -> Result<Canvas, String> {
+        // Framing checks use the original silhouette. Align measured stamps
+        // to the surviving span, not to the discarded grazing-edge columns.
+        let rect = if measured_fixed {
+            vision::suggest_mask_zone_placement(&self.mask, BodyZone::FullBody)
+                .ok_or(BAD_FRAMING)?
+        } else {
+            self.rect
+        };
+        Ok(Canvas {
+            first: [origin[0] + rect.left as i32, origin[1] + rect.top as i32],
+            last: [
+                origin[0] + rect.right as i32 - 1,
+                origin[1] + rect.bottom as i32 - 1,
+            ],
+        })
+    }
+
     fn detect(frame: &RgbaImage, sidebar_x: u32) -> Result<Self, String> {
         vision::detect_body_silhouette(frame, Some(sidebar_x))
             .and_then(Self::from_mask)
@@ -901,10 +1206,21 @@ impl OrbitFrame {
         } else {
             PixelRect::new(w / 4, h / 10, w * 3 / 4, h)
         };
-        let mut mask = vision::extract_body_mask(frame, bounds);
+        // The hip crop cuts through the preceding pass. Use the surrounding
+        // skin for segmentation only, never expand the painting region.
+        let context = if band == Band::Hips { h / 20 } else { 0 };
+        let mut mask = vision::extract_body_band(frame, bounds, context);
         let rect =
             vision::suggest_mask_zone_placement(&mask, BodyZone::FullBody).ok_or(BAD_FRAMING)?;
-        let area = mask.marked.iter().filter(|&&inside| inside).count();
+        // A small toolbar fragment above the feet can give a feet-only view
+        // a tall bounding box. Require actual foreground through the band.
+        let mut occupied_rows = 0;
+        let mut area = 0;
+        for row in mask.marked.chunks_exact(mask.size[0] as usize) {
+            let width = row.iter().filter(|&&inside| inside).count();
+            occupied_rows += usize::from(width > 0);
+            area += width;
+        }
         let min_width = if band == Band::Legs { h / 16 } else { h / 8 };
         let min_area_div = if band == Band::Legs { 40 } else { 20 };
         if rect.top > bounds.top + bounds.height() / 9
@@ -912,6 +1228,7 @@ impl OrbitFrame {
             || rect.left <= bounds.left
             || rect.right >= bounds.right
             || rect.width() < min_width
+            || occupied_rows * 3 < mask.size[1] as usize * 2
             || area * min_area_div < mask.marked.len()
             || area * 2 > mask.marked.len()
         {
@@ -954,7 +1271,7 @@ impl OrbitFrame {
         let touches_left = rect.left < viewport.left + margin;
         let touches_right = rect.right + margin > viewport.right;
         if touches_left || touches_right {
-            if !is_t_pose_rect(rect)
+            if !has_outstretched_arms(&mask, rect)
                 || left_touch_rows * 4 > rect_rows
                 || right_touch_rows * 4 > rect_rows
             {
@@ -1013,19 +1330,33 @@ fn erode_grazing_edges(mask: &mut Mask) {
     }
 }
 
-/// T-pose stretches arms outward so body width reaches >= 72% of its height.
-fn is_t_pose_rect(rect: PixelRect) -> bool {
-    rect.height() > 0 && rect.width() * 100 >= rect.height() * 72
+// A waist crop with lowered hands can be wider than 72% of its height.
+// Look for a sustained horizontal span across both arms, then a narrower torso.
+fn has_outstretched_arms(mask: &Mask, rect: PixelRect) -> bool {
+    let (w, h) = (rect.width(), rect.height());
+    if w * 100 < h * 72 {
+        return false;
+    }
+    let coverage = |row: u32| {
+        let y = (rect.top + row * h / 50) as i32;
+        (0..20)
+            .filter(|i| mask.at_screen([(rect.left + (2 * i + 1) * w / 40) as i32, y]))
+            .count()
+    };
+    let waist = coverage(38);
+    let mut previous = false;
+    for row in 6..32 {
+        let width = coverage(row);
+        let spread = width >= 16 && width * 2 > waist * 3;
+        if spread && previous {
+            return true;
+        }
+        previous = spread;
+    }
+    false
 }
 
-/// Clicks the top-bar CyclePose button up to 3 times at Orbit start until the
-/// detected character silhouette spreads into T-pose (`width >= 0.72 * height`).
-fn ensure_t_pose(
-    config: &Config,
-    sidebar_x: u32,
-    pose_pt: Point,
-    stop: &AtomicBool,
-) -> Result<(), String> {
+fn ensure_t_pose(config: &Config, sidebar_x: u32, stop: &AtomicBool) -> Result<(), String> {
     for attempt in 0..=3 {
         if stop.load(Ordering::Acquire) {
             return Err("Emergency stop requested.".into());
@@ -1033,65 +1364,58 @@ fn ensure_t_pose(
         let frame = capture_editor(config, Selection::Editor)?;
         if let Some(mask) = vision::detect_body_silhouette(&frame, Some(sidebar_x))
             && let Some(rect) = vision::suggest_mask_zone_placement(&mask, BodyZone::FullBody)
-            && is_t_pose_rect(rect)
+            && has_outstretched_arms(&mask, rect)
         {
             return Ok(());
         }
-        if attempt < 3 {
-            click_ui(config, pose_pt, stop)?;
-            thread::sleep(Duration::from_millis(350));
-        }
+        let Some(pose_pt) = config.pose_tool.filter(|_| attempt < 3) else {
+            break;
+        };
+        click_ui(config, pose_pt, stop)?;
+        thread::sleep(Duration::from_millis(350));
     }
-    Ok(())
+    Err(
+        "Cannot confirm T-pose. Select it with CyclePose and capture the Tattoo Chair again."
+            .into(),
+    )
 }
 
 fn capture_orbit_view(
     config: &mut Config,
     orbit: Orbit,
-    index: usize,
+    sequence: &mut OrbitSequence,
     stop: &AtomicBool,
-) -> Result<(), String> {
+) -> Result<RgbaImage, String> {
     let before = capture_editor(config, Selection::Editor)?;
     let target = &config.target;
     let geometry = config.geometry;
-    if index == 0 {
+    if sequence.view == 0 {
         target.tattoo_view(geometry, TattooView::Reset, stop)?;
         guard::verify(config, Selection::Editor)?;
         target.widen_viewport(geometry, orbit.sidebar_x, stop)?;
-        if config.auto_t_pose
-            && let Some(pose_pt) = config.pose_tool
-        {
-            ensure_t_pose(config, orbit.sidebar_x, pose_pt, stop)?;
+        if config.auto_t_pose {
+            ensure_t_pose(config, orbit.sidebar_x, stop)?;
         }
     }
-    let (band, counts) = BANDS[index / AXES.len()];
-    target.tattoo_view(geometry, AXES[index % AXES.len()], stop)?;
-    if index.is_multiple_of(AXES.len()) {
+    target.tattoo_view(geometry, sequence.axis(), stop)?;
+    if let Some(pan) = sequence.pan(geometry.size[1]) {
         guard::verify(config, Selection::Editor)?;
-        target.pan_tattoo(
-            geometry,
-            orbit.sidebar_x,
-            (geometry.size[1] * counts / 1080) as i32,
-            stop,
-        )?;
+        target.pan_tattoo(geometry, orbit.sidebar_x, pan, stop)?;
     }
     let frame = capture_editor(config, Selection::Editor)?;
-    if index != 0 && !view_changed(&before, &frame, orbit.sidebar_x) {
-        return Err("Rust did not change the view. Check Num Lock and the Tattoo Chair.".into());
-    }
-    let fit = OrbitFrame::for_pass(&frame, orbit.sidebar_x, band)?;
-    config.orbit = Some(Orbit { band, ..orbit });
-    let rect = fit.rect;
-    let origin = config.geometry.origin;
-    config.canvas = Canvas {
-        first: [origin[0] + rect.left as i32, origin[1] + rect.top as i32],
-        last: [
-            origin[0] + rect.right as i32 - 1,
-            origin[1] + rect.bottom as i32 - 1,
-        ],
-    };
+    let fit = sequence.inspect(
+        &before,
+        &frame,
+        orbit.sidebar_x,
+        config.body_mask.as_deref(),
+    )?;
+    config.orbit = Some(Orbit {
+        band: sequence.band(),
+        ..orbit
+    });
+    config.canvas = fit.canvas(geometry.origin, config.measured_fixed)?;
     config.body_mask = Some(Arc::new(fit.mask));
-    Ok(())
+    Ok(frame)
 }
 
 fn check_resume_view(
@@ -1099,48 +1423,40 @@ fn check_resume_view(
     initialized: bool,
     selection: Selection,
 ) -> Result<(), String> {
-    let Some(orbit) = config.orbit.filter(|_| initialized) else {
+    const MOVED: &str = "The camera moved. Stop and capture the new view before painting.";
+    if config.editor != Some(EditorKind::TattooChair)
+        || (config.orbit.is_some() && !initialized)
+        || (config.orbit.is_none() && config.body_mask.is_none())
+    {
         return guard::verify(config, selection);
-    };
-    let captured = Instant::now();
-    let frame = capture_editor(config, selection)?;
-    let current = OrbitFrame::for_pass(&frame, orbit.sidebar_x, orbit.band)?;
-    if config.body_mask.as_deref().is_some_and(|previous| {
-        let mut both = 0;
-        let mut either = 0;
-        for y in (0..frame.height() as i32).step_by(12) {
-            for x in (0..orbit.sidebar_x as i32).step_by(12) {
-                let a = current.mask.at_screen([x, y]);
-                let b = previous.at_screen([x, y]);
-                both += usize::from(a && b);
-                either += usize::from(a || b);
-            }
-        }
-        both > 0 && both * 100 >= either * 94
-    }) {
-        guard::ensure_fresh(captured)
-    } else {
-        Err("The camera moved. Stop and capture the new view before painting.".into())
     }
+    let previous = config.body_mask.as_deref().ok_or(MOVED)?;
+    guard::capture_checked(config, selection, |frame| {
+        let current = if let Some(orbit) = config.orbit {
+            OrbitFrame::for_pass(frame, orbit.sidebar_x, orbit.band)?.mask
+        } else {
+            vision::detect_body_silhouette(frame, Some(previous.bounds.right)).ok_or(MOVED)?
+        };
+        if !same_view(previous, &current) {
+            return Err(MOVED.into());
+        }
+        Ok(())
+    })?;
+    Ok(())
 }
 
-fn stop_orbit(
-    ctx: &egui::Context,
-    output: &Mutex<Progress>,
-    error: String,
-    sent: usize,
-    elapsed: Duration,
-) {
-    *output.lock().unwrap() = Progress {
-        state: ExecutionState::Stopped,
-        sent,
-        total: sent,
-        elapsed,
-        preparing: false,
-        detail: Detail::OrbitStopped(error),
-        ..Progress::default()
-    };
-    ctx.request_repaint();
+fn same_view(previous: &Mask, current: &Mask) -> bool {
+    let mut both = 0;
+    let mut either = 0;
+    for y in (0..previous.bounds.bottom.max(current.bounds.bottom) as i32).step_by(12) {
+        for x in (0..previous.bounds.right.max(current.bounds.right) as i32).step_by(12) {
+            let a = current.at_screen([x, y]);
+            let b = previous.at_screen([x, y]);
+            both += usize::from(a && b);
+            either += usize::from(a || b);
+        }
+    }
+    both > 0 && both * 100 >= either * 94
 }
 
 fn begin(execution: &mut Execution, details: &mut Detail, next_dispatch: &mut Instant) {
@@ -1290,22 +1606,26 @@ fn dispatch(
             .iter()
             .find(|swatch| swatch.color == rgb)
             .ok_or("A planned ink color is missing from calibration.")?;
-        guard::verify(config, Selection::Brush)?;
-        if config.verify_swatches {
-            let actual = config.target.sample(config.geometry, swatch.point)?;
-            if rgb
-                .iter()
-                .zip(actual)
-                .any(|(&expected, actual)| expected.abs_diff(actual) > 48)
-            {
-                return Err(
-                    "A calibrated palette swatch changed significantly. Re-capture or disable strict swatch check.".into(),
-                );
+        if config.picker.is_some() {
+            guard::enter_ink(config, *swatch, stop)?;
+        } else {
+            guard::verify(config, Selection::Brush)?;
+            if config.verify_swatches {
+                let actual = config.target.sample(config.geometry, swatch.point)?;
+                if rgb
+                    .iter()
+                    .zip(actual)
+                    .any(|(&expected, actual)| expected.abs_diff(actual) > 48)
+                {
+                    return Err(
+                        "A calibrated palette swatch changed significantly. Re-capture or disable strict swatch check.".into(),
+                    );
+                }
             }
+            config
+                .target
+                .click_ui(config.geometry, swatch.point, stop)?;
         }
-        config
-            .target
-            .click_ui(config.geometry, swatch.point, stop)?;
         watchdog.swatch = Some(*swatch);
     }
     let selection = Selection::Stroke(
@@ -1319,6 +1639,9 @@ fn dispatch(
         if let Some(track) = config.brush_slider {
             let span = track[0][0].abs_diff(track[1][0]).max(1);
             let ratio = match prepared.slider_ratio_with_overlap(stroke.radius, config.overlap) {
+                // Moving even two screen pixels inward can double a fine
+                // square stamp and overwrite the adjacent tile.
+                Some(ratio) if config.use_square_brush && config.overlap == 1.0 => ratio,
                 Some(ratio) if config.verify_brush_slider && span >= 20 => {
                     // Keep verified slider targets slightly inside the track endpoints so
                     // `slider_position_matches` uses its +/-3 px band rather than exact 1-px ends.
@@ -1335,15 +1658,17 @@ fn dispatch(
                     return Err("The planned brush size is not calibrated. Recapture the Size slider before resuming.".into());
                 }
             };
+            let mode = if !config.verify_brush_slider {
+                SliderMode::Manual
+            } else if config.use_square_brush && config.overlap == 1.0 {
+                SliderMode::SquareTiles
+            } else {
+                SliderMode::Verified
+            };
             guard::verify(config, selection)?;
-            config.target.set_slider_ratio(
-                config.geometry,
-                track,
-                ratio,
-                config.verify_brush_slider,
-                profile,
-                stop,
-            )?;
+            config
+                .target
+                .set_slider_ratio(config.geometry, track, ratio, mode, profile, stop)?;
         } else if let Some(point) = config.brush_points[usize::from(stroke.radius != 0)] {
             guard::verify(config, selection)?;
             config.target.click_ui(config.geometry, point, stop)?;
@@ -1354,14 +1679,9 @@ fn dispatch(
     if stop.load(Ordering::Acquire) {
         return Err("Emergency stop requested.".into());
     }
-    let first = prepared
-        .mapping
-        .screen(stroke.start)
-        .ok_or("Stroke start falls outside calibration.")?;
-    let last = prepared
-        .mapping
-        .screen(stroke.end)
-        .ok_or("Stroke end falls outside calibration.")?;
+    let [first, last] = prepared
+        .screen_stroke(&stroke)
+        .ok_or("Stroke falls outside calibration.")?;
     // A single tick may dispatch multiple strokes. Check at the point of use,
     // including after potentially slow UI interactions, not just once per tick.
     watchdog.before_stroke(Instant::now(), select_brush || select_color, || {
@@ -1480,21 +1800,55 @@ mod tests {
     }
 
     #[test]
+    fn resuming_on_a_moved_or_missing_silhouette_requires_a_new_capture() {
+        let body = |left: u32, right: u32| Mask {
+            bounds: PixelRect::new(0, 0, 180, 120),
+            size: [180, 120],
+            marked: (0..180 * 120)
+                .map(|p| (left..right).contains(&(p % 180)))
+                .collect(),
+        };
+        let previous = body(42, 120);
+        assert!(same_view(&previous, &body(43, 120)));
+        assert!(!same_view(&previous, &body(66, 144)));
+        assert!(!same_view(&previous, &body(0, 0)));
+    }
+
+    #[test]
     fn camera_change_ignores_toolbar_and_sidebar_but_detects_a_new_view() {
         let mut frame = RgbaImage::from_pixel(600, 400, Rgba([51, 47, 44, 255]));
+        for y in 40..380 {
+            for x in 210..270 {
+                frame.put_pixel(x, y, Rgba([155, 110, 82, 255]));
+            }
+        }
+        let mut sequence = OrbitSequence {
+            view: 5,
+            ..OrbitSequence::default()
+        };
         let first = frame.clone();
+        let previous = OrbitFrame::for_pass(&first, 460, Band::Hips).unwrap();
         for (x, y, p) in frame.enumerate_pixels_mut() {
             if x >= 460 || y < 48 {
                 *p = Rgba([240, 240, 240, 255]);
             }
         }
-        assert!(!view_changed(&first, &frame, 460));
+        assert_eq!(
+            sequence
+                .inspect(&first, &frame, 460, Some(&previous.mask))
+                .err(),
+            Some(UNCHANGED_VIEW.into())
+        );
         for y in 120..350 {
             for x in 180..300 {
                 frame.put_pixel(x, y, Rgba([191, 131, 94, 255]));
             }
         }
-        assert!(view_changed(&first, &frame, 460));
+        assert!(
+            sequence
+                .inspect(&first, &frame, 460, Some(&previous.mask))
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1578,8 +1932,15 @@ mod tests {
                 *p = Rgba([64, 72, 66, 255]);
             }
         }
-        assert!(view_changed(&front, &side, 300));
-        assert!(OrbitFrame::for_pass(&side, 300, Band::Legs).is_ok());
+        let previous = OrbitFrame::for_pass(&front, 300, Band::Legs).unwrap();
+        let mut sequence = OrbitSequence {
+            view: 9,
+            ..OrbitSequence::default()
+        };
+        let fit = sequence
+            .inspect(&front, &side, 300, Some(&previous.mask))
+            .unwrap();
+        assert_eq!(fit.rect, PixelRect::new(140, 30, 164, 280));
     }
 
     #[test]
@@ -1649,10 +2010,27 @@ mod tests {
     }
 
     #[test]
-    fn t_pose_aspect_distinguishes_arms_down_from_t_pose() {
-        assert!(!is_t_pose_rect(PixelRect::new(0, 0, 120, 400)));
-        assert!(!is_t_pose_rect(PixelRect::new(0, 0, 280, 400)));
-        assert!(is_t_pose_rect(PixelRect::new(0, 0, 288, 400)));
-        assert!(is_t_pose_rect(PixelRect::new(0, 0, 380, 400)));
+    fn waist_crop_does_not_mistake_lowered_hands_for_a_t_pose() {
+        // Same bounding box in both poses. Sample a half-resolution mask.
+        let rect = PixelRect::new(100, 40, 400, 440);
+        let pose = |raised| Mask {
+            bounds: rect,
+            size: [150, 200],
+            marked: (0..200)
+                .flat_map(|y| {
+                    (0_i32..150).map(move |x| {
+                        let dx = (x - 75).abs();
+                        dx < 29
+                            || if raised {
+                                (76..94).contains(&y)
+                            } else {
+                                y >= 76 && (dx - 30 - (y - 76) / 3).abs() <= 6
+                            }
+                    })
+                })
+                .collect(),
+        };
+        assert!(!has_outstretched_arms(&pose(false), rect));
+        assert!(has_outstretched_arms(&pose(true), rect));
     }
 }

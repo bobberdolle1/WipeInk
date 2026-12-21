@@ -2,6 +2,7 @@
 mod indicator;
 use super::{Config, Duration, EditorKind, Geometry, Instant, Point, RgbaImage, Swatch, vision};
 use crate::external_win::TargetKind;
+use std::sync::atomic::AtomicBool;
 
 const MISSING: &str = "Rust editor missing or changed. Input halted. Check the palette and Size slider before resuming.";
 const UNREADABLE: &str = "Cannot read the Rust editor. Input halted. Uncover the game and check the editor before resuming.";
@@ -11,13 +12,18 @@ const WRONG_COLOR: &str = "Cannot confirm the selected color. Check for one sele
 const WRONG_BRUSH: &str = "Cannot confirm hard brush #3. Check for one selection frame on slot #3 and recapture the brush row if needed.";
 const WRONG_SQUARE_BRUSH: &str = "Cannot confirm square brush #4. Check for one selection frame on slot #4 and recapture the brush row if needed.";
 
+const WRONG_HEX: &str =
+    "Rust did not confirm the requested HEX color. Check the picker and English keyboard layout.";
+const HEX_FOCUS: &str = "The Rust HEX field is not selected. No color was typed.";
+
 const MAX_AGE: Duration = Duration::from_millis(250);
 const MAX_STROKES: usize = 16;
 
 #[derive(Clone, Copy)]
-pub(super) enum Selection {
+pub(in crate::studio) enum Selection {
     Editor,
     Brush,
+    SelectedText,
     Bucket(Swatch),
     Stroke(Swatch),
 }
@@ -34,11 +40,13 @@ impl Watchdog {
         &mut self,
         verify: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
+        let swatch = self.swatch.take();
         self.checked = None;
+        self.strokes = 0;
         let captured = Instant::now();
         verify()?;
+        self.swatch = swatch;
         self.checked = Some(captured);
-        self.strokes = 0;
         Ok(())
     }
 
@@ -80,16 +88,62 @@ pub(super) fn verify(config: &Config, selection: Selection) -> Result<(), String
     Ok(())
 }
 
-/// A captured Unity frame can still show the previous swatch just after a click.
-/// Wait only for this transition, without clicking again or accepting a stale frame.
+/// Only type into a visibly selected game field, never the clipboard or game chat.
+pub(super) fn enter_ink(config: &Config, ink: Swatch, stop: &AtomicBool) -> Result<(), String> {
+    let picker = config.picker.ok_or(MISSING)?;
+    let field = picker.inks.field;
+    if config.target.kind() != TargetKind::Rust || field != ink.point {
+        return Err(MISSING.into());
+    }
+    let target = &config.target;
+    let geometry = config.geometry;
+    target.require_english_keyboard()?;
+    verify(config, Selection::Brush)?;
+    target.click_ui(geometry, field, stop)?;
+    target.send_hotkey(geometry, true, false, 0x1e, stop)?; // Ctrl+A
+    verify(config, Selection::SelectedText)?;
+    // Physical keys 0-9, A-F on the English layout.
+    const SCANS: [u16; 16] = [
+        0x0b, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x1e, 0x30, 0x2e, 0x20, 0x12,
+        0x21,
+    ];
+    for byte in ink.color {
+        for nibble in [byte >> 4, byte & 15] {
+            target.send_hotkey(geometry, false, false, SCANS[nibble as usize], stop)?;
+        }
+    }
+    // Enter also opens global chat on some Rust clients. Blur the input on the
+    // inert preview instead, then verify the committed color before any stroke.
+    target.click_ui(geometry, picker.sample, stop)?;
+    after_selection(true, || verify(config, Selection::Stroke(ink)))
+}
+
+/// Unity fades between the old and new green halos. During that animation
+/// neither brush can be confirmed. Observe fresh frames without clicking again.
+pub(super) fn after_brush_click(config: &Config) -> Result<(), String> {
+    wait_for_indicator(
+        || verify(config, Selection::Brush),
+        |error| matches!(error, WRONG_BRUSH | WRONG_SQUARE_BRUSH),
+    )
+}
+
 pub(super) fn after_selection(
     changed: bool,
+    verify: impl FnMut() -> Result<(), String>,
+) -> Result<(), String> {
+    wait_for_indicator(verify, |error| {
+        changed && matches!(error, WRONG_COLOR | WRONG_HEX)
+    })
+}
+
+fn wait_for_indicator(
     mut verify: impl FnMut() -> Result<(), String>,
+    transitioning: impl Fn(&str) -> bool,
 ) -> Result<(), String> {
     let start = Instant::now();
     loop {
         match verify() {
-            Err(error) if changed && error == WRONG_COLOR && start.elapsed() < MAX_AGE => {
+            Err(error) if transitioning(&error) && start.elapsed() < MAX_AGE => {
                 std::thread::sleep(Duration::from_millis(16));
             }
             result => return result,
@@ -97,21 +151,50 @@ pub(super) fn after_selection(
     }
 }
 
-pub(super) fn ensure_fresh(captured: Instant) -> Result<(), String> {
+fn ensure_fresh(captured: Instant) -> Result<(), String> {
     if captured.elapsed() >= MAX_AGE {
         return Err(STALE.into());
     }
     Ok(())
 }
 
+// DXGI device setup or a GPU stall can consume the whole first frame budget.
+// Discard that observation, never replay input. Only a second independently
+// checked, in-budget frame may authorize input. All other errors are final.
+fn fresh_observation<T>(
+    mut observe: impl FnMut() -> Result<(Instant, T), String>,
+) -> Result<T, String> {
+    let (captured, frame) = observe()?;
+    if captured.elapsed() < MAX_AGE {
+        return Ok(frame);
+    }
+    drop(frame);
+    let (captured, frame) = observe()?;
+    ensure_fresh(captured)?;
+    Ok(frame)
+}
+
 pub(super) fn capture_editor(config: &Config, selection: Selection) -> Result<RgbaImage, String> {
-    config.target.ready(config.geometry)?;
+    capture_checked(config, selection, |_| Ok(()))
+}
+
+pub(super) fn capture_checked(
+    config: &Config,
+    selection: Selection,
+    check_view: impl Fn(&RgbaImage) -> Result<(), String>,
+) -> Result<RgbaImage, String> {
     let editor = config.editor.ok_or(MISSING)?;
     if config.orbit.is_some() && editor != EditorKind::TattooChair {
         return Err(MISSING.into());
     }
-    let square_brush = editor == EditorKind::SignEditor && config.use_square_brush;
-    let wrong_brush = if square_brush {
+    let square_brush = if editor == EditorKind::SignEditor && config.use_square_brush {
+        let [x, y] = config.hard_brush_tool.ok_or(WRONG_SQUARE_BRUSH)?;
+        let pitch = config.brush_pitch.ok_or(WRONG_SQUARE_BRUSH)?;
+        Some([x.saturating_add(pitch.round() as i32), y])
+    } else {
+        None
+    };
+    let wrong_brush = if square_brush.is_some() {
         WRONG_SQUARE_BRUSH
     } else {
         WRONG_BRUSH
@@ -120,6 +203,7 @@ pub(super) fn capture_editor(config: &Config, selection: Selection) -> Result<Rg
         geometry: config.geometry,
         editor,
         swatches: &config.swatches,
+        hex_field: config.picker.map(|p| (p.inks.field, p.sample)),
         slider: config.brush_slider.ok_or(MISSING)?,
         bucket: config.bucket_tool.filter(|_| config.bucket_prefill),
         hard_brush: if config.select_hard_brush || editor == EditorKind::SignEditor {
@@ -129,25 +213,64 @@ pub(super) fn capture_editor(config: &Config, selection: Selection) -> Result<Rg
         },
         square_brush,
     };
-    let captured = Instant::now();
-    let frame = anchors.validate(config.target.capture_client_with_geometry(), selection)?;
-    // Focus, the window identity and DPI can change during capture/detection.
-    config.target.ready(config.geometry)?;
-    ensure_fresh(captured)?;
-    Ok(frame)
+    anchors.capture(&config.target, selection, check_view)
 }
 
-struct Anchors<'a> {
+pub(in crate::studio) struct Anchors<'a> {
     geometry: Geometry,
     editor: EditorKind,
     swatches: &'a [Swatch],
+    hex_field: Option<(Point, Point)>,
     slider: [Point; 2],
     bucket: Option<Point>,
     hard_brush: Option<Point>,
-    pub square_brush: bool,
+    square_brush: Option<Point>,
 }
 
-impl Anchors<'_> {
+impl<'a> Anchors<'a> {
+    pub(in crate::studio) fn for_probe(
+        geometry: Geometry,
+        editor: EditorKind,
+        swatches: &'a [Swatch],
+        slider: [Point; 2],
+        hard_brush: Option<Point>,
+        square_brush: Option<Point>,
+    ) -> Self {
+        Self {
+            geometry,
+            editor,
+            swatches,
+            slider,
+            hard_brush,
+            square_brush,
+            hex_field: None,
+            bucket: None,
+        }
+    }
+
+    pub(in crate::studio) fn capture(
+        &self,
+        target: &super::DesktopTarget,
+        selection: Selection,
+        check_view: impl Fn(&RgbaImage) -> Result<(), String>,
+    ) -> Result<RgbaImage, String> {
+        fresh_observation(|| {
+            target.ready(self.geometry)?;
+            let captured = Instant::now();
+            let frame = self.validate(target.capture_client_with_geometry(), selection)?;
+            check_view(&frame)?;
+            // Focus, the window identity and DPI can change during capture/detection.
+            target.ready(self.geometry)?;
+            Ok((captured, frame))
+        })
+    }
+
+    fn aligned(&self, point: Point, observed: vision::Point) -> bool {
+        let local = [observed.x.round() as i32, observed.y.round() as i32];
+        self.geometry.contains(point)
+            && (0..2).all(|i| (point[i] - self.geometry.origin[i]).abs_diff(local[i]) <= 3)
+    }
+
     fn validate(
         &self,
         capture: Result<(Geometry, RgbaImage), String>,
@@ -159,6 +282,48 @@ impl Anchors<'_> {
         }
         if [frame.width(), frame.height()] != geometry.size {
             return Err(UNREADABLE.into());
+        }
+        if let Some((field, sample)) = self.hex_field {
+            let live = vision::detect_sign_picker_controls(&frame).ok_or(MISSING)?;
+            if self.editor != EditorKind::SignEditor
+                || self.bucket.is_some()
+                || geometry.client_to_screen(live.field.as_f32()) != field
+                || geometry.client_to_screen(live.sample.as_f32()) != sample
+                || !self.aligned(self.slider[0], live.slider.track_start)
+                || !self.aligned(self.slider[1], live.slider.track_end)
+                || !self.aligned(
+                    self.hard_brush.ok_or(MISSING)?,
+                    live.hard_brush_tool.to_point(),
+                )
+                || matches!(selection, Selection::Bucket(_))
+            {
+                return Err(MISSING.into());
+            }
+            self.check_selection(
+                &frame,
+                Some((live.hard_brush_tool, live.brush_pitch)),
+                if matches!(selection, Selection::Editor) {
+                    Selection::Editor
+                } else {
+                    Selection::Brush
+                },
+            )?;
+            if matches!(selection, Selection::SelectedText) && !live.text_selected {
+                return Err(HEX_FOCUS.into());
+            }
+            if let Selection::Stroke(ink) = selection
+                && (live.text_selected
+                    || ink.point != field
+                    || (0..3).any(|i| {
+                        live.color[i].abs_diff(ink.color[i]) > u8::from(!live.tone_mapped)
+                    }))
+            {
+                return Err(WRONG_HEX.into());
+            }
+            return Ok(frame);
+        }
+        if matches!(selection, Selection::SelectedText) {
+            return Err(HEX_FOCUS.into());
         }
         let rows = match self.editor {
             EditorKind::TattooChair => 8,
@@ -181,13 +346,8 @@ impl Anchors<'_> {
         let layout = vision::detect_editor_layout(&frame).ok_or(MISSING)?;
         let grid = &layout.palette.detection.grid.calibration;
         let track = layout.slider.ok_or(MISSING)?;
-        let aligned = |point: Point, observed: vision::Point| {
-            let local = [observed.x.round() as i32, observed.y.round() as i32];
-            geometry.contains(point)
-                && (0..2).all(|i| (point[i] - geometry.origin[i]).abs_diff(local[i]) <= 3)
-        };
         let tool_matches = |expected: Option<Point>, actual: Option<vision::PixelPoint>| {
-            expected.is_none_or(|p| actual.is_some_and(|a| aligned(p, a.to_point())))
+            expected.is_none_or(|p| actual.is_some_and(|a| self.aligned(p, a.to_point())))
         };
         if layout.editor_kind != self.editor
             || layout.palette.detection.ambiguous
@@ -199,34 +359,19 @@ impl Anchors<'_> {
                 .swatches
                 .iter()
                 .zip(self.swatches)
-                .all(|(live, saved)| aligned(saved.point, live.center))
-            || !aligned(self.slider[0], track.track_start)
-            || !aligned(self.slider[1], track.track_end)
+                .all(|(live, saved)| self.aligned(saved.point, live.center))
+            || !self.aligned(self.slider[0], track.track_start)
+            || !self.aligned(self.slider[1], track.track_end)
             || !tool_matches(self.bucket, layout.bucket_tool)
         {
             return Err(MISSING.into());
         }
-        let square_brush = self.editor == EditorKind::SignEditor && self.square_brush;
-        let wrong_brush = if square_brush {
-            WRONG_SQUARE_BRUSH
-        } else {
-            WRONG_BRUSH
-        };
         if !tool_matches(self.hard_brush, layout.hard_brush_tool) {
-            return Err(wrong_brush.into());
-        }
-        if square_brush
-            && let (Some(third), Some(pitch), Some(expected_third)) =
-                (layout.hard_brush_tool, layout.brush_pitch, self.hard_brush)
-        {
-            let expected_slot4 = [expected_third[0] + pitch.round() as i32, expected_third[1]];
-            let observed_slot4 = vision::Point {
-                x: third.x as f32 + pitch,
-                y: third.y as f32,
-            };
-            if !aligned(expected_slot4, observed_slot4) {
-                return Err(WRONG_SQUARE_BRUSH.into());
-            }
+            return Err(if self.square_brush.is_some() {
+                WRONG_SQUARE_BRUSH.into()
+            } else {
+                WRONG_BRUSH.into()
+            });
         }
         self.check_selection(
             &frame,
@@ -242,8 +387,17 @@ impl Anchors<'_> {
         brush_row: Option<(vision::PixelPoint, f32)>,
         selection: Selection,
     ) -> Result<(), String> {
-        let square_brush = self.editor == EditorKind::SignEditor && self.square_brush;
-        let wrong_brush = if square_brush {
+        // Check the calibrated click before selection, too. The third slot
+        // can stay fixed while a changed pitch moves the fourth slot.
+        let wrong_brush = if let Some(expected) = self.square_brush {
+            let (third, pitch) = brush_row.ok_or(WRONG_SQUARE_BRUSH)?;
+            let observed = vision::Point {
+                x: third.x as f32 + pitch,
+                y: third.y as f32,
+            };
+            if !self.aligned(expected, observed) {
+                return Err(WRONG_SQUARE_BRUSH.into());
+            }
             WRONG_SQUARE_BRUSH
         } else {
             WRONG_BRUSH
@@ -252,7 +406,7 @@ impl Anchors<'_> {
             && (self.hard_brush.is_some() || self.editor == EditorKind::SignEditor)
         {
             let (third, pitch) = brush_row.ok_or(wrong_brush)?;
-            let active = if square_brush {
+            let active = if self.square_brush.is_some() {
                 indicator::square_brush(frame, third, pitch)
             } else {
                 indicator::hard_brush(frame, third, pitch)
@@ -366,6 +520,17 @@ mod tests {
     }
 
     #[test]
+    fn a_fading_brush_can_settle_but_an_unreadable_editor_halts_immediately() {
+        let mut frames = [Err(WRONG_SQUARE_BRUSH.into()), Ok(())].into_iter();
+        wait_for_indicator(|| frames.next().unwrap(), |e| e == WRONG_SQUARE_BRUSH).unwrap();
+        let mut lost = [Err(WRONG_HEX.into()), Err(UNREADABLE.into()), Ok(())].into_iter();
+        assert_eq!(
+            after_selection(true, || lost.next().unwrap()).unwrap_err(),
+            UNREADABLE
+        );
+    }
+
+    #[test]
     fn hard_brush_requires_the_third_green_halo_not_bright_icon_or_soft_slot() {
         let mut frame = RgbaImage::from_pixel(210, 80, Rgba([21, 21, 12, 255]));
         let third = vision::PixelPoint::new(75, 40);
@@ -400,7 +565,8 @@ mod tests {
             slider: [[-219, 129], [-81, 129]],
             bucket: None,
             hard_brush: Some([-196, 94]),
-            square_brush: false,
+            hex_field: None,
+            square_brush: None,
         };
         let row = Some((vision::PixelPoint::new(804, 74), 25.0));
         let stroke = Selection::Stroke(swatches[0]);
@@ -453,10 +619,21 @@ mod tests {
             slider: [[-219, 129], [-81, 129]],
             bucket: None,
             hard_brush: Some([-196, 94]),
-            square_brush: true,
+            hex_field: None,
+            square_brush: Some([-171, 94]),
         };
-        let row = Some((vision::PixelPoint::new(804, 74), 25.0));
+        let third = vision::PixelPoint::new(804, 74);
+        let row = Some((third, 25.0));
         let stroke = Selection::Stroke(swatches[0]);
+
+        for changed in [None, Some((third, 35.0))] {
+            assert_eq!(
+                anchors
+                    .check_selection(&frame, changed, Selection::Editor)
+                    .unwrap_err(),
+                WRONG_SQUARE_BRUSH
+            );
+        }
 
         let mut slot3_only = frame.clone();
         green_halo(&mut slot3_only, [804, 74], 11);
@@ -475,9 +652,39 @@ mod tests {
     }
 
     #[test]
+    fn cold_capture_requires_a_new_complete_observation_and_never_retries_a_mismatch() {
+        let expired = Instant::now() - MAX_AGE;
+        let mut frames = [Ok((expired, 1)), Ok((Instant::now(), 2))].into_iter();
+        assert_eq!(fresh_observation(|| frames.next().unwrap()).unwrap(), 2);
+        let mut frames = [(expired, 1), (expired, 2)].into_iter();
+        assert_eq!(
+            fresh_observation(|| Ok(frames.next().unwrap())).unwrap_err(),
+            STALE
+        );
+        for error in [MISSING, MOVED, UNREADABLE, WRONG_COLOR] {
+            for cold in [false, true] {
+                let mut frames = cold
+                    .then_some(Ok((expired, 1)))
+                    .into_iter()
+                    .chain([Err(error.to_owned())]);
+                assert_eq!(
+                    fresh_observation(|| frames.next().unwrap()).unwrap_err(),
+                    error
+                );
+            }
+        }
+    }
+
+    #[test]
     fn stale_capture_after_a_tool_change_cannot_authorize_the_first_stroke() {
         let mut job = execution();
-        let mut watchdog = Watchdog::default();
+        let mut watchdog = Watchdog {
+            swatch: Some(Swatch {
+                point: [20, 40],
+                color: [80, 65, 190],
+            }),
+            ..Watchdog::default()
+        };
         let now = Instant::now();
         watchdog.refresh(|| Ok(())).unwrap();
         job.tick(now, |_, brush, color| {
@@ -487,6 +694,42 @@ mod tests {
         assert_eq!(job.status().state, ExecutionState::Paused);
         assert_eq!(job.status().interruption_reason, Some(STALE));
         assert_eq!(job.cursor(), 0);
+        assert!(watchdog.swatch.is_none());
+
+        assert!(job.resume());
+        job.tick(now, |_, _, _| {
+            watchdog.before_stroke(now, false, || Err(UNREADABLE.into()))?;
+            panic!("reused the check from before the tool change")
+        });
+        assert_eq!(job.status().interruption_reason, Some(UNREADABLE));
+        assert_eq!(job.cursor(), 0);
+    }
+
+    #[test]
+    fn probe_must_reconfirm_the_chair_and_ink_between_test_marks() {
+        let (geometry, mut frame, swatches) = synthetic_editor(8);
+        let probe = Anchors::for_probe(
+            geometry,
+            EditorKind::TattooChair,
+            &swatches,
+            [[-219, 129], [-81, 129]],
+            None,
+            None,
+        );
+        let ink = Selection::Stroke(swatches[0]);
+        outline(&mut frame, [791, 234], [13, 11]);
+        let frame = probe.validate(Ok((geometry, frame)), ink).unwrap();
+        assert_eq!(
+            probe
+                .validate(Ok((geometry, frame)), Selection::Stroke(swatches[1]))
+                .unwrap_err(),
+            WRONG_COLOR
+        );
+        let closed = RgbaImage::from_pixel(960, 660, Rgba([42, 41, 39, 255]));
+        assert_eq!(
+            probe.validate(Ok((geometry, closed)), ink).unwrap_err(),
+            MISSING
+        );
     }
 
     #[test]
@@ -499,7 +742,8 @@ mod tests {
             slider: [[-219, 129], [-81, 129]],
             bucket: None,
             hard_brush: None,
-            square_brush: false,
+            hex_field: None,
+            square_brush: None,
         };
         assert_eq!(
             anchors
@@ -534,6 +778,7 @@ mod tests {
             Stroke {
                 start: [0, 0],
                 end: [0, 0],
+                offset_px: [0; 2],
                 radius: 0,
                 color: [80, 65, 190, 255],
             };
@@ -554,7 +799,8 @@ mod tests {
             slider: [[-219, 129], [-81, 129]],
             bucket: None,
             hard_brush: None,
-            square_brush: false,
+            hex_field: None,
+            square_brush: None,
         };
         let mut watchdog = Watchdog::default();
         let mut job = execution();
@@ -626,7 +872,8 @@ mod tests {
             slider: [[-219, 129], [-81, 129]],
             bucket: None,
             hard_brush: None,
-            square_brush: false,
+            hex_field: None,
+            square_brush: None,
         };
         let mut job = execution();
         let mut watchdog = Watchdog::default();
@@ -740,7 +987,8 @@ mod tests {
             ],
             bucket: None,
             hard_brush: Some([hb.x as i32, hb.y as i32]),
-            square_brush: false,
+            hex_field: None,
+            square_brush: None,
         };
         anchors
             .validate(Ok((geometry, sign)), Selection::Stroke(sign_swatches[0]))

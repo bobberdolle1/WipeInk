@@ -4077,10 +4077,11 @@ dependencies = [
 
 [[package]]
 name = "wipeink-app"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "arboard",
  "eframe",
+ "half",
  "image",
  "rfd",
  "serde",
@@ -4088,13 +4089,14 @@ dependencies = [
  "tempfile",
  "tracing",
  "tracing-subscriber",
+ "windows",
  "windows-sys 0.61.2",
  "wipeink-core",
 ]
 
 [[package]]
 name = "wipeink-core"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "image",
  "png",

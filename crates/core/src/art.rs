@@ -1,5 +1,7 @@
 //! Bounded artwork import, nondestructive adjustment recipes, and palette matching.
 
+pub mod adaptive;
+
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Cursor, Read};
@@ -765,7 +767,7 @@ fn byte(value: f32) -> u8 {
     value.round().clamp(0.0, 255.0) as u8
 }
 
-fn luma([r, g, b]: [u8; 3]) -> u8 {
+pub(crate) fn luma([r, g, b]: [u8; 3]) -> u8 {
     ((54 * u32::from(r) + 183 * u32::from(g) + 19 * u32::from(b) + 128) >> 8) as u8
 }
 
@@ -773,7 +775,7 @@ fn rgb(pixel: &Rgba<u8>) -> [u8; 3] {
     [pixel[0], pixel[1], pixel[2]]
 }
 
-fn map_colors(img: &mut RgbaImage, mut map: impl FnMut([u8; 3]) -> [u8; 3]) {
+pub(crate) fn map_colors(img: &mut RgbaImage, mut map: impl FnMut([u8; 3]) -> [u8; 3]) {
     for pixel in img.pixels_mut().filter(|pixel| pixel[3] != 0) {
         let colors = map(rgb(pixel));
         pixel.0[..3].copy_from_slice(&colors);
@@ -1116,7 +1118,7 @@ fn successor(parent: &mut [u16], mut index: usize) -> usize {
     index
 }
 
-static LINEAR_SRGB: LazyLock<[f32; 256]> = LazyLock::new(|| {
+pub(crate) static LINEAR_SRGB: LazyLock<[f32; 256]> = LazyLock::new(|| {
     std::array::from_fn(|index| {
         let v = index as f32 / 255.0;
         if v <= 0.04045 {
@@ -1146,40 +1148,94 @@ const NEUTRAL_CHROMA_LIMIT: f32 = 0.045;
 const CHROMA_AXIS_WEIGHT: f32 = 2.6;
 const NEUTRAL_PENALTY_WEIGHT: f32 = 6.0;
 
-fn oklab_match_distance(target: Lab, candidate: Lab) -> f32 {
-    let dl = target[0] - candidate[0];
-    let da = target[1] - candidate[1];
-    let db = target[2] - candidate[2];
-    let base = dl * dl + CHROMA_AXIS_WEIGHT * CHROMA_AXIS_WEIGHT * (da * da + db * db);
-    let c_target = target[1].hypot(target[2]);
-    if c_target < NEUTRAL_CHROMA_LIMIT {
-        let c_cand = candidate[1].hypot(candidate[2]);
-        let excess = (c_cand - c_target).max(0.0);
-        base + NEUTRAL_PENALTY_WEIGHT * excess * excess
-    } else {
-        base
-    }
-}
-
 struct PaletteNode {
     lab: Lab,
+    chroma: f32,
     index: usize,
 }
 
-fn nearest(nodes: &[PaletteNode], target: Lab) -> usize {
-    fn visit_all(nodes: &[PaletteNode], target: Lab, best: &mut (f32, usize)) {
-        for node in nodes {
-            let distance = oklab_match_distance(target, node.lab);
-            if (distance, node.index) < *best {
-                *best = (distance, node.index);
-            }
+#[derive(Default)]
+struct PaletteSearch {
+    nodes: Vec<PaletteNode>,
+    adaptive: bool,
+}
+
+impl PaletteSearch {
+    fn build(&mut self, labs: impl Iterator<Item = Lab>, adaptive: bool) {
+        self.adaptive = adaptive;
+        self.nodes.clear();
+        self.nodes
+            .extend(labs.enumerate().map(|(index, lab)| PaletteNode {
+                lab,
+                chroma: if adaptive { 0.0 } else { lab[1].hypot(lab[2]) },
+                index,
+            }));
+        if adaptive {
+            self.nodes
+                .sort_unstable_by(|a, b| a.lab[0].total_cmp(&b.lab[0]));
         }
     }
-    let mut best = (f32::INFINITY, usize::MAX);
-    // Palette sizes are bounded by MAX_PALETTE_COLORS (<= 256), so a linear scan guarantees
-    // exact chroma-aware perceptual matches without KD-tree pruning artifacts.
-    visit_all(nodes, target, &mut best);
-    best.1
+
+    // Sorted lightness gives an exact lower bound on ink distance. Stop
+    // searching each half once even a perfect hue match cannot win.
+    fn closest_inks<'a, const PAIR: bool>(
+        &'a self,
+        target: Lab,
+    ) -> (&'a PaletteNode, &'a PaletteNode) {
+        let (left, right) = self
+            .nodes
+            .split_at(self.nodes.partition_point(|p| p.lab[0] < target[0]));
+        let mut first = (f32::INFINITY, &self.nodes[0]);
+        let mut second = first;
+        let mut consider = |node: &'a PaletteNode| {
+            let dl = node.lab[0] - target[0];
+            if dl * dl > if PAIR { second.0 } else { first.0 } {
+                return false;
+            }
+            let d = adaptive::distance_sq(node.lab, target);
+            if (d, node.index) < (first.0, first.1.index) {
+                second = first;
+                first = (d, node);
+            } else if PAIR && (d, node.index) < (second.0, second.1.index) {
+                second = (d, node);
+            }
+            true
+        };
+        for node in left.iter().rev() {
+            if !consider(node) {
+                break;
+            }
+        }
+        for node in right {
+            if !consider(node) {
+                break;
+            }
+        }
+        (first.1, second.1)
+    }
+
+    fn nearest(&self, target: Lab, chroma_weight: f32) -> &PaletteNode {
+        if self.adaptive {
+            return self.closest_inks::<false>(target).0;
+        }
+        let chroma = target[1].hypot(target[2]);
+        let weight_sq = chroma_weight * chroma_weight;
+        let mut best = (f32::INFINITY, &self.nodes[0]);
+        for node in &self.nodes {
+            let dl = target[0] - node.lab[0];
+            let da = target[1] - node.lab[1];
+            let db = target[2] - node.lab[2];
+            let mut distance = dl * dl + weight_sq * (da * da + db * db);
+            if chroma < NEUTRAL_CHROMA_LIMIT {
+                let excess = (node.chroma - chroma).max(0.0);
+                distance += NEUTRAL_PENALTY_WEIGHT * excess * excess;
+            }
+            if distance < best.0 {
+                best = (distance, node);
+            }
+        }
+        best.1
+    }
 }
 
 /// Palette quantization dithering strategy.
@@ -1209,26 +1265,32 @@ pub fn quantize(img: &RgbaImage, palette: &Palette, dither: bool) -> RgbaImage {
 pub fn quantize_with_mode(img: &RgbaImage, palette: &Palette, mode: DitherMode) -> RgbaImage {
     let colors = &palette.colors[..palette.colors.len().min(MAX_PALETTE_COLORS)];
     let mut result = img.clone();
-    if colors.is_empty() || img.is_empty() {
-        return result;
+    quantize_inks(&mut result, colors, mode, false);
+    result
+}
+
+pub(crate) fn quantize_inks(
+    result: &mut RgbaImage,
+    colors: &[[u8; 3]],
+    mode: DitherMode,
+    adaptive: bool,
+) {
+    if colors.is_empty() || result.is_empty() {
+        return;
     }
     if colors.len() == 1 {
-        map_colors(&mut result, |_| colors[0]);
-        return result;
+        map_colors(result, |_| colors[0]);
+        return;
     }
-    let labs: Vec<_> = colors.iter().copied().map(oklab).collect();
-    let nodes: Vec<_> = labs
-        .iter()
-        .copied()
-        .enumerate()
-        .map(|(index, lab)| PaletteNode { lab, index })
-        .collect();
+    let mut search = PaletteSearch::default();
+    let space = if adaptive { adaptive::ink_space } else { oklab };
+    search.build(colors.iter().copied().map(space), adaptive);
     match mode {
-        DitherMode::FloydSteinberg => diffuse(&mut result, colors, &labs, &nodes),
-        DitherMode::OrderedBayer => ordered_bayer(&mut result, colors, &nodes),
+        DitherMode::FloydSteinberg => diffuse(result, colors, &search, space),
+        DitherMode::OrderedBayer => ordered_bayer(result, colors, &search),
         DitherMode::None => {
             let map = |data: &mut [u8]| {
-                let mut cache = [0_u32; 4096];
+                let mut cache = [0_u64; 4096];
                 for pixel in data
                     .as_chunks_mut::<4>()
                     .0
@@ -1239,11 +1301,11 @@ pub fn quantize_with_mode(img: &RgbaImage, palette: &Palette, mode: DitherMode) 
                     let key = u32::from_be_bytes([0, rgb[0], rgb[1], rgb[2]]);
                     let slot = (key.wrapping_mul(0x9E37_79B9) >> 20) as usize;
                     let entry = cache[slot].wrapping_sub(1);
-                    let index = if cache[slot] != 0 && entry >> 8 == key {
-                        (entry & 255) as usize
+                    let index = if cache[slot] != 0 && entry >> 16 == u64::from(key) {
+                        entry as u16 as usize
                     } else {
-                        let index = nearest(&nodes, oklab(rgb));
-                        cache[slot] = ((key << 8) | index as u32).wrapping_add(1);
+                        let index = search.nearest(space(rgb), CHROMA_AXIS_WEIGHT).index;
+                        cache[slot] = ((u64::from(key) << 16) | index as u64) + 1;
                         index
                     };
                     pixel[..3].copy_from_slice(&colors[index]);
@@ -1251,15 +1313,16 @@ pub fn quantize_with_mode(img: &RgbaImage, palette: &Palette, mode: DitherMode) 
             };
             if result.len() >= 512 * 512 * 4 {
                 result.par_chunks_mut(128 * 1024).for_each(map);
+            } else if adaptive {
+                adaptive::join_dots(result, colors, &search);
             } else {
-                map(&mut result);
+                map(result);
             }
         }
     }
-    result
 }
 
-fn ordered_bayer(img: &mut RgbaImage, colors: &[[u8; 3]], nodes: &[PaletteNode]) {
+fn ordered_bayer(img: &mut RgbaImage, colors: &[[u8; 3]], search: &PaletteSearch) {
     let width = img.width() as usize;
     let stride = width * 4;
     let map_row = |y: usize, row: &mut [u8], cache: &mut [u64; 4096]| {
@@ -1275,17 +1338,33 @@ fn ordered_bayer(img: &mut RgbaImage, colors: &[[u8; 3]], nodes: &[PaletteNode])
                 | u64::from(pixel[2]);
             let slot = ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) & 4095) as usize;
             let entry = cache[slot].wrapping_sub(1);
-            let index = if cache[slot] != 0 && (entry >> 8) == key {
-                (entry & 255) as usize
+            let index = if cache[slot] != 0 && (entry >> 16) == key {
+                entry as u16 as usize
             } else {
-                let offset = ((bayer as f32 / 4.0) - 0.375) * 32.0;
-                let rgb = [
-                    byte(f32::from(pixel[0]) + offset),
-                    byte(f32::from(pixel[1]) + offset),
-                    byte(f32::from(pixel[2]) + offset),
-                ];
-                let index = nearest(nodes, oklab(rgb));
-                cache[slot] = ((key << 8) | index as u64).wrapping_add(1);
+                let index = if search.adaptive {
+                    // Interpolate the actual two nearest inks. A constant RGB offset
+                    // would add speckles even to exactly reproducible flat colors.
+                    let target = adaptive::ink_space([pixel[0], pixel[1], pixel[2]]);
+                    let (a, b) = search.closest_inks::<true>(target);
+                    let projection: f32 = (0..3)
+                        .map(|i| (target[i] - a.lab[i]) * (b.lab[i] - a.lab[i]))
+                        .sum();
+                    let threshold = (f32::from(bayer) + 0.5) * 0.25;
+                    if projection > threshold * adaptive::distance_sq(a.lab, b.lab) {
+                        b.index
+                    } else {
+                        a.index
+                    }
+                } else {
+                    let offset = ((bayer as f32 / 4.0) - 0.375) * 32.0;
+                    let rgb = [
+                        byte(f32::from(pixel[0]) + offset),
+                        byte(f32::from(pixel[1]) + offset),
+                        byte(f32::from(pixel[2]) + offset),
+                    ];
+                    search.nearest(oklab(rgb), CHROMA_AXIS_WEIGHT).index
+                };
+                cache[slot] = ((key << 16) | index as u64) + 1;
                 index
             };
             pixel[..3].copy_from_slice(&colors[index]);
@@ -1303,7 +1382,20 @@ fn ordered_bayer(img: &mut RgbaImage, colors: &[[u8; 3]], nodes: &[PaletteNode])
     }
 }
 
-fn diffuse(img: &mut RgbaImage, colors: &[[u8; 3]], labs: &[Lab], nodes: &[PaletteNode]) {
+fn diffuse(
+    img: &mut RgbaImage,
+    colors: &[[u8; 3]],
+    search: &PaletteSearch,
+    space: fn([u8; 3]) -> Lab,
+) {
+    // Two-ink halftones need the full error to represent intermediate tones.
+    // On a color sign, favor lightness and diffuse only a fraction of the error:
+    // otherwise missing hues build up into bright speckles across flat areas.
+    let (gain, chroma_weight) = if colors.len() == 2 {
+        (1.0, CHROMA_AXIS_WEIGHT)
+    } else {
+        (0.18, 1.8)
+    };
     let width = img.width() as usize;
     let mut current = vec![[0.0; 3]; width + 2];
     let mut next = vec![[0.0; 3]; width + 2];
@@ -1318,21 +1410,22 @@ fn diffuse(img: &mut RgbaImage, colors: &[[u8; 3]], labs: &[Lab], nodes: &[Palet
             let i = x + 1;
             let ahead = if reverse { i - 1 } else { i + 1 };
             let behind = if reverse { i + 1 } else { i - 1 };
-            let original = oklab([p[0], p[1], p[2]]);
+            let original = space([p[0], p[1], p[2]]);
             let target = [
                 (original[0] + current[i][0]).clamp(0.0, 1.0),
                 (original[1] + current[i][1]).clamp(-0.4, 0.4),
                 (original[2] + current[i][2]).clamp(-0.4, 0.4),
             ];
-            let index = nearest(nodes, target);
+            let node = search.nearest(target, chroma_weight);
+            let scale = gain * f32::from(p[3]) / (255.0 * 16.0);
             for (c, value) in target.into_iter().enumerate() {
-                let error = (value - labs[index][c]) * p[3] as f32 / (255.0 * 16.0);
+                let error = (value - node.lab[c]) * scale;
                 current[ahead][c] += error * 7.0;
                 next[behind][c] += error * 3.0;
                 next[i][c] += error * 5.0;
                 next[ahead][c] += error;
             }
-            p[..3].copy_from_slice(&colors[index]);
+            p[..3].copy_from_slice(&colors[node.index]);
         }
         std::mem::swap(&mut current, &mut next);
         next.fill([0.0; 3]);
@@ -1574,6 +1667,22 @@ mod tests {
                 p[3] == 255 && (rgb(p) == [0; 3] || rgb(p) == [255; 3])
             }
         }));
+    }
+
+    #[test]
+    fn color_diffusion_keeps_flat_shadows_clean_but_mixes_boundary_tones() {
+        let palette = Palette {
+            name: "Sign".into(),
+            colors: vec![[0; 3], [115; 3], [191; 3], [255; 3], [255, 133, 51]],
+        };
+        let flat = RgbaImage::from_pixel(32, 24, Rgba([126, 126, 126, 255]));
+        let result = quantize(&flat, &palette, true);
+        assert!(result.pixels().all(|p| p.0 == [115, 115, 115, 255]));
+
+        let mid = RgbaImage::from_pixel(32, 24, Rgba([152, 152, 152, 255]));
+        let result = quantize(&mid, &palette, true);
+        assert!(result.pixels().any(|p| rgb(p) == [115; 3]));
+        assert!(result.pixels().any(|p| rgb(p) == [191; 3]));
     }
 
     #[test]

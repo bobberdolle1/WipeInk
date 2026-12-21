@@ -23,10 +23,11 @@ use feedback::error_text;
 use image::{Rgba, RgbaImage, imageops::FilterType};
 use serde::{Deserialize, Serialize};
 use wipeink_core::{
+    art::adaptive::MAX_INKS,
     creative,
     execution::{self, ExecutionState},
     external::{self, ArtworkFit, BrushRange, Canvas, Mapping, Mode, Swatch},
-    plan::Quality,
+    plan::{BrushShape, Quality},
     vision::{self, BodyZone, EditorKind, Mask, PixelPoint, PixelRect},
 };
 
@@ -199,11 +200,20 @@ impl From<SavedSwatch> for Swatch {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+struct DisplaySettings {
+    display_output: Option<[u32; 3]>,
+    sdr_white_level: Option<u32>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct EditorBrushCal {
     pub(super) editor: EditorKind,
     pub(super) window_size: [u32; 2],
     pub(super) dpi: u32,
+    #[serde(flatten)]
+    display: DisplaySettings,
     pub(super) slider_min_px: f32,
     pub(super) brush_min_px: u32,
     pub(super) brush_max_px: u32,
@@ -216,6 +226,9 @@ pub(super) struct EditorBrushCal {
 pub(super) struct CalibrationProfile {
     pub(super) origin: Option<[i32; 2]>,
     pub(super) size: Option<[u32; 2]>,
+    dpi: Option<u32>,
+    #[serde(flatten)]
+    display: DisplaySettings,
     editor_kind: Option<EditorKind>,
     pub(super) corners: [Option<Point>; 2],
     pub(super) swatches: Vec<SavedSwatch>,
@@ -236,6 +249,8 @@ pub(super) struct CalibrationProfile {
     pub(super) body_mask: bool,
     pub(super) alpha_threshold: u8,
     pub(super) dither: bool,
+    skin_highlights: bool,
+    black_grey: bool,
     pub(super) verify_swatches: bool,
     pub(super) tile_repeat: u8,
     pub(super) bucket_prefill: bool,
@@ -253,6 +268,7 @@ pub(super) struct CalibrationProfile {
     pub(super) prefer_square_brush: bool,
     #[serde(default)]
     pub(super) ordered_dither: bool,
+    pub(super) hex_colors: u16,
     #[serde(default)]
     pub(super) native_canvas_preset: NativeCanvasPreset,
     #[serde(default)]
@@ -274,6 +290,8 @@ impl Default for CalibrationProfile {
         Self {
             origin: None,
             size: None,
+            dpi: None,
+            display: DisplaySettings::default(),
             editor_kind: None,
             corners: [None; 2],
             swatches: Vec::new(),
@@ -291,6 +309,8 @@ impl Default for CalibrationProfile {
             body_mask: true,
             alpha_threshold: 128,
             dither: false,
+            skin_highlights: false,
+            black_grey: false,
             verify_swatches: false,
             tile_repeat: 1,
             bucket_prefill: false,
@@ -304,6 +324,7 @@ impl Default for CalibrationProfile {
             use_line_tool: true,
             prefer_square_brush: true,
             ordered_dither: false,
+            hex_colors: 128,
             native_canvas_preset: NativeCanvasPreset::Auto,
             brush_deadzone_ratio: 0.0,
             auto_t_pose: true,
@@ -342,6 +363,7 @@ impl CalibrationProfile {
         self.editor_calibrations.truncate(8);
         self.opacity = self.opacity.max(1);
         self.alpha_threshold = self.alpha_threshold.max(1);
+        self.hex_colors = self.hex_colors.clamp(2, MAX_INKS as u16);
         self.tile_repeat = self.tile_repeat.clamp(1, 3);
         self.mural_cols = self.mural_cols.clamp(1, 3);
         self.mural_rows = self.mural_rows.clamp(1, 3);
@@ -389,6 +411,35 @@ impl CalibrationProfile {
         tmp.as_file().sync_all()?;
         tmp.persist(path)?;
         Ok(())
+    }
+
+    fn bind_geometry(
+        &mut self,
+        geometry: Geometry,
+        different_target: bool,
+        display: DisplaySettings,
+    ) -> bool {
+        let reset = different_target
+            || self.size != Some(geometry.size)
+            || self.dpi != Some(geometry.dpi)
+            || self.display != display;
+        self.display = display;
+        if reset {
+            self.slider_track = None;
+            self.brush_points = [None; 2];
+            self.swatches.clear();
+            self.corners = [None; 2];
+        } else if let Some(old) = self.origin {
+            self.shift_by(
+                geometry.origin[0].saturating_sub(old[0]),
+                geometry.origin[1].saturating_sub(old[1]),
+            );
+        }
+        self.origin = Some(geometry.origin);
+        self.size = Some(geometry.size);
+        self.dpi = Some(geometry.dpi);
+        self.sanitize();
+        reset
     }
 
     fn shift_by(&mut self, dx: i32, dy: i32) {
@@ -460,8 +511,8 @@ pub(super) struct Verification {
     pub(super) coverage: f32,
     pub(super) target_pixels: usize,
     pub(super) matched_pixels: usize,
-    pub(super) missed_pixels: usize,
-    pub(super) overlay_tex: Option<egui::TextureHandle>,
+    pub(super) gaps: usize,
+    pub(super) overlay_tex: egui::TextureHandle,
 }
 
 struct RotateOutcome {
@@ -482,6 +533,7 @@ pub(super) struct ExternalPaint {
     pub(super) attached: Option<AttachedTarget>,
     pub(super) detected_editor: Option<EditorKind>,
     pub(super) detected_sign_canvas: Option<PixelRect>,
+    picker: Option<vision::SignPicker>,
     pub(super) bucket_tool: Option<PixelPoint>,
     pub(super) hard_brush_tool: Option<PixelPoint>,
     pub(super) brush_pitch: Option<f32>,
@@ -556,6 +608,7 @@ impl ExternalPaint {
             attached: None,
             detected_editor: None,
             detected_sign_canvas: None,
+            picker: None,
             bucket_tool: None,
             hard_brush_tool: None,
             brush_pitch: None,
@@ -626,15 +679,7 @@ impl ExternalPaint {
                 ExecutionState::Completed | ExecutionState::Stopped
             )
         {
-            return (
-                format!(
-                    "{}: {} / {}",
-                    progress.label(lang),
-                    progress.sent,
-                    progress.total
-                ),
-                true,
-            );
+            return (progress_label(&progress, lang), true);
         }
         if let Some(attached) = &self.attached {
             return (
@@ -692,6 +737,32 @@ impl ExternalPaint {
         self.hotkey_start_requested = false;
     }
 
+    fn failed_probe(&mut self, reason: &str, lang: Lang) {
+        self.probe_rx = None;
+        self.pending_start_after_probe = false;
+        self.pending_start_confirmed = false;
+        self.hotkey_start_requested = false;
+        self.probe_attempted = None;
+        self.preflight = preflight::Preflight::default();
+        self.attached = None;
+        self.body_mask_locked = false;
+        self.last_placement = None;
+        self.last_expected_target = None;
+        self.verification = None;
+        self.report(
+            format!(
+                "{} {}",
+                error_text(lang, reason),
+                tr(
+                    lang,
+                    "Запуск отменён. Проверьте пробные точки и обновите захват.",
+                    "Start cancelled. Check test marks and recapture."
+                )
+            ),
+            true,
+        );
+    }
+
     pub(super) fn tick(
         &mut self,
         ctx: &egui::Context,
@@ -720,30 +791,15 @@ impl ExternalPaint {
                     self.apply_probe_outcome(ctx, outcome, lang);
                 }
                 Ok(Err(err)) => {
-                    self.probe_rx = None;
-                    if self.pending_start_after_probe {
-                        let note = tr(
-                            lang,
-                            "Авто-замер пропущен, используются настройки по умолчанию",
-                            "Auto-probe skipped, using default calibration",
-                        );
-                        self.report(format!("{note}: {err}"), false);
-                    } else {
-                        self.report(err, true);
-                    }
+                    self.failed_probe(&err, lang);
+                    return None;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.probe_rx = None;
-                    if self.pending_start_after_probe {
-                        self.report(
-                            tr(
-                                lang,
-                                "Авто-замер прерван, используются настройки по умолчанию.",
-                                "Auto-probe interrupted, using default calibration.",
-                            ),
-                            false,
-                        );
-                    }
+                    self.failed_probe(
+                        tr(lang, "Авто-замер прерван.", "Auto-probe interrupted."),
+                        lang,
+                    );
+                    return None;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
@@ -844,7 +900,11 @@ impl ExternalPaint {
             self.checkpoint_error = progress
                 .checkpoint_error
                 .or_else(|| checkpoint.as_ref().err().cloned());
-            self.saved_checkpoint = checkpoint.ok().flatten().map(Arc::new);
+            self.saved_checkpoint = if self.checkpoint_error.is_none() {
+                checkpoint.ok().flatten().map(Arc::new)
+            } else {
+                None
+            };
             let suffix = if self.job_is_touchup {
                 tr(lang, " (Докрас)", " (Touch-up)")
             } else {
@@ -950,40 +1010,31 @@ impl ExternalPaint {
         let label = target_name(target.label(), lang).to_owned();
         self.selected_hwnd = Some(target.hwnd());
         self.preflight = preflight::Preflight::default();
-        if self.attached.as_ref().is_some_and(|old| {
-            old.target.hwnd() != target.hwnd()
-                || old.geometry.size != geometry.size
-                || old.target.geometry().is_err()
-        }) {
+        let different_target = self.attached.as_ref().is_some_and(|old| {
+            old.target.hwnd() != target.hwnd() || old.target.geometry().is_err()
+        });
+        let moved = self.profile.origin != Some(geometry.origin);
+        let reset = self.profile.bind_geometry(
+            geometry,
+            different_target,
+            DisplaySettings {
+                display_output: target.display_output(),
+                sdr_white_level: target.sdr_white_level(),
+            },
+        );
+        if reset {
             self.body_mask_locked = false;
             self.verify_brush_slider = false;
+            self.picker = None;
             self.probe_attempted = None;
-            self.profile.slider_track = None;
-            self.profile.brush_points = [None; 2];
-            self.profile.swatches.clear();
-            self.profile.corners = [None; 2];
+        }
+        if reset || moved {
             self.last_placement = None;
             self.last_expected_target = None;
             self.verification = None;
         }
         let previous_editor = self.profile.editor_kind;
         self.tattoo_overlay_cache = None;
-        if let (Some(old_origin), Some(old_size)) = (self.profile.origin, self.profile.size)
-            && old_size == geometry.size
-        {
-            self.profile.shift_by(
-                geometry.origin[0] - old_origin[0],
-                geometry.origin[1] - old_origin[1],
-            );
-            if geometry.origin != old_origin {
-                self.last_placement = None;
-                self.last_expected_target = None;
-                self.verification = None;
-            }
-        }
-        self.profile.origin = Some(geometry.origin);
-        self.profile.size = Some(geometry.size);
-        self.profile.sanitize();
 
         let capture_tex = widgets::upload(ctx, "external-target-capture", &capture);
         self.attached = Some(AttachedTarget {
@@ -1000,13 +1051,18 @@ impl ExternalPaint {
         } else {
             tr(lang, "Скриншот обновлён", "Screenshot updated").into()
         };
+        if run_cv && self.detected_editor != previous_editor {
+            self.profile.corners = [None; 2];
+            self.profile.brush_points = [None; 2];
+            self.body_mask_locked = false;
+            self.last_placement = None;
+            self.last_expected_target = None;
+            self.verification = None;
+            self.probe_attempted = None;
+        }
         if run_cv && let Some(editor) = self.detected_editor {
-            if self.detected_editor != previous_editor {
-                self.profile.corners = [None; 2];
-                self.body_mask_locked = false;
-                self.last_placement = None;
-                self.last_expected_target = None;
-                self.verification = None;
+            if editor == EditorKind::TattooChair {
+                self.probe_attempted = None;
             }
             self.profile
                 .apply_editor_calibration(editor, geometry.size, geometry.dpi);
@@ -1071,8 +1127,33 @@ impl ExternalPaint {
         let mut parts = Vec::new();
         let prev_editor = self.detected_editor;
 
-        let detected_slider = if let Some(layout) = vision::detect_editor_layout(&attached.capture)
-        {
+        self.picker = (attached.target.kind() == TargetKind::Rust)
+            .then(|| vision::detect_sign_picker(&attached.capture))
+            .flatten();
+        let detected_slider = if let Some(picker) = self.picker {
+            self.detected_editor = Some(EditorKind::SignEditor);
+            self.detected_sign_canvas = picker.sign_canvas;
+            self.bucket_tool = None;
+            self.hard_brush_tool = Some(picker.hard_brush_tool);
+            self.brush_pitch = Some(picker.brush_pitch);
+            self.undo_tool = picker.undo_tool;
+            self.brush_slot1 = None;
+            self.pose_tool = None;
+            self.profile.swatches.clear();
+            self.color = 0;
+            if prev_editor != self.detected_editor {
+                self.aspect_lock = false;
+            }
+            parts.push(
+                tr(
+                    lang,
+                    "Картина · цвета эскиза (HEX)",
+                    "Sign · artwork colors (HEX)",
+                )
+                .into(),
+            );
+            Some(picker.slider)
+        } else if let Some(layout) = vision::detect_editor_layout(&attached.capture) {
             self.detected_editor = Some(layout.editor_kind);
             self.detected_sign_canvas = layout.sign_canvas;
             self.bucket_tool = layout.bucket_tool;
@@ -1129,6 +1210,15 @@ impl ExternalPaint {
             self.brush_slot1 = None;
             self.undo_tool = None;
             self.pose_tool = None;
+            if let Err(message) = validate_editor(attached.target.kind(), None, lang) {
+                self.profile.swatches.clear();
+                self.profile.slider_track = None;
+                self.verify_brush_slider = false;
+                return message;
+            }
+            if self.profile.editor_kind.is_some() {
+                self.profile.swatches.clear();
+            }
             if let Some(grid_det) = vision::detect_swatch_grid(&attached.capture, None) {
                 let swatches: Vec<SavedSwatch> = grid_det
                     .grid
@@ -1208,7 +1298,7 @@ impl ExternalPaint {
         let attached = self.attached.as_ref()?;
         let geom = attached.geometry;
         let w = geom.size[0] as i32;
-        let mut min_x: Option<i32> = None;
+        let mut min_x = self.picker.map(|p| p.bounds.left as i32);
         for s in &self.profile.swatches {
             let lx = s.point[0] - geom.origin[0];
             if lx > w / 3 {
@@ -1232,11 +1322,20 @@ impl ExternalPaint {
         };
         let in_canvas =
             |point: Point| (0..2).all(|axis| (first[axis]..=last[axis]).contains(&point[axis]));
-        self.profile.swatches.iter().any(|s| in_canvas(s.point))
+        self.overlaps_picker(last)
+            || self.profile.swatches.iter().any(|s| in_canvas(s.point))
             || self
                 .profile
                 .slider_track
                 .is_some_and(|[a, b]| in_canvas(a) || in_canvas(b))
+    }
+
+    fn overlaps_picker(&self, last: Point) -> bool {
+        self.picker
+            .zip(self.attached.as_ref())
+            .is_some_and(|(picker, target)| {
+                last[0] >= target.geometry.origin[0] + picker.bounds.left as i32
+            })
     }
 
     fn ensure_sensible_canvas(&mut self) {
@@ -1405,6 +1504,9 @@ impl ExternalPaint {
     }
 
     fn fill_color(&self) -> Option<[u8; 3]> {
+        if let Some(picker) = self.picker {
+            return Some(picker.color);
+        }
         self.profile
             .swatches
             .get(self.color)
@@ -1593,7 +1695,7 @@ impl ExternalPaint {
                 self.profile.corners,
                 [Some(first), Some(last)] if last[0] >= first[0] && last[1] >= first[1]
             )
-            && !self.profile.swatches.is_empty()
+            && (self.picker.is_some() || !self.profile.swatches.is_empty())
     }
 
     fn make_config(
@@ -1626,14 +1728,18 @@ impl ExternalPaint {
                 .detect_sidebar_x()
                 .unwrap_or(geometry.size[0] * 72 / 100),
         });
-        let overlapping_disks = self.detected_editor.is_some()
-            && self.profile.slider_track.is_some()
-            && !self.profile.is_fixed_brush();
-        let overlap = if overlapping_disks { OVERLAP } else { 1.0 };
-        let (canvas, mapping) = if is_touchup {
+        let sign = self.detected_editor == Some(EditorKind::SignEditor);
+        let use_square_brush =
+            sign && self.profile.prefer_square_brush && self.brush_pitch.is_some();
+        let shape = if use_square_brush {
+            BrushShape::Square
+        } else {
+            BrushShape::Disk
+        };
+        let (canvas, mapping, overlap) = if is_touchup {
             self.last_placement
                 .as_ref()
-                .map(|p| (p.canvas, p.mapping))
+                .map(|p| (p.canvas, p.mapping, p.overlap))
                 .ok_or_else(|| {
                     tr(
                         lang,
@@ -1646,12 +1752,14 @@ impl ExternalPaint {
                 unreachable!()
             };
             let canvas = Canvas { first, last };
-            let pitch =
+            let (pitch, overlap) =
                 self.profile
-                    .grid_pitch_for_canvas(geometry.size[1], orbit.is_some(), Some(canvas));
+                    .canvas_grid(geometry.size[1], orbit.is_some(), Some(canvas), quality);
             (
                 canvas,
-                Mapping::with_overlap(canvas, pitch, overlap).map_err(|error| error.to_string())?,
+                Mapping::with_brush(canvas, pitch, overlap, self.profile.fixed_nib(), shape)
+                    .map_err(|error| error.to_string())?,
+                overlap,
             )
         };
         let Canvas { first, last } = canvas;
@@ -1669,7 +1777,7 @@ impl ExternalPaint {
         }
         let in_canvas =
             |point: Point| (0..2).all(|axis| (first[axis]..=last[axis]).contains(&point[axis]));
-        if self.profile.swatches.iter().any(|s| in_canvas(s.point)) {
+        if self.overlaps_picker(last) || self.profile.swatches.iter().any(|s| in_canvas(s.point)) {
             return Err(tr(
                 lang,
                 "Рамка перекрывает палитру справа. Сдвиньте рамку.",
@@ -1702,7 +1810,11 @@ impl ExternalPaint {
             .into());
         }
 
-        let mode = if self.solid && !is_touchup {
+        let mode = if is_touchup {
+            Mode::TouchUp {
+                opacity: self.profile.ink_opacity(),
+            }
+        } else if self.solid {
             let color = self.fill_color().ok_or_else(|| {
                 tr(
                     lang,
@@ -1711,6 +1823,17 @@ impl ExternalPaint {
                 )
             })?;
             Mode::Solid(color)
+        } else if self.profile.black_grey
+            && self.detected_editor == Some(EditorKind::TattooChair)
+            && orbit.is_none()
+        {
+            Mode::BlackGrey
+        } else if self.profile.skin_highlights
+            && self.detected_editor == Some(EditorKind::TattooChair)
+            && self.profile.skin_tint() != 0
+            && orbit.is_none()
+        {
+            Mode::SkinHighlights
         } else {
             Mode::Artwork
         };
@@ -1741,7 +1864,8 @@ impl ExternalPaint {
         if is_touchup
             && self.last_placement.as_ref().is_some_and(|p| {
                 p.brush != brush_range
-                    || p.overlap != overlap
+                    || p.shape != shape
+                    || p.mapping.fixed_diameter() != self.profile.fixed_nib()
                     || p.opacity != self.profile.ink_opacity()
                     || self.profile.corners != [Some(p.canvas.first), Some(p.canvas.last)]
             })
@@ -1753,7 +1877,6 @@ impl ExternalPaint {
             )
             .into());
         }
-        let sign = self.detected_editor == Some(EditorKind::SignEditor);
         let (effective_quality, coarse_radius) = plan_detail(
             quality,
             custom_radius,
@@ -1763,7 +1886,7 @@ impl ExternalPaint {
         )
         .map_err(|error| error.to_string())?;
 
-        let body_mask = if !is_touchup && self.uses_body_mask() {
+        let body_mask = if self.uses_body_mask() {
             Some(Arc::clone(
                 self.body_mask
                     .as_ref()
@@ -1779,6 +1902,7 @@ impl ExternalPaint {
             self.profile.artwork_fit()
         };
         let bucket_prefill = self.profile.bucket_prefill
+            && mapping.fixed_diameter().is_none()
             && self.bucket_tool.is_some()
             && body_mask.is_none()
             && matches!(mode, Mode::Solid(_))
@@ -1800,23 +1924,53 @@ impl ExternalPaint {
             .pose_tool
             .map(|p| [origin[0] + p.x as i32, origin[1] + p.y as i32]);
         let artwork_sig = artwork.as_deref().map_or(0, artwork_signature);
+        let picker = self.picker.map(|p| super::external_job::PickerInput {
+            inks: external::InkPicker {
+                field: geometry.client_to_screen(p.field.as_f32()),
+                limit: self.profile.hex_colors.into(),
+            },
+            sample: geometry.client_to_screen(p.sample.as_f32()),
+        });
         let mut view = DefaultHasher::new();
         self.profile.brush_points.hash(&mut view);
         hard_brush_tool.hash(&mut view);
-        let use_square_brush =
-            sign && self.profile.prefer_square_brush && self.brush_pitch.is_some();
         let select_hard_brush =
             sign || (self.profile.solid_hard_brush && hard_brush_tool.is_some());
         select_hard_brush.hash(&mut view);
         use_square_brush.hash(&mut view);
+        if use_square_brush {
+            // Older runs can have the same cell count but a different physical stamp.
+            "square-tiles-v2".hash(&mut view);
+        }
         self.profile.use_line_tool.hash(&mut view);
         self.profile.ordered_dither.hash(&mut view);
+        if mode == Mode::SkinHighlights {
+            "skin-highlights-v2".hash(&mut view);
+        } else if mode == Mode::BlackGrey {
+            "black-grey".hash(&mut view);
+        }
+        if let Some(picker) = picker {
+            picker.inks.limit.hash(&mut view);
+        }
         self.profile.native_canvas_preset.hash(&mut view);
         self.profile.ink_opacity().hash(&mut view);
+        self.profile.display.hash(&mut view);
+        let measured_fixed = self.profile.measured_fixed(geometry);
+        if mapping.fixed_diameter().is_some() {
+            measured_fixed.hash(&mut view);
+        }
         self.profile.mural_tile.hash(&mut view);
         self.profile.mural_cols.hash(&mut view);
         self.profile.mural_rows.hash(&mut view);
         self.profile.tile_repeat.hash(&mut view);
+        if let Some(mask) = &body_mask {
+            mask.bounds.left.hash(&mut view);
+            mask.bounds.top.hash(&mut view);
+            mask.bounds.right.hash(&mut view);
+            mask.bounds.bottom.hash(&mut view);
+            mask.size.hash(&mut view);
+            mask.marked.hash(&mut view);
+        }
         self.uses_body_mask().hash(&mut view);
         is_touchup.hash(&mut view);
         let checkpoint_target = CheckpointTarget {
@@ -1830,7 +1984,9 @@ impl ExternalPaint {
                 .map_or("manual", EditorKind::label)
                 .into(),
             brush_slider: self.profile.slider_track,
-            overlapping_disks,
+            hex_field: picker.map(|p| p.inks.field),
+            overlapping_disks: overlap > 1.0,
+            fixed_diameter: mapping.fixed_diameter(),
             view_sig: Some(view.finish()),
         };
         let checkpoint_label = if is_touchup {
@@ -1852,6 +2008,8 @@ impl ExternalPaint {
             geometry,
             canvas,
             brush: mapping.pitch(),
+            fixed_diameter: mapping.fixed_diameter(),
+            measured_fixed,
             brush_slider: self.profile.slider_track,
             verify_brush_slider: self.verify_brush_slider,
             brush_points: self.profile.brush_points,
@@ -1867,11 +2025,8 @@ impl ExternalPaint {
             } else {
                 self.surface_color(canvas)
             },
-            skin_tint: if is_touchup {
-                0
-            } else {
-                self.profile.skin_tint()
-            },
+            // Touch-up already contains raw inks: skip matching above, not skin simulation.
+            skin_tint: self.profile.skin_tint(),
             overlap,
             alpha_threshold: if is_touchup {
                 128
@@ -1881,6 +2036,7 @@ impl ExternalPaint {
             body_mask,
             artwork_fit,
             swatches: self.profile.external_swatches(),
+            picker,
             mode,
             artwork,
             delay: Duration::from_millis(self.delay),
@@ -1917,13 +2073,21 @@ impl ExternalPaint {
         }
         self.ensure_hotkeys(ctx);
         let config = preview.config;
-        let placement = (config.orbit.is_none() && !is_touchup).then(|| simulation::Placement {
-            canvas: config.canvas,
-            mapping: config.prepared.as_ref().unwrap().mapping,
-            simulated: preview.simulation.map(|s| s.pixels),
-            brush: config.brush_range,
-            overlap: config.overlap,
-            opacity: self.profile.ink_opacity(),
+        let placement = (config.orbit.is_none() && !is_touchup).then(|| {
+            let prepared = config.prepared.as_ref().unwrap();
+            let mut placement = simulation::Placement {
+                canvas: config.canvas,
+                mapping: prepared.mapping,
+                shape: prepared.plan.brush_shape,
+                surface: preview.simulation.map(|s| s.surface),
+                brush: config.brush_range,
+                overlap: config.overlap,
+                opacity: self.profile.ink_opacity(),
+            };
+            if let Some(resume) = &config.checkpoint_resume {
+                placement.resume_surface(prepared, resume.cursor, self.last_placement.as_ref());
+            }
+            placement
         });
         let target = config.target.clone();
         let recording = config.record_timelapse;
@@ -1944,11 +2108,12 @@ impl ExternalPaint {
         self.generation = generation;
         self.preflight = preflight::Preflight::default();
         self.report("", false);
-        if target.focus_and_capture(None).is_ok() {
-            self.command(Command::StartResume);
-        } else {
-            self.command(Command::ArmStartResume);
+        if self.stop.load(Ordering::Acquire) {
+            return Ok(());
         }
+        // Let the user switch windows. The worker verifies focus, geometry
+        // and the live editor before dispatch; launching must not steal focus.
+        self.command(Command::ArmStartResume);
         Ok(())
     }
 
@@ -1983,7 +2148,12 @@ impl ExternalPaint {
     }
 
     fn discard_checkpoint(&mut self, lang: Lang) {
-        PaintCheckpoint::clear();
+        if let Err(error) = PaintCheckpoint::clear() {
+            self.checkpoint_error = Some(error);
+            self.saved_checkpoint = None;
+            self.preflight = preflight::Preflight::default();
+            return;
+        }
         self.saved_checkpoint = None;
         self.checkpoint_error = None;
         self.preflight = preflight::Preflight::default();
@@ -2012,7 +2182,9 @@ impl ExternalPaint {
             return;
         }
         let stop = Arc::clone(&self.stop);
-        stop.store(false, Ordering::Release);
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
         let restore_hwnd = external_win::current_app_hwnd();
         let ctx = ctx.clone();
         let (tx, rx) = mpsc::sync_channel(1);
@@ -2036,9 +2208,11 @@ impl ExternalPaint {
                         )
                         .into())
                     };
-                    let capture = target.focus_and_capture(restore_hwnd);
                     result.map_err(|error| error_text(lang, &error).into_owned())?;
-                    let (new_geom, new_capture) = capture?;
+                    if stop.load(Ordering::Acquire) {
+                        return Err(tr(lang, "Поворот отменён.", "Rotation cancelled.").into());
+                    }
+                    let (new_geom, new_capture) = target.focus_and_capture(restore_hwnd)?;
                     let msg = tr(lang, "Ракурс обновлён.", "Character view updated.").to_owned();
                     Ok(RotateOutcome {
                         target,
@@ -2086,8 +2260,13 @@ impl ExternalPaint {
             || !geometry.contains(placement.canvas.first)
             || !geometry.contains(placement.canvas.last)
             || self.detected_editor.is_some_and(|editor| {
-                vision::detect_editor_layout(&frame)
-                    .is_none_or(|layout| layout.editor_kind != editor)
+                if let Some(picker) = self.picker {
+                    vision::detect_sign_picker_controls(&frame)
+                        .is_none_or(|live| live.field != picker.field)
+                } else {
+                    vision::detect_editor_layout(&frame)
+                        .is_none_or(|layout| layout.editor_kind != editor)
+                }
             })
         {
             return Err(tr(
@@ -2113,44 +2292,30 @@ impl ExternalPaint {
             .into());
         }
 
-        let (mw, mh) = (missed.missed_mask.size[0], missed.missed_mask.size[1]);
-        let mut preview = RgbaImage::new(mw, mh);
-        for y in 0..mh {
-            for x in 0..mw {
-                let idx = (y * mw + x) as usize;
-                let want = expected.get_pixel(x, y).0;
-                if missed.missed_mask.marked.get(idx).copied().unwrap_or(false) {
-                    preview.put_pixel(x, y, Rgba([255, 72, 148, 235]));
-                } else if want[3] >= 128 {
-                    preview.put_pixel(x, y, Rgba([95, 210, 145, 160]));
-                }
-            }
-        }
-        let overlay_tex =
-            (mw > 0 && mh > 0).then(|| widgets::upload(ctx, "post-paint-missed-preview", &preview));
-
-        let coverage_pct = missed.coverage * 100.0;
-        let msg = format!(
-            "{}: {:.1}% ({} / {} {}, {} {})",
-            tr(lang, "Совпадение цветов", "Color match"),
-            coverage_pct,
-            missed.matched_pixels,
-            missed.target_pixels,
-            tr(lang, "пкс", "px"),
-            tr(lang, "отличаются", "different"),
-            missed.missed_pixels
-        );
+        let overlay_tex = widgets::upload(ctx, "post-paint-missed-preview", &missed.overlay);
+        let coverage = missed.matched_pixels as f32 / missed.target_pixels as f32;
         self.verification = Some(Verification {
-            coverage: missed.coverage,
+            coverage,
             target_pixels: missed.target_pixels,
             matched_pixels: missed.matched_pixels,
-            missed_pixels: missed.missed_pixels,
+            gaps: missed.gaps,
             overlay_tex,
         });
-        if missed.missed_pixels > 0 {
-            self.preflight = preflight::Preflight::for_touchup(missed.touchup_target);
+        if let Some(image) = missed.touchup {
+            self.preflight = preflight::Preflight::for_touchup(image);
         }
-        self.report(msg, false);
+        self.report(
+            format!(
+                "{}: {:.1}% · {}: {} · {}: {}",
+                tr(lang, "Совпадение", "Match"),
+                coverage * 100.0,
+                tr(lang, "К докраске", "Touch-up"),
+                missed.gaps,
+                tr(lang, "Проверить вручную", "Review"),
+                missed.target_pixels - missed.matched_pixels - missed.gaps
+            ),
+            false,
+        );
         Ok(())
     }
 
@@ -2838,32 +3003,9 @@ impl Studio {
             }
 
             // Verification overlay preview if available
-            if let Some(ver) = &session.verification
-                && let Some(tex) = &ver.overlay_tex
-            {
+            if let Some(ver) = &session.verification {
                 ui.separator();
-                let color = if ver.coverage >= 0.96 {
-                    SUCCESS
-                } else {
-                    ACCENT
-                };
-                ui.label(
-                    RichText::new(format!(
-                        "{}: {:.1}% ({} / {}, {}: {})",
-                        tr(lang, "Совпадение по площади ячеек", "Cell area match"),
-                        ver.coverage * 100.0,
-                        ver.matched_pixels,
-                        ver.target_pixels,
-                        tr(lang, "отличаются", "different"),
-                        ver.missed_pixels
-                    ))
-                    .strong()
-                    .color(color),
-                );
-                let w = ui.available_width().clamp(1.0, 320.0);
-                let res = tex.resolution_vec2();
-                let h = (w * res.y / res.x.max(1.0)).clamp(70.0, 180.0);
-                widgets::preview(ui, Some(tex), egui::vec2(w, h), "", egui::Sense::hover());
+                ver.show(ui, lang);
             }
         });
     }
@@ -2993,12 +3135,14 @@ impl Studio {
                 let sw_count = session.profile.swatches.len();
                 widgets::badge(
                     ui,
-                    &if sw_count > 0 {
+                    &if session.picker.is_some() {
+                        tr(lang, "Цвета эскиза · HEX", "Artwork colors · HEX").into()
+                    } else if sw_count > 0 {
                         format!("{}: {sw_count}", tr(lang, "Палитра", "Palette"))
                     } else {
                         tr(lang, "Нет палитры", "No palette").into()
                     },
-                    sw_count > 0,
+                    session.picker.is_some() || sw_count > 0,
                 );
                 let has_slider = session.profile.slider_track.is_some();
                 widgets::badge(
@@ -3015,7 +3159,21 @@ impl Studio {
                     let pitch = if session.preflight.is_touchup() {
                         session.last_placement.as_ref().map(|p| p.mapping.pitch())
                     } else {
-                        Some(session.profile.grid_pitch(attached.geometry.size[1], orbit))
+                        let canvas = match session.profile.corners {
+                            [Some(first), Some(last)] => Some(Canvas { first, last }),
+                            _ => None,
+                        };
+                        Some(
+                            session
+                                .profile
+                                .canvas_grid(
+                                    attached.geometry.size[1],
+                                    orbit,
+                                    canvas,
+                                    self.project.quality,
+                                )
+                                .0,
+                        )
                     };
                     if let Some(pitch) = pitch {
                         widgets::badge(
@@ -3058,12 +3216,16 @@ impl Studio {
                     attached.geometry.size,
                     attached.geometry.dpi,
                 );
-                let state_note = if probed {
+                let state_note = if probed && !session.should_auto_probe_on_start() {
                     tr(lang, " · откалибровано", " · calibrated")
                 } else if session.profile.auto_probe_on_start && session.undo_tool.is_some() {
-                    tr(lang, " · авто-замер при старте", " · auto-probe on start")
+                    tr(
+                        lang,
+                        " · оценка до замера при старте",
+                        " · estimate until auto-probe",
+                    )
                 } else {
-                    ""
+                    tr(lang, " · без замера", " · not measured")
                 };
                 if session.profile.is_fixed_brush() {
                     ui.small(format!(
@@ -3096,7 +3258,32 @@ impl Studio {
                 }
             }
 
-            if !session.profile.swatches.is_empty() {
+            if let Some(picker) = session.picker {
+                if session.solid {
+                    let [r, g, b] = picker.color;
+                    ui.label(format!(
+                        "{}: #{r:02X}{g:02X}{b:02X}",
+                        tr(lang, "Заливка", "Fill")
+                    ));
+                } else if ui
+                    .add(
+                        egui::Slider::new(&mut session.profile.hex_colors, 2..=MAX_INKS as u16)
+                            .logarithmic(true)
+                            .text(tr(lang, "Максимум цветов", "Color limit")),
+                    )
+                    .changed()
+                {
+                    *save_profile = true;
+                }
+                if !session.solid {
+                    ui.small(tr(lang,
+                        "Для портретов начните со 128 цветов. Чем больше оттенков, тем дольше нанесение.",
+                        "Start with 128 colors for portraits. More shades take longer to paint."));
+                }
+                ui.small(tr(lang,
+                    "Включите английскую раскладку в Rust. WipeInk введёт HEX каждого цвета и сверит образец.",
+                    "Use the English keyboard in Rust. WipeInk enters each HEX value and checks its swatch."));
+            } else if !session.profile.swatches.is_empty() {
                 ui.add_space(4.0);
                 if session.solid {
                     ui.small(tr(lang, "Выберите цвет заливки:", "Fill color:"));
@@ -3147,6 +3334,11 @@ impl Studio {
                 }
             }
 
+            if session.picker.is_none() && session.detected_editor == Some(EditorKind::SignEditor) {
+                ui.small(tr(lang,
+                    "Для точных оттенков включите в Rust свободный выбор цвета вместо сетки и обновите захват.",
+                    "For custom shades, switch Rust from the color grid to the HEX picker and recapture."));
+            }
             session.calibration_ui(ui, ctx, lang, save_profile);
 
             // Character rotation bar (Tattoo Chair)
@@ -3400,6 +3592,34 @@ impl Studio {
                     ).on_hover_text(tr(lang, "Использовать крупные кисти на однотонных участках.", "Use larger brushes on flat areas of color."));
                 }
             });
+            if show_body_controls(self.external_paint.detected_editor)
+                && !self.external_paint.solid
+                && !self.external_paint.orbits_body()
+                && !self.external_paint.preflight.is_touchup()
+            {
+                let session = &mut self.external_paint;
+                ui.horizontal_wrapped(|ui| {
+                    let grey = ui.checkbox(&mut session.profile.black_grey, "Black & Grey")
+                        .on_hover_text(tr(
+                            lang,
+                            "Подобрать контраст по эскизу. Используются только серые краски, в светах остаётся кожа. PNG не меняется.",
+                            "Fit contrast to the artwork. Use only neutral inks and leave skin in the highlights. Does not change the PNG.",
+                        ));
+                    let highlights = ui.add_enabled(
+                        !session.profile.black_grey,
+                        egui::Checkbox::new(&mut session.profile.skin_highlights,
+                            tr(lang, "Тату: блики без чернил", "Tattoo: Skin highlights")),
+                    ).on_hover_text(tr(
+                        lang,
+                        "В тату-кресле оставлять светлые участки цветного эскиза без чернил. Белые части тоже могут исчезнуть. Проверьте «Отпечатки».",
+                        "Leave pale highlights in color tattoos unpainted. White features can disappear too. Check Simulate ink.",
+                    ));
+                    if grey.changed() || highlights.changed() {
+                        session.simulate_surface = true;
+                        *save_profile = true;
+                    }
+                });
+            }
             if self.external_paint.detected_editor == Some(EditorKind::TattooChair)
                 && self.external_paint.orbits_body()
                 && dither
@@ -3419,8 +3639,8 @@ impl Studio {
                     if self.external_paint.profile.prefer_square_brush {
                         ui.small(tr(
                             lang,
-                            "Для картины используется квадратная кисть №4.",
-                            "Signs use square brush #4.",
+                            "Квадратная кисть №4. Для тонких линий выберите детализацию «Высокая» или «Максимум».",
+                            "Square brush #4. Use High Quality or Ultra Detail for fine lines.",
                         ));
                     } else {
                         ui.small(tr(
@@ -3532,6 +3752,9 @@ impl Studio {
                             (tr(lang, "Тонкая кн.", "Fine btn"), Capture::Fine),
                             (tr(lang, "Толстая кн.", "Coarse btn"), Capture::Coarse),
                         ] {
+                            if capture == Capture::Swatch && session.picker.is_some() {
+                                continue;
+                            }
                             if ui.add(egui::Button::selectable(session.armed == Some(capture), label))
                                 .on_hover_text(capture.prompt(lang))
                                 .clicked()
@@ -3571,7 +3794,7 @@ impl Studio {
                                 .range(0..=250)
                                 .suffix(tr(lang, " мс", " ms")),
                         ).on_hover_text(tr(lang, "Минимальная задержка между штрихами.", "Minimum delay between strokes."));
-                        if ui
+                        if session.picker.is_none() && ui
                             .checkbox(
                                 &mut session.profile.verify_swatches,
                                 tr(lang, "Проверять ячейки палитры", "Check swatch colors"),
@@ -3603,12 +3826,7 @@ impl Studio {
                     ui.add(
                         egui::ProgressBar::new(fraction(&progress))
                             .fill(ACCENT)
-                            .text(format!(
-                                "{} · {} / {}",
-                                progress.label(lang),
-                                progress.sent,
-                                progress.total
-                            )),
+                            .text(progress_label(&progress, lang)),
                     );
                     ui.small(guidance.as_ref());
                 }
@@ -3622,7 +3840,10 @@ impl Studio {
                         ),
                     );
                 }
-                if progress.orbit_fraction.is_some() && progress.state == ExecutionState::Running {
+                if progress.orbit_fraction.is_some()
+                    && progress.state == ExecutionState::Running
+                    && !progress.eta.is_zero()
+                {
                     ui.small(format!(
                         "{}: {}",
                         tr(lang, "До конца ракурса", "Current view ETA"),
@@ -3717,6 +3938,19 @@ impl Studio {
                             preview.colors,
                             format_eta(preview.seconds, lang)
                         ));
+                        if preview.config.mode == Mode::BlackGrey {
+                            ui.small(tr(
+                                lang,
+                                "Black & Grey: светлые участки останутся цветом кожи.",
+                                "Black & Grey: bare skin supplies the highlights.",
+                            ));
+                        } else if preview.config.mode == Mode::SkinHighlights {
+                            ui.small(tr(
+                                lang,
+                                "Блики без чернил: проверьте белые детали в «Отпечатках».",
+                                "Skin highlights: check white details in Simulate ink.",
+                            ));
+                        }
                         if let Some(reason) = preview.blocker {
                             ui.colored_label(widgets::WARN, reason);
                         } else if preview.needs_confirmation() {
@@ -3784,7 +4018,10 @@ impl Studio {
                                 .clicked()
                             {
                                 match session.resume_checkpoint(ctx, self.generation, lang) {
-                                    Ok(()) => self.monitor.open = true,
+                                    Ok(()) => {
+                                        self.monitor.open =
+                                            session.detected_editor != Some(EditorKind::TattooChair)
+                                    }
                                     Err(error) => session.report(error, true),
                                 }
                             }
@@ -3845,8 +4082,8 @@ impl Studio {
                         .add(btn)
                         .on_hover_text(tr(
                             lang,
-                            "Запустить план. Для остановки нажмите Esc.",
-                            "Start the plan. Press Esc to stop.",
+                            "После запуска переключитесь в окно нанесения за 10 секунд. Для остановки нажмите Esc.",
+                            "Switch to the target window within 10 seconds of starting. Press Esc to stop.",
                         ))
                         .on_disabled_hover_text(tr(
                             lang,
@@ -3987,7 +4224,9 @@ impl Studio {
         match config
             .and_then(|config| session.launch(ctx, config, self.generation, is_touchup, lang))
         {
-            Ok(()) => self.monitor.open = is_touchup || !session.orbits_body(),
+            // A floating monitor can cover the silhouette and fail the camera
+            // check before stroke one. Keep it opt-in for every chair capture.
+            Ok(()) => self.monitor.open = session.detected_editor != Some(EditorKind::TattooChair),
             Err(error) => session.report(error, true),
         }
     }
@@ -4459,6 +4698,66 @@ fn quality_label(quality: Quality, lang: Lang) -> &'static str {
     }
 }
 
+impl Verification {
+    fn show(&self, ui: &mut Ui, lang: Lang) {
+        ui.strong(format!(
+            "{}: {:.1}% ({} / {})",
+            tr(lang, "Совпадение по площади ячеек", "Cell area match"),
+            self.coverage * 100.0,
+            self.matched_pixels,
+            self.target_pixels
+        ));
+        if self.gaps > 0 {
+            ui.colored_label(
+                Color32::from_rgb(255, 114, 173),
+                format!(
+                    "{}: {}",
+                    tr(lang, "К докраске", "Touch-up candidates"),
+                    self.gaps
+                ),
+            );
+        }
+        let review = self.target_pixels - self.matched_pixels - self.gaps;
+        if review > 0 {
+            ui.colored_label(
+                widgets::WARN,
+                format!(
+                    "{}: {review}. {}",
+                    tr(lang, "Проверить вручную", "Review"),
+                    tr(
+                        lang,
+                        "Проверьте цвет, освещение и ракурс. Эти ячейки не будут докрашены.",
+                        "Check color, lighting and camera. These cells are excluded from touch-up.",
+                    )
+                ),
+            );
+        }
+        let w = ui.available_width().clamp(1.0, 320.0);
+        let res = self.overlay_tex.resolution_vec2();
+        let h = (w * res.y / res.x.max(1.0)).clamp(70.0, 180.0);
+        widgets::preview(
+            ui,
+            Some(&self.overlay_tex),
+            egui::vec2(w, h),
+            "",
+            egui::Sense::hover(),
+        );
+    }
+}
+
+fn progress_label(progress: &Progress, lang: Lang) -> String {
+    let label = progress.label(lang);
+    if progress.orbit_fraction.is_some() {
+        format!(
+            "{label} · {}: {}",
+            tr(lang, "Штрихов", "Strokes"),
+            progress.sent
+        )
+    } else {
+        format!("{label}: {} / {}", progress.sent, progress.total)
+    }
+}
+
 fn fraction(progress: &Progress) -> f32 {
     if let Some(fraction) = progress.orbit_fraction {
         fraction
@@ -4553,6 +4852,43 @@ mod tests {
     }
 
     #[test]
+    fn detailed_square_sign_keeps_minimum_size_and_respects_the_texture_limit() {
+        let mut p = CalibrationProfile {
+            editor_kind: Some(EditorKind::SignEditor),
+            slider_track: Some([[120, 10], [306, 10]]),
+            ..CalibrationProfile::default()
+        };
+        let canvas = Canvas {
+            first: [10, 10],
+            last: [294, 367],
+        };
+        let grid =
+            |p: &CalibrationProfile, quality| p.canvas_grid(1080, false, Some(canvas), quality);
+        assert_eq!(grid(&p, Quality::HighQuality), (1, 1.0));
+        assert_eq!(grid(&p, Quality::UltraDetail), (1, 1.0));
+        assert_eq!(grid(&p, Quality::Fast), (2, 1.0));
+        p.prefer_square_brush = false;
+        assert_eq!(grid(&p, Quality::HighQuality), (2, OVERLAP));
+        p.prefer_square_brush = true;
+        p.native_canvas_preset = NativeCanvasPreset::Neon128;
+        assert_eq!(grid(&p, Quality::HighQuality), (3, 1.0));
+        let one_spare = Canvas {
+            first: [0, 0],
+            last: [256, 256],
+        };
+        assert_eq!(
+            p.canvas_grid(1080, false, Some(one_spare), Quality::HighQuality),
+            (2, 1.0)
+        );
+        p.native_canvas_preset = NativeCanvasPreset::Auto;
+        p.slider_min_px = 1.33;
+        assert_eq!(grid(&p, Quality::HighQuality), (2, 1.0));
+        assert!(!p.accepts_pitch(1, 1.0));
+        assert!(p.accepts_pitch(p.brush_max_px, 1.0));
+        assert!(!p.accepts_pitch(p.brush_max_px, OVERLAP));
+    }
+
+    #[test]
     fn sign_editor_excludes_body_controls_and_uses_the_single_view_grid() {
         assert!(!show_body_controls(Some(EditorKind::SignEditor)));
         assert!(show_body_controls(Some(EditorKind::TattooChair)));
@@ -4566,7 +4902,7 @@ mod tests {
         assert_eq!(profile.grid_pitch(1080, false), 2);
         let orbit_pitch = profile.grid_pitch(1080, true);
         assert!(orbit_pitch > profile.grid_pitch(1080, false));
-        assert!(profile.accepts_pitch(orbit_pitch));
+        assert!(profile.accepts_pitch(orbit_pitch, OVERLAP));
     }
 
     #[test]
@@ -4670,7 +5006,7 @@ mod tests {
         assert_eq!(profile.ink_opacity(), 255);
         assert_eq!(profile.skin_tint(), 0);
         assert_eq!(profile.grid_pitch(1080, false), 2);
-        assert!(profile.accepts_pitch(2));
+        assert!(profile.accepts_pitch(2, 1.0));
 
         // 1440p scales proportionally (~1.333x).
         profile.apply_editor_calibration(EditorKind::SignEditor, [2560, 1440], 96);
@@ -4690,8 +5026,211 @@ mod tests {
             profile.grid_pitch(1080, true),
             profile.grid_pitch(1080, false)
         );
-        assert!(profile.accepts_pitch(2));
-        assert!(profile.accepts_pitch(3));
+        assert!(profile.accepts_pitch(2, 1.0));
+        assert!(profile.accepts_pitch(3, 1.0));
+    }
+
+    #[test]
+    fn failed_probe_revokes_pending_start_and_long_run_confirmation() {
+        for disconnected in [true, false] {
+            let mut paint = ExternalPaint::new(
+                CalibrationProfile::default(),
+                Arc::new(AtomicBool::new(false)),
+                TimelapseExports::default(),
+            );
+            let (tx, rx) = mpsc::channel();
+            paint.probe_rx = Some(rx);
+            paint.pending_start_after_probe = true;
+            paint.pending_start_confirmed = true;
+            paint.hotkey_start_requested = true;
+            if !disconnected {
+                tx.send(Err("Unconfirmed Undo.".into())).unwrap();
+            }
+            drop(tx);
+            paint.tick(&egui::Context::default(), 0, Lang::En);
+            assert!(!paint.hotkey_start_requested && !paint.pending_start_after_probe);
+            assert!(!paint.pending_start_confirmed && paint.error);
+            assert!(paint.message.contains("recapture"));
+        }
+    }
+
+    #[test]
+    fn chair_geometry_keeps_physical_palette_centers_and_drops_stale_dpi_bindings() {
+        let (original, palette) = synthetic_rust_skin_deep_frame();
+        let mut p = CalibrationProfile {
+            editor_kind: Some(EditorKind::TattooChair),
+            ..Default::default()
+        };
+        let mut geometry = Geometry {
+            origin: [0; 2],
+            size: [1920, 1080],
+            dpi: 96,
+        };
+        let display = DisplaySettings::default();
+        p.bind_geometry(geometry, false, display);
+        p.corners = [Some([400, 200]), Some([960, 820])];
+        p.slider_track = Some([[1490, 260], [1869, 260]]);
+        let frame = image::imageops::resize(&original, 2560, 1440, FilterType::Nearest);
+        let detected = vision::detect_rust_palette(&frame).unwrap();
+        let slider = vision::detect_brush_slider(&frame).unwrap();
+        let scale = |px: i32| (px * 4 + 1) / 3;
+        assert!(slider.track_start.y.round() as i32 >= scale(260));
+        assert!(slider.track_start.y.round() as i32 <= scale(278));
+        geometry.size = [2560, 1440];
+        geometry.origin = [-2560, -96];
+        for dpi in [96, 120, 144] {
+            geometry.dpi = dpi;
+            assert!(p.bind_geometry(geometry, false, display));
+            assert_eq!(p.corners, [None; 2]);
+            assert!(p.slider_track.is_none() && p.swatches.is_empty());
+            p.apply_editor_calibration(EditorKind::TattooChair, geometry.size, dpi);
+            assert!(!p.is_probed_for(EditorKind::TattooChair, geometry.size, dpi));
+            let swatches = detected.to_external_swatches(geometry.origin);
+            assert_eq!(swatches.len(), 32);
+            for (i, s) in swatches.iter().enumerate() {
+                let col = i as i32 % 4;
+                let row = i as i32 / 4;
+                let goal = [
+                    geometry.origin[0] + scale(1495 + 88 * col + 37),
+                    geometry.origin[1] + scale(460 + 62 * row + 24),
+                ];
+                assert!(
+                    s.point[0].abs_diff(goal[0]) <= 1 && s.point[1].abs_diff(goal[1]) <= 1,
+                    "swatch {i}: {:?}, expected {goal:?}",
+                    s.point
+                );
+                assert_eq!(s.color, palette[i]);
+            }
+            p.swatches = swatches.into_iter().map(SavedSwatch::from).collect();
+            p.corners = [Some([-1900, 122]), Some([-1200, 815])];
+            p.slider_track = Some([[-570, 255], [-68, 255]]);
+            assert_eq!(p.fixed_nib(), Some(5));
+            assert!(!p.measured_fixed(geometry));
+            assert_eq!(
+                p.canvas_grid(1440, false, None, Quality::Balanced),
+                (2, 1.0)
+            );
+            p.record_editor_calibration(EditorKind::TattooChair, geometry.size, dpi, true);
+            p = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+            assert!(p.is_probed_for(EditorKind::TattooChair, geometry.size, dpi));
+            assert!(p.measured_fixed(geometry));
+            assert!(!p.bind_geometry(geometry, false, display));
+        }
+        let first = p.swatches[0].point;
+        geometry.origin[0] += 100;
+        assert!(!p.bind_geometry(geometry, false, display));
+        assert_eq!(p.swatches[0].point, [first[0] + 100, first[1]]);
+        assert_eq!(p.corners[0], Some([-1800, 122]));
+        assert!(p.bind_geometry(geometry, true, display));
+        assert!(p.swatches.is_empty() && p.corners == [None; 2]);
+    }
+
+    #[test]
+    fn changing_hdr_or_white_level_never_reuses_other_display_samples() {
+        let mut profile = CalibrationProfile {
+            editor_kind: Some(EditorKind::TattooChair),
+            ..Default::default()
+        };
+        let g = Geometry {
+            origin: [0; 2],
+            size: [2560, 1440],
+            dpi: 96,
+        };
+        let editor = EditorKind::TattooChair;
+        let modes = [
+            ([1, 0, 2], None, 4),
+            ([1, 0, 2], Some(3000), 5),
+            ([1, 0, 2], Some(1500), 6),
+            ([1, 0, 3], Some(1500), 7),
+            ([2, 0, 3], Some(1500), 8),
+            ([2, 0, 3], None, 9),
+        ];
+        for (output, white, px) in modes {
+            let display = DisplaySettings {
+                display_output: Some(output),
+                sdr_white_level: white,
+            };
+            assert!(profile.bind_geometry(g, false, display));
+            assert!(profile.swatches.is_empty() && profile.slider_track.is_none());
+            assert!(!profile.is_probed_for(editor, g.size, g.dpi));
+            profile.brush_min_px = px;
+            profile.brush_max_px = px;
+            profile.record_editor_calibration(editor, g.size, g.dpi, true);
+            profile.swatches.push(SavedSwatch {
+                point: [100, 100],
+                color: [72, 81, 93],
+            });
+            profile.slider_track = Some([[10, 10], [300, 10]]);
+        }
+        let mut restored: CalibrationProfile =
+            serde_json::from_slice(&serde_json::to_vec(&profile).unwrap()).unwrap();
+        for (output, white, px) in modes {
+            let display = DisplaySettings {
+                display_output: Some(output),
+                sdr_white_level: white,
+            };
+            assert!(restored.bind_geometry(g, false, display));
+            restored.apply_editor_calibration(editor, g.size, g.dpi);
+            assert_eq!(restored.fixed_nib(), Some(px));
+            assert!(restored.measured_fixed(g));
+        }
+    }
+
+    #[test]
+    fn verification_panel_keeps_review_warning_and_touchup_candidates_visible_at_high_dpi() {
+        for lang in [Lang::Ru, Lang::En] {
+            let ctx = egui::Context::default();
+            widgets::theme(&ctx);
+            let overlay = RgbaImage::from_pixel(32, 24, Rgba([255, 190, 62, 210]));
+            let report = Verification {
+                target_pixels: 100,
+                matched_pixels: 67,
+                gaps: 5,
+                coverage: 0.67,
+                overlay_tex: widgets::upload(&ctx, "comparison", &overlay),
+            };
+            let mut active = Progress::default();
+            active.state = ExecutionState::Running;
+            active.preparing = false;
+            active.sent = 423;
+            active.total = 424;
+            active.orbit_fraction = Some(0.25);
+            let label = progress_label(&active, lang);
+            assert!(label.contains("423") && !label.contains("424"));
+            for scale in [1.0, 1.25, 1.5] {
+                let mut input = egui::RawInput::default();
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(340.0, 520.0)));
+                let output = ctx.run_ui(input, |ui| {
+                    ui.add(egui::ProgressBar::new(fraction(&active)).text(&label));
+                    report.show(ui, lang);
+                });
+                let mut warning = false;
+                let mut candidates = false;
+                for item in &output.shapes {
+                    if let egui::Shape::Text(text) = &item.shape {
+                        let content = text.galley.text();
+                        if content.contains("28") || content.contains(": 5") {
+                            warning |= content.contains("28");
+                            candidates |= content.contains(": 5");
+                            let bounds = Rect::from_min_size(text.pos, text.galley.size());
+                            println!("{lang:?} @ {scale}x {bounds:?} {content}");
+                            assert!(
+                                item.clip_rect.expand(1.0).contains_rect(bounds),
+                                "{bounds:?}"
+                            );
+                        }
+                    }
+                }
+                assert!(warning && candidates);
+                assert_eq!(output.pixels_per_point, scale);
+                output.drop_without_applying_deltas();
+            }
+        }
     }
 
     #[test]
@@ -4853,8 +5392,7 @@ mod tests {
             prepared.brush_radii()
         );
         for stroke in &prepared.plan.strokes {
-            let p_start = prepared.mapping.screen(stroke.start).unwrap();
-            let p_end = prepared.mapping.screen(stroke.end).unwrap();
+            let [p_start, p_end] = prepared.mapping.screen_stroke(stroke).unwrap();
             assert!(
                 p_start[0] >= canvas.first[0]
                     && p_start[0] <= canvas.last[0]
@@ -5139,9 +5677,13 @@ mod tests {
             first: [100, 100],
             last: [100 + 1024 - 1, 100 + 512 - 1],
         };
-        assert_eq!(profile.grid_pitch_for_canvas(1080, false, Some(canvas)), 4);
+        let pitch = |p: &CalibrationProfile| {
+            p.canvas_grid(1080, false, Some(canvas), Quality::Balanced)
+                .0
+        };
+        assert_eq!(pitch(&profile), 4);
         profile.native_canvas_preset = NativeCanvasPreset::Auto;
-        assert_eq!(profile.grid_pitch_for_canvas(1080, false, Some(canvas)), 2);
+        assert_eq!(pitch(&profile), 2);
 
         let legacy: CalibrationProfile = serde_json::from_str("{}").unwrap();
         assert!(legacy.use_line_tool);

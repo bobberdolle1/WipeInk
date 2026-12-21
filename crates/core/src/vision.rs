@@ -5,6 +5,9 @@
 //! No application-specific semantics, live capture, or image registration are assumed.
 
 pub mod marks;
+mod picker;
+
+pub use picker::{SignPicker, detect_sign_picker, detect_sign_picker_controls};
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -508,10 +511,20 @@ pub fn detect_rust_palette(image: &RgbaImage) -> Option<RustPaletteDetection> {
 /// Detects the tightly packed `4x16 = 64` swatch palette in Rust's Sign / Painting /
 /// Neon Editor right sidebar (falling back to full image if narrow).
 pub fn detect_sign_palette(image: &RgbaImage) -> Option<RustPaletteDetection> {
-    let (w, h) = image.dimensions();
-    if w < 24 || h < 64 {
+    if image.width() < 24 || image.height() < 64 {
         return None;
     }
+    tight_sign_palette(image).or_else(|| {
+        let grid = detect_sidebar_grid(image, 8, 0.62, true)?;
+        if grid.grid.calibration.rows == 16 {
+            return rust_palette_from_detection(grid);
+        }
+        project_sign_palette(image, &grid)
+    })
+}
+
+fn tight_sign_palette(image: &RgbaImage) -> Option<RustPaletteDetection> {
+    let (w, h) = image.dimensions();
     if w >= 600 && h >= 400 {
         // Rust's Sign Editor right sidebar holds `ЦВЕТ` strictly below the sliders
         // (`y >= 32%`) and above `Save/Cancel` (`y <= 92%`) inside the right 25% panel,
@@ -535,39 +548,30 @@ pub fn detect_sign_palette(image: &RgbaImage) -> Option<RustPaletteDetection> {
             }
         }
     }
-    if let Some(tight) = detect_regular_palette_grid(image, 16, 4) {
-        return Some(tight);
-    }
-    if let Some(blob_det) = detect_sidebar_grid(image, 8, 0.62, true) {
-        if blob_det.grid.calibration.rows == 16
-            && blob_det.grid.calibration.columns == 4
-            && blob_det.grid.available_colors().len() == 64
-        {
-            return rust_palette_from_detection(blob_det);
-        }
-        // Dark upper rows (rows 0..6) of the Sign 4x16 palette often fall below
-        // background-delta blob thresholds, leaving only a clean bottom 4xK subgrid.
-        // Project that aligned 4-column block upward to recover the full 4x16 grid.
-        let k_rows = blob_det.grid.calibration.rows;
-        if blob_det.grid.calibration.columns == 4 && (3..16).contains(&k_rows) {
-            let b = blob_det.bounds;
-            let row_h = b.height() as f32 / f32::from(k_rows);
-            let full_h = (row_h * 16.0).round() as u32;
-            let top_16 = b.bottom.saturating_sub(full_h);
-            let mut best: Option<(f32, RustPaletteDetection)> = None;
-            for dtop in [-3_i32, 0, 3, -6, 6] {
-                let t = (top_16 as i32 + dtop).max(0) as u32;
-                let cand = PixelRect::new(b.left, t, b.right, b.bottom);
-                if let Some((score, pal)) = evaluate_regular_grid(image, cand, 16, 4)
-                    && best.as_ref().is_none_or(|(s, _)| score > *s)
-                {
-                    best = Some((score, pal));
-                }
-            }
-            if let Some((_, pal)) = best {
-                return Some(pal);
+    detect_regular_palette_grid(image, 16, 4)
+}
+
+fn project_sign_palette(image: &RgbaImage, blob_det: &Detection) -> Option<RustPaletteDetection> {
+    // Dark upper rows (rows 0..6) of the Sign 4x16 palette often fall below
+    // background-delta blob thresholds, leaving only a clean bottom 4xK subgrid.
+    // Project that aligned 4-column block upward to recover the full 4x16 grid.
+    let k_rows = blob_det.grid.calibration.rows;
+    if blob_det.grid.calibration.columns == 4 && (3..16).contains(&k_rows) {
+        let b = blob_det.bounds;
+        let row_h = b.height() as f32 / f32::from(k_rows);
+        let full_h = (row_h * 16.0).round() as u32;
+        let top_16 = b.bottom.saturating_sub(full_h);
+        let mut best: Option<(f32, RustPaletteDetection)> = None;
+        for dtop in [-3_i32, 0, 3, -6, 6] {
+            let t = (top_16 as i32 + dtop).max(0) as u32;
+            let cand = PixelRect::new(b.left, t, b.right, b.bottom);
+            if let Some((score, pal)) = evaluate_regular_grid(image, cand, 16, 4)
+                && best.as_ref().is_none_or(|(s, _)| score > *s)
+            {
+                best = Some((score, pal));
             }
         }
+        return best.map(|(_, pal)| pal);
     }
     None
 }
@@ -616,37 +620,42 @@ fn detect_palette_with_kind(image: &RgbaImage) -> Option<(EditorKind, RustPalett
     if w < 16 || h < 16 {
         return None;
     }
-    let sign_pal = detect_sign_palette(image);
-    let tattoo_det = detect_sidebar_grid(image, 8, 0.62, true)
-        .and_then(rust_palette_from_detection)
-        .or_else(|| detect_regular_palette_grid(image, 8, 4));
-
-    match (sign_pal, tattoo_det) {
-        (Some(sign), Some(tattoo)) => {
-            if tattoo.detection.grid.calibration.rows == 16
-                && tattoo.detection.grid.calibration.columns == 4
-                && tattoo.swatches.len() == 64
-                && tattoo.detection.confidence > sign.detection.confidence
-            {
-                Some((EditorKind::SignEditor, tattoo))
-            } else {
-                Some((EditorKind::SignEditor, sign))
-            }
-        }
-        (Some(sign), None) => Some((EditorKind::SignEditor, sign)),
-        (None, Some(tattoo)) => {
-            let kind = if tattoo.detection.grid.calibration.rows == 16
-                && tattoo.detection.grid.calibration.columns == 4
-                && tattoo.swatches.len() >= 48
-            {
-                EditorKind::SignEditor
-            } else {
-                EditorKind::TattooChair
-            };
-            Some((kind, tattoo))
-        }
-        (None, None) => None,
+    // A chair normally fails the tight sign search. Reuse its sidebar scan
+    // for both the projected sign hypothesis and the 4x8 grid.
+    let sidebar = detect_sidebar_grid(image, 8, 0.62, true);
+    let sign_pal = if w >= 24 && h >= 64 {
+        tight_sign_palette(image).or_else(|| project_sign_palette(image, sidebar.as_ref()?))
+    } else {
+        None
+    };
+    if let Some(sign) = sign_pal {
+        let best = sidebar
+            .filter(|d| d.grid.calibration.rows == 16 && d.confidence > sign.detection.confidence)
+            .and_then(rust_palette_from_detection)
+            .unwrap_or(sign);
+        return Some((EditorKind::SignEditor, best));
     }
+    // At small UI scales the darkest swatch can merge into the sidebar
+    // through an antialiased edge. Re-segment that near-complete lattice;
+    // never synthesize the missing row or relax the full-grid requirement.
+    let near_chair = sidebar.as_ref().is_some_and(|d| {
+        d.grid.calibration.columns == 4 && matches!(d.grid.calibration.rows, 7 | 8)
+    });
+    let palette = sidebar
+        .and_then(rust_palette_from_detection)
+        .or_else(|| {
+            if !near_chair {
+                return None;
+            }
+            rust_palette_from_detection(detect_sidebar_grid(image, 5, 0.62, true)?)
+        })
+        .or_else(|| detect_regular_palette_grid(image, 8, 4))?;
+    let kind = if palette.detection.grid.calibration.rows == 16 {
+        EditorKind::SignEditor
+    } else {
+        EditorKind::TattooChair
+    };
+    Some((kind, palette))
 }
 
 fn detect_sidebar_grid(
@@ -678,26 +687,22 @@ fn detect_sidebar_grid(
 }
 
 fn rust_palette_from_detection(detection: Detection) -> Option<RustPaletteDetection> {
-    let cols = detection.grid.calibration.columns;
-    let swatches = detection
-        .grid
-        .swatches
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, swatch)| {
-            let color = swatch.color?;
-            Some(RustSwatch {
-                row: (idx as u16) / cols,
-                column: (idx as u16) % cols,
-                center: swatch.center,
-                bounds: swatch.bounds,
-                color,
-                confidence: swatch.confidence,
-            })
-        })
-        .collect::<Vec<_>>();
-    if swatches.is_empty() {
+    // The generic detector also accepts partial rows and the in-game status bars.
+    // Neither identifies an editor. Every Rust slot must have a sampled color.
+    let cal = &detection.grid.calibration;
+    if cal.columns != 4 || !matches!(cal.rows, 8 | 16) {
         return None;
+    }
+    let mut swatches = Vec::with_capacity(detection.grid.swatches.len());
+    for (idx, swatch) in detection.grid.swatches.iter().enumerate() {
+        swatches.push(RustSwatch {
+            row: idx as u16 / cal.columns,
+            column: idx as u16 % cal.columns,
+            center: swatch.center,
+            bounds: swatch.bounds,
+            color: swatch.color?,
+            confidence: swatch.confidence,
+        });
     }
     Some(RustPaletteDetection {
         detection,
@@ -1975,14 +1980,22 @@ impl BrushSliderDetection {
 
 /// Distinguishes the filled portion of a Rust slider from its muted olive track.
 pub fn is_slider_fill_color([r, g, b, a]: [u8; 4]) -> bool {
-    a >= MIN_ALPHA && g >= 65 && g.saturating_sub(r) >= 16 && g.saturating_sub(b) >= 18
+    // Increasing capture brightness can give the empty olive track a large
+    // absolute green surplus. Only the fill has such a low blue/green ratio.
+    a >= MIN_ALPHA && g >= 65 && g.saturating_sub(r) >= 16 && u16::from(b) * 5 < u16::from(g) * 3
+}
+
+fn is_slider_olive([r, g, b, a]: [u8; 4]) -> bool {
+    // The empty track and attached value field share a hue, not a brightness.
+    let [r, g, b] = [r, g, b].map(u16::from);
+    a >= MIN_ALPHA
+        && g >= 60
+        && (8 * g..=9 * g).contains(&(10 * r))
+        && (12 * g..=15 * g).contains(&(20 * b))
 }
 
 fn is_slider_track_surface(pixel: [u8; 4]) -> bool {
-    // Rust renders the empty track as opaque olive, distinct from the darker
-    // adjacent numeric input. Recognize it even when there is no green fill.
-    is_slider_fill_color(pixel)
-        || (pixel[3] >= MIN_ALPHA && rgb_delta(rgb(pixel), [71, 83, 53]) <= 4)
+    is_slider_fill_color(pixel) || is_slider_olive(pixel)
 }
 
 /// Locates the topmost horizontal slider track (`РАЗМЕР`, brush size) in the
@@ -1997,12 +2010,12 @@ fn detect_brush_slider_above(
     palette_top: Option<u32>,
 ) -> Option<BrushSliderDetection> {
     let (w, h) = image.dimensions();
-    let min_track_w = (w / 14).max(75);
+    // Wider aspect ratios add viewport space, not width to the controls.
+    let min_track_w = (w.min(h * 16 / 9) / 14).max(75);
     if w < min_track_w || h < 16 {
         return None;
     }
     let search_left = if w >= 600 { w * 55 / 100 } else { 0 };
-    let search_right = w;
     let search_bottom = palette_top
         .or_else(|| detect_rust_palette(image).map(|p| p.detection.bounds.top))
         .map(|top| top.min(h))
@@ -2011,6 +2024,52 @@ fn detect_brush_slider_above(
         return None;
     }
 
+    let region = PixelRect::new(search_left, 0, w, search_bottom);
+    let mut candidates = slider_candidates(image, region, min_track_w, 44.max(h / 30));
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let n = candidates.len();
+    let mut chain_below = vec![0_usize; n];
+    for i in (0..n).rev() {
+        let mut best_next = 0;
+        for j in (i + 1)..n {
+            if is_stacked_slider_pair(&candidates[i], &candidates[j], h) {
+                best_next = best_next.max(1 + chain_below[j]);
+            }
+        }
+        chain_below[i] = best_next;
+    }
+
+    let mut best_idx = 0;
+    let mut best_score = f32::NEG_INFINITY;
+    for (i, cand) in candidates.iter().enumerate() {
+        let track_w = cand.bounds.width() as f32;
+        let bar_h = cand.bounds.height() as f32;
+        let aspect = (track_w / bar_h).min(20.0) / 20.0;
+        let width_score = (track_w / (w as f32 * 0.14).max(150.0)).min(1.0);
+        let stack_bonus = (chain_below[i].min(3) as f32) * 0.50;
+        let score = stack_bonus + 0.45 * cand.confidence + 0.35 * aspect + 0.20 * width_score;
+        if score > best_score {
+            best_score = score;
+            best_idx = i;
+        }
+    }
+
+    let mut winner = candidates.swap_remove(best_idx);
+    winner.confidence = (winner.confidence + 0.10 * chain_below[best_idx].min(2) as f32).min(1.0);
+    Some(winner)
+}
+
+fn slider_candidates(
+    image: &RgbaImage,
+    region: PixelRect,
+    min_track_w: u32,
+    max_track_h: u32,
+) -> Vec<BrushSliderDetection> {
+    let w = image.width();
+    let search_right = region.right;
     #[derive(Clone, Copy)]
     struct TrackRun {
         y: u32,
@@ -2018,8 +2077,8 @@ fn detect_brush_slider_above(
         right: u32,
     }
     let mut row_runs: Vec<TrackRun> = Vec::new();
-    for y in 0..search_bottom {
-        let mut x = search_left;
+    for y in region.top..region.bottom {
+        let mut x = region.left;
         while x < search_right {
             if !is_slider_track_surface(image.get_pixel(x, y).0) {
                 x += 1;
@@ -2034,8 +2093,6 @@ fn detect_brush_slider_above(
                 if is_slider_track_surface(pixel) {
                     right = x + 1;
                     gap = 0;
-                } else if is_slider_readout_shade(rgb(pixel)) {
-                    break;
                 } else {
                     gap += 1;
                     if gap > 1 {
@@ -2052,7 +2109,13 @@ fn detect_brush_slider_above(
 
     // Group vertically contiguous runs into track candidates.
     let mut used = vec![false; row_runs.len()];
-    let mut candidates: Vec<BrushSliderDetection> = Vec::new();
+    struct SliderBand {
+        bounds: PixelRect,
+        fill_right: u32,
+        readout: Option<u32>,
+        coverage: f32,
+    }
+    let mut bands = Vec::new();
     for i in 0..row_runs.len() {
         if used[i] {
             continue;
@@ -2087,24 +2150,28 @@ fn detect_brush_slider_above(
         let bar_h = bottom - top;
         let bar_w = right - left;
         let coverage = track_pixels as f32 / (bar_h * bar_w) as f32;
-        if !(6..=44).contains(&bar_h) || bar_w < 2 || coverage < 0.55 {
+        if !(6..=max_track_h).contains(&bar_h) || bar_w < 2 || coverage < 0.55 {
             continue;
         }
 
-        // A darker track style may not match the olive seed. Trace its continuation
-        // against the local background, but never include the adjacent numeric input.
-        let surround_right = (left + 64).min(search_right).max(right);
-        let bg_color = sample_vertical_surround(image, left, surround_right, top, bottom);
-        let mid_top = top + bar_h / 4;
-        let mid_bot = (bottom - bar_h / 4).max(mid_top + 1);
+        // The dark, neutral track style only seeds the filled part. Trace the
+        // rest against the local background. Olive bands already span both
+        // the empty track and any attached value field.
+        let column = |x| slider_column(image, x, top, bottom);
+        let olive_end = is_slider_olive(column(right - 1));
+        let bg_color = if olive_end {
+            None
+        } else {
+            sample_vertical_surround(image, left, search_right, top, bottom)
+        };
         let mut track_right = right;
         let mut track_ref: Option<[u8; 3]> = None;
         let mut knob_skip = 0_u32;
         let max_text_gap = (w / 48).clamp(16, 48);
         let mut tx = right;
-        while tx < search_right {
-            let col = median_column_rgb(image, tx, mid_top, mid_bot);
-            if slider_track_boundary(col, bg_color) {
+        while !olive_end && tx < search_right {
+            let col = rgb(column(tx));
+            if bg_color.is_some_and(|bg| rgb_delta(col, bg) <= 8) {
                 break;
             }
             if let Some(ref_rgb) = track_ref {
@@ -2117,8 +2184,8 @@ fn detect_brush_slider_above(
                     let mut resumed_at = None;
                     let look_limit = (tx + max_text_gap).min(search_right);
                     for lx in (tx + 1)..look_limit {
-                        let lcol = median_column_rgb(image, lx, mid_top, mid_bot);
-                        if slider_track_boundary(lcol, bg_color) {
+                        let lcol = rgb(column(lx));
+                        if bg_color.is_some_and(|bg| rgb_delta(lcol, bg) <= 8) {
                             break;
                         }
                         if rgb_delta(lcol, ref_rgb) <= 18 {
@@ -2148,20 +2215,62 @@ fn detect_brush_slider_above(
                 tx += 1;
             }
         }
-        let track_w = track_right - left;
-        if track_w < min_track_w || (track_w as f32 / bar_h as f32) < 4.0 {
+        if track_right - left < min_track_w.max(4 * bar_h) {
             continue;
         }
         let bounds = PixelRect::new(left, top, track_right, bottom);
-        let support = (mid_bot - mid_top) / 2 + 1;
-        let fill_right = (left..track_right)
-            .find(|&x| {
-                (mid_top..mid_bot)
-                    .filter(|&y| is_slider_fill_color(image.get_pixel(x, y).0))
-                    .nth((support - 1) as usize)
-                    .is_none()
-            })
+        // At fractional scale the first column can be a mixture of the
+        // background and fill. Only bridge it if the fill continues inside.
+        let fill_start = if is_slider_fill_color(column(left + 1)) {
+            left + 1
+        } else {
+            left
+        };
+        let fill_right = (fill_start..track_right)
+            .find(|&x| !is_slider_fill_color(column(x)))
             .unwrap_or(track_right);
+        let readout = slider_readout_start(image, bounds, fill_right);
+        bands.push(SliderBand {
+            bounds,
+            fill_right,
+            readout,
+            coverage,
+        });
+    }
+
+    let mut candidates = Vec::with_capacity(bands.len());
+    for &SliderBand {
+        mut bounds,
+        fill_right,
+        readout,
+        coverage,
+    } in &bands
+    {
+        // At maximum there is no empty track to compare with the readout.
+        // A sibling's measured seam resolves even a blank/obscured readout,
+        // but only if it coincides with this slider's own fill transition.
+        if let Some(edge) = readout {
+            bounds.right = edge;
+        } else if fill_right < bounds.right
+            && bands.iter().any(|other| {
+                other.readout == Some(fill_right)
+                    && other.bounds.left == bounds.left
+                    && other.bounds.right == bounds.right
+            })
+        {
+            bounds.right = fill_right;
+        }
+        let PixelRect {
+            left,
+            top,
+            right: track_right,
+            bottom,
+        } = bounds;
+        let bar_h = bounds.height();
+        let track_w = bounds.width();
+        if track_w < min_track_w.max(4 * bar_h) {
+            continue;
+        }
         let fill_bounds = PixelRect::new(left, top, fill_right, bottom);
         let y_mid = top as f32 + bar_h as f32 * 0.5;
         let track_start = Point::new(left as f32 + 1.0, y_mid);
@@ -2179,49 +2288,42 @@ fn detect_brush_slider_above(
         });
     }
 
-    if candidates.is_empty() {
+    candidates.sort_by_key(|c| (c.bounds.top, c.bounds.left));
+    candidates
+}
+
+fn slider_readout_start(image: &RgbaImage, band: PixelRect, fill_right: u32) -> Option<u32> {
+    if band.right - fill_right < 3 {
+        return None;
+    }
+    let column = |x| slider_column(image, x, band.top, band.bottom);
+    // Fractional scaling blends the boundary column with the background
+    // or the green fill. Compare interiors, then locate the actual seam.
+    let first = column(fill_right + 1);
+    let last = column(band.right - 2);
+    if !is_slider_olive(first) || !is_slider_olive(last) {
         return None;
     }
 
-    candidates.sort_by_key(|c| (c.bounds.top, c.bounds.left));
-    let n = candidates.len();
-    let mut chain_below = vec![0_usize; n];
-    for i in (0..n).rev() {
-        let mut best_next = 0;
-        for j in (i + 1)..n {
-            if is_stacked_slider_pair(&candidates[i], &candidates[j], h) {
-                best_next = best_next.max(1 + chain_below[j]);
-            }
-        }
-        chain_below[i] = best_next;
+    // The empty track is flat. The value input is a slightly darker shade
+    // of the same olive, even when both were amplified by HDR capture.
+    let threshold = first[1] - first[1] / 16;
+    if last[1] < threshold {
+        return (fill_right + 1..band.right).find(|&x| column(x)[1] < threshold);
     }
 
-    let mut best_idx = 0;
-    let mut best_score = f32::NEG_INFINITY;
-    for (i, cand) in candidates.iter().enumerate() {
-        let track_w = cand.bounds.width() as f32;
-        let bar_h = cand.bounds.height() as f32;
-        let aspect = (track_w / bar_h).min(20.0) / 20.0;
-        let width_score = (track_w / (w as f32 * 0.14).max(150.0)).min(1.0);
-        let stack_bonus = (chain_below[i].min(3) as f32) * 0.50;
-        let score = stack_bonus + 0.45 * cand.confidence + 0.35 * aspect + 0.20 * width_score;
-        if score > best_score {
-            best_score = score;
-            best_idx = i;
-        }
+    // A fully filled track abuts the field directly. Require a separate
+    // short, labelled field rather than cutting off any plain olive tail.
+    let tail = band.right - fill_right;
+    let h = band.height();
+    if !(h..=3 * h).contains(&tail) || tail * 3 > band.width() {
+        return None;
     }
-
-    let mut winner = candidates.swap_remove(best_idx);
-    winner.confidence = (winner.confidence + 0.10 * chain_below[best_idx].min(2) as f32).min(1.0);
-    Some(winner)
-}
-
-fn slider_track_boundary(color: [u8; 3], background: Option<[u8; 3]>) -> bool {
-    is_slider_readout_shade(color) || background.is_some_and(|bg| rgb_delta(color, bg) <= 8)
-}
-
-fn is_slider_readout_shade(color: [u8; 3]) -> bool {
-    rgb_delta(color, [62, 74, 48]) <= 5
+    let mid = band.top + h / 2;
+    let mut label = (fill_right..band.right)
+        .filter(|&x| image.get_pixel(x, mid)[1].saturating_sub(first[1]) >= 32);
+    let start = label.next()?;
+    (label.next_back()? - start >= tail / 4).then_some(fill_right)
 }
 
 fn is_stacked_slider_pair(
@@ -2296,27 +2398,30 @@ fn sample_vertical_surround(
     ])
 }
 
-fn median_column_rgb(image: &RgbaImage, x: u32, y0: u32, y1: u32) -> [u8; 3] {
-    let mut rs = Vec::with_capacity((y1 - y0) as usize);
-    let mut gs = Vec::with_capacity((y1 - y0) as usize);
-    let mut bs = Vec::with_capacity((y1 - y0) as usize);
-    for y in y0..y1 {
-        let p = image.get_pixel(x, y).0;
-        rs.push(p[0]);
-        gs.push(p[1]);
-        bs.push(p[2]);
+// Average the two rims, not the middle: a label can cover most of a
+// column without changing either the fill edge or the readout boundary.
+fn slider_column(image: &RgbaImage, x: u32, top: u32, bottom: u32) -> [u8; 4] {
+    let rim = (bottom - top) / 6;
+    let mut sum = [0_u32; 4];
+    for y in (top..top + rim).chain(bottom - rim..bottom) {
+        let pixel = image.get_pixel(x, y);
+        for (total, channel) in sum.iter_mut().zip(pixel.0) {
+            *total += u32::from(channel);
+        }
     }
-    let mid = rs.len() / 2;
-    [
-        *rs.select_nth_unstable(mid).1,
-        *gs.select_nth_unstable(mid).1,
-        *bs.select_nth_unstable(mid).1,
-    ]
+    sum.map(|v| (v / (2 * rim)) as u8)
 }
 
 /// Segments the foreground character body from the dark studio backdrop inside `rect`
 /// using perimeter background color estimation and flood-fill subtraction.
 pub fn extract_body_mask(image: &RgbaImage, rect: PixelRect) -> Mask {
+    extract_body_band(image, rect, 0)
+}
+
+/// Inspect extra rows above and below an interior camera cut. A dark patch
+/// enclosed by skin must not become backdrop just because the cut bisects it.
+/// Context never changes the paintable bounds or the sampling grid inside.
+pub fn extract_body_band(image: &RgbaImage, rect: PixelRect, context: u32) -> Mask {
     let full = PixelRect::new(0, 0, image.width(), image.height());
     let bounds = rect.intersection(full);
     let size = reduced_size(bounds, 1024);
@@ -2328,15 +2433,29 @@ pub fn extract_body_mask(image: &RgbaImage, rect: PixelRect) -> Mask {
             marked: Vec::new(),
         };
     }
-    let (wu, hu) = (w as usize, h as usize);
+    let pad = context
+        .min(bounds.top)
+        .min(image.height() - bounds.bottom)
+        .min(bounds.height());
+    let extra = (u64::from(pad) * u64::from(h) / u64::from(bounds.height())) as u32;
+    let (wu, hu) = (w as usize, (h + 2 * extra) as usize);
     let mut pixels = Vec::with_capacity(wu * hu);
-    for y in 0..h {
-        for x in 0..w {
-            pixels.push(at_fraction(image, bounds, [x, y], size));
+    for (top, bottom, rows) in [
+        (bounds.top - pad, bounds.top, extra),
+        (bounds.top, bounds.bottom, h),
+        (bounds.bottom, bounds.bottom + pad, extra),
+    ] {
+        let region = PixelRect::new(bounds.left, top, bounds.right, bottom);
+        for y in 0..rows {
+            for x in 0..w {
+                pixels.push(at_fraction(image, region, [x, y], [w, rows]));
+            }
         }
     }
+    let start = extra as usize * wu;
+    let band = start..start + h as usize * wu;
 
-    // Estimate studio backdrop color from the perimeter of `bounds`.
+    // Estimate studio backdrop color from the outer perimeter.
     let perimeter = (0..wu)
         .chain((0..hu).map(|y| y * wu + wu - 1))
         .chain((0..wu).map(|x| (hu - 1) * wu + x))
@@ -2359,7 +2478,7 @@ pub fn extract_body_mask(image: &RgbaImage, rect: PixelRect) -> Mask {
         return Mask {
             bounds,
             size,
-            marked: pixels.iter().map(|p| p[3] >= 128).collect(),
+            marked: pixels[band].iter().map(|p| p[3] >= 128).collect(),
         };
     }
 
@@ -2433,8 +2552,15 @@ pub fn extract_body_mask(image: &RgbaImage, rect: PixelRect) -> Mask {
         }
     }
 
-    let mut marked: Vec<bool> = is_bg.into_iter().map(|b| !b).collect();
-    remove_tiny_foreground_specks(&mut marked, wu, hu, 16);
+    let mut marked = is_bg;
+    if start != 0 {
+        marked.copy_within(band, 0);
+        marked.truncate(wu * h as usize);
+    }
+    for pixel in &mut marked {
+        *pixel = !*pixel;
+    }
+    remove_tiny_foreground_specks(&mut marked, wu, h as usize, 16);
     Mask {
         bounds,
         size,
@@ -2879,7 +3005,10 @@ fn detect_top_bar_tools(
         return (None, None);
     }
     let region = PixelRect::new(0, 0, max_x, max_y);
-    let bg = estimate_region_bg(image, region);
+    // A close-up puts the model behind the toolbar. Background subtraction
+    // then joins Undo to the shoulder. The chair's eight buttons all have a
+    // green backing (including disabled Undo/Redo); signs also have red Trash.
+    let bg = (editor_kind == EditorKind::SignEditor).then(|| estimate_region_bg(image, region));
     let mut mask = Mask {
         bounds: region,
         size: [region.width(), region.height()],
@@ -2888,7 +3017,13 @@ fn detect_top_bar_tools(
     for y in 0..region.height() {
         for x in 0..region.width() {
             let p = image.get_pixel(x, y).0;
-            if p[3] >= MIN_ALPHA && rgb_delta(rgb(p), bg) >= 20 {
+            let button = match bg {
+                Some(bg) => rgb_delta(rgb(p), bg) >= 20,
+                None => {
+                    p[1] >= 70 && p[1].saturating_sub(p[0]) >= 5 && p[1].saturating_sub(p[2]) >= 16
+                }
+            };
+            if p[3] >= MIN_ALPHA && button {
                 mask.marked[(y * region.width() + x) as usize] = true;
             }
         }
@@ -2936,7 +3071,7 @@ fn detect_top_bar_tools(
             .collect();
         row.sort_by_key(|r| r.left);
         row.dedup_by(|a, b| (a.center().x - b.center().x).abs() < aw * 0.5);
-        if row.len() < 6 {
+        if row.len() < 6 || (editor_kind == EditorKind::TattooChair && row.len() != 8) {
             continue;
         }
         let pitch = match row.last() {
@@ -3109,6 +3244,16 @@ fn retain_body_component(image: &RgbaImage, mut mask: Mask, cropped_only: bool) 
         .filter(|(_, comp)| looks_like_body(image, &mask, comp, cropped_only))
         .max_by_key(|(_, comp)| comp.cells.len())?;
     let body = components.swap_remove(body);
+    // In a waist close-up the toolbar touches the upper edge of the shirt.
+    // It can belong to the same component, unlike the free-standing icons.
+    if cropped_only && body.y_min == 0 && body.y_max + 1 == mask.size[1] as usize {
+        let w = mask.size[0] as usize;
+        let row = mask.size[1] as usize / 2;
+        let middle = BodySpan::from_row(&mask.marked[row * w..(row + 1) * w]);
+        if middle.width() * 3 < w * 2 {
+            mask.marked[..w * (row / 5)].fill(false);
+        }
+    }
     for comp in &components {
         for &idx in &comp.cells {
             mask.marked[idx] = false;
@@ -3399,6 +3544,22 @@ fn fills_cropped_view(rows: &[BodySpan], viewport_width: usize) -> bool {
     narrow_top >= (n / 10).max(2) && flaring >= (n / 16).max(2) && broad_bottom >= (n / 4).max(2)
 }
 
+// Shift + right drag can frame just the abdomen. Require both sides to
+// taper progressively into the waist and flare again toward the hips.
+// A rectangular panel, even with a narrower centre section, must fail.
+fn cropped_waist(rows: &[BodySpan], width: usize) -> bool {
+    let at = |percent: usize| rows[(rows.len() - 1) * percent / 100];
+    let waist = at(55);
+    if waist.center().abs_diff(width / 2) > width / 16
+        || !(width / 3..width * 2 / 3).contains(&waist.width())
+    {
+        return false;
+    }
+    let wider =
+        |a: BodySpan, b: BodySpan| a.left + width / 60 < b.left && a.right > b.right + width / 60;
+    wider(at(16), at(31)) && wider(at(31), waist) && wider(at(80), waist) && wider(at(94), at(80))
+}
+
 fn looks_like_body(
     image: &RgbaImage,
     mask: &Mask,
@@ -3421,7 +3582,7 @@ fn looks_like_body(
     let tall = height * 5 >= mh;
     let wide = width * 5 >= mw * 4;
     let reaches_top_and_bottom = comp.y_min <= mh / 20 && comp.y_max + 1 >= mh - mh / 20;
-    if cropped_only && (!reaches_top_and_bottom || width * 4 < mw * 3) {
+    if cropped_only && !reaches_top_and_bottom {
         return false;
     }
     let mut spans = Vec::new();
@@ -3435,7 +3596,9 @@ fn looks_like_body(
                 right: x + 1,
             });
         }
-        if reaches_top_and_bottom && fills_cropped_view(&spans, mw) {
+        if reaches_top_and_bottom
+            && (fills_cropped_view(&spans, mw) || (cropped_only && cropped_waist(&spans, mw)))
+        {
             return true;
         }
     }
@@ -3505,10 +3668,19 @@ fn looks_like_body(
     for &idx in comp.cells.iter().step_by((comp.cells.len() / 16).max(1)) {
         let at = [(idx % mw) as u32, (idx / mw) as u32];
         let [r, g, b, _] = at_fraction(image, mask.bounds, at, mask.size);
-        warm += (r >= 96 && r.saturating_sub(g) >= 12 && g.saturating_sub(b) >= 8) as usize;
+        warm += is_skin_sample([r, g, b]) as usize;
         total += 1;
     }
     warm * 4 >= total * 3
+}
+
+/// Warm, exposed surface sample for the chair's illumination estimate, not a silhouette test.
+pub fn is_skin_sample(rgb: [u8; 3]) -> bool {
+    is_skin_sample_at(rgb, 96)
+}
+
+pub(crate) fn is_skin_sample_at([r, g, b]: [u8; 3], min_red: u8) -> bool {
+    r >= min_red && r.saturating_sub(g) >= 12 && g.saturating_sub(b) >= 8
 }
 
 /// Suggests a tight chest / upper-torso placement in the left character viewport.
@@ -4127,6 +4299,22 @@ mod tests {
     }
 
     #[test]
+    fn status_bars_are_not_a_tattoo_chair() {
+        let mut frame = RgbaImage::from_pixel(800, 450, Rgba([42, 42, 42, 255]));
+        let bars = [
+            [144, 180, 62, 255],
+            [65, 155, 194, 255],
+            [214, 125, 45, 255],
+        ];
+        for (i, color) in bars.into_iter().enumerate() {
+            let top = 353 + i as u32 * 24;
+            fill(&mut frame, PixelRect::new(666, top, 764, top + 16), color);
+        }
+        assert!(detect_grid(&frame).is_some());
+        assert!(detect_editor_layout(&frame).is_none());
+    }
+
+    #[test]
     fn detect_rust_palette_and_brush_slider_on_4k_sidebar_layout() {
         let (w, h) = (3840, 2160);
         let mut image = RgbaImage::from_pixel(w, h, Rgba([59, 56, 49, 255]));
@@ -4233,6 +4421,26 @@ mod tests {
     }
 
     #[test]
+    fn interior_camera_cut_preserves_enclosed_ink_but_not_open_background() {
+        let dark = [42, 42, 42, 255];
+        let mut frame = RgbaImage::from_pixel(120, 120, Rgba(dark));
+        fill(
+            &mut frame,
+            PixelRect::new(30, 12, 90, 110),
+            [150, 100, 84, 255],
+        );
+        fill(&mut frame, PixelRect::new(50, 37, 70, 52), dark);
+        fill(&mut frame, PixelRect::new(74, 12, 80, 52), dark);
+        let bounds = PixelRect::new(0, 40, 120, 90);
+        let mask = extract_body_band(&frame, bounds, 10);
+        assert!(mask.at_screen([55, 40]));
+        assert!(!mask.at_screen([76, 40]));
+        assert!(!mask.at_screen([45, 39]));
+        assert!(!mask.at_screen([45, 90]));
+        assert_eq!(mask.marked.len(), 120 * 50);
+    }
+
+    #[test]
     fn empty_reference_or_capture_never_reports_success() {
         let blank = RgbaImage::new(4, 4);
         let ink = RgbaImage::from_pixel(4, 4, Rgba([1, 2, 3, 255]));
@@ -4334,6 +4542,99 @@ mod tests {
         assert!(slider.bounds.left >= 1638 && slider.bounds.right >= 1848);
         assert!(slider.bounds.width() >= 200);
         assert!((slider.current_ratio - (90.0 / 210.0)).abs() < 0.05);
+    }
+
+    #[test]
+    fn slider_separates_similarly_tinted_fields_across_brightness_and_scale() {
+        for (width, height, field, brightness) in [(132, 20, 42, 1), (228, 36, 68, 2)] {
+            let tint = |r: u8, g: u8, b: u8| [r * brightness, g * brightness, b * brightness, 255];
+            let track = tint(69, 80, 52);
+            let ink = tint(96, 120, 60);
+            let input = tint(61, 71, 46);
+            let left = 18;
+            let right = left + width;
+            for size in [0, 1, width * 95 / 100, width] {
+                let mut image = RgbaImage::from_pixel(360, 180, Rgba([30, 30, 24, 255]));
+                for (y, filled) in [(10, size), (64, 0), (118, width)] {
+                    fill(
+                        &mut image,
+                        PixelRect::new(left, y, right, y + height),
+                        track,
+                    );
+                    fill(
+                        &mut image,
+                        PixelRect::new(left, y, left + filled, y + height),
+                        ink,
+                    );
+                    fill(
+                        &mut image,
+                        PixelRect::new(right, y, right + field, y + height),
+                        input,
+                    );
+                    // Labels cross the fill and empty surfaces. Leave the maximum
+                    // field blank so its digits cannot be used to find the seam.
+                    let line =
+                        |x| PixelRect::new(x, y + height / 5, x + 5, y + height - height / 5);
+                    fill(&mut image, line(left + width / 2), [240; 4]);
+                    if filled != width {
+                        fill(&mut image, line(right + field / 3), ink);
+                    }
+                }
+                let slider = detect_brush_slider_above(&image, Some(180)).unwrap();
+                assert_eq!(slider.bounds, PixelRect::new(left, 10, right, 10 + height));
+                assert_eq!(slider.fill_bounds.right, left + size);
+                assert_eq!(slider.track_end.x, (right - 1) as f32);
+                assert_eq!(slider.current_ratio, size as f32 / width as f32);
+            }
+        }
+    }
+
+    #[test]
+    fn scaled_size_track_stops_before_the_field_even_with_a_dark_first_column() {
+        for (w, h, width, height) in [(1366, 768, 134, 22), (3840, 2160, 376, 60)] {
+            let mut image = RgbaImage::from_pixel(w, h, Rgba([23, 23, 16, 255]));
+            let right = w - width / 2;
+            let left = right - width;
+            for (i, ratio) in [1, 95, 100].into_iter().enumerate() {
+                let top = h / 4 + i as u32 * (height + 14);
+                let band = |x, end| PixelRect::new(x, top, end, top + height);
+                fill(&mut image, band(left, right), [75, 89, 58, 255]);
+                fill(
+                    &mut image,
+                    band(left, left + width * ratio / 100),
+                    [120, 151, 68, 255],
+                );
+                fill(
+                    &mut image,
+                    band(right, right + width / 3),
+                    [69, 79, 51, 255],
+                );
+                fill(&mut image, band(left, left + 1), [63, 76, 49, 255]);
+            }
+            let slider = detect_brush_slider_above(&image, Some(h / 2)).unwrap();
+            assert_eq!(slider.bounds.top, h / 4);
+            assert_eq!(slider.track_end.x, (right - 1) as f32);
+        }
+    }
+
+    #[test]
+    fn narrow_plain_track_keeps_an_olive_tail_as_wide_as_a_value_field() {
+        let mut image = RgbaImage::from_pixel(124, 48, Rgba([20, 20, 20, 255]));
+        let track = PixelRect::new(9, 14, 109, 26);
+        fill(&mut image, track, [120, 140, 91, 255]);
+        fill(
+            &mut image,
+            PixelRect::new(9, 14, 85, 26),
+            [180, 220, 110, 255],
+        );
+        fill(
+            &mut image,
+            PixelRect::new(99, 17, 103, 23),
+            [180, 220, 110, 255],
+        );
+        let slider = detect_brush_slider_above(&image, Some(48)).unwrap();
+        assert_eq!(slider.bounds, track);
+        assert_eq!(slider.current_ratio, 0.76);
     }
 
     #[test]
@@ -4772,6 +5073,42 @@ mod tests {
             torso.left > 0 && torso.right < 300 && torso.width() >= 100,
             "{torso:?}"
         );
+    }
+
+    #[test]
+    fn panned_waist_requires_two_curved_edges_and_excludes_the_toolbar() {
+        let bg = [57, 52, 50, 255];
+        let skin = [199, 144, 116, 255];
+        let mut frame = RgbaImage::from_pixel(380, 240, Rgba(bg));
+        fill(
+            &mut frame,
+            PixelRect::new(300, 0, 380, 240),
+            [23, 24, 21, 255],
+        );
+        fill(&mut frame, PixelRect::new(66, 0, 234, 240), skin);
+        assert!(detect_body_silhouette(&frame, Some(310)).is_none());
+        for y in 0u32..240 {
+            let left = 75 - y.abs_diff(130).pow(2) / 380;
+            let color = if y < 86 { [32, 31, 33, 255] } else { skin };
+            fill(&mut frame, PixelRect::new(0, y, 300, y + 1), bg);
+            fill(
+                &mut frame,
+                PixelRect::new(left, y, 300 - left, y + 1),
+                color,
+            );
+        }
+        fill(
+            &mut frame,
+            PixelRect::new(19, 5, 120, 21),
+            [120, 148, 57, 255],
+        );
+        let mask = detect_body_silhouette(&frame, Some(310)).expect("waist close-up");
+        for point in [[95, 98], [200, 136], [66, 227]] {
+            assert!(mask.at_screen(point), "missed {point:?}");
+        }
+        for point in [[80, 14], [62, 130], [235, 130], [306, 97]] {
+            assert!(!mask.at_screen(point), "included {point:?}");
+        }
     }
 
     #[test]
@@ -5263,5 +5600,33 @@ mod tests {
         assert_eq!(tat_layout.undo_tool, Some(PixelPoint::new(252, 60)));
         assert_eq!(tat_layout.pose_tool, Some(PixelPoint::new(732, 60)));
         assert!(tat_layout.hard_brush_tool.is_none());
+
+        // Two different surfaces behind the row, including Undo. Missing
+        // the first button must not shift the target onto Redo.
+        for x in 0..1200 {
+            for y in 0..140 {
+                if !(24..96).contains(&y) || x < 24 || (x - 24) % 96 >= 72 || x >= 792 {
+                    let color = if x < 310 {
+                        [151, 92, 63, 255]
+                    } else {
+                        [30, 30, 34, 255]
+                    };
+                    tattoo.put_pixel(x, y, Rgba(color));
+                }
+            }
+        }
+        assert_eq!(
+            detect_top_bar_tools(&tattoo, 1450, EditorKind::TattooChair),
+            (tat_layout.undo_tool, tat_layout.pose_tool)
+        );
+        fill(
+            &mut tattoo,
+            PixelRect::new(24, 24, 96, 96),
+            [151, 92, 63, 255],
+        );
+        assert_eq!(
+            detect_undo_tool(&tattoo, 1450, EditorKind::TattooChair),
+            None
+        );
     }
 }

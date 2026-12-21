@@ -12,14 +12,45 @@ use wipeink_core::{
 use super::{Lang, Page, Studio, tr};
 use crate::widgets::{self, Icon, MUTED, icon_button};
 
-const PRESET_BIOMES: [CamoBiome; 7] = [
-    CamoBiome::AllBiome,
-    CamoBiome::Forest,
-    CamoBiome::Snow,
-    CamoBiome::Desert,
-    CamoBiome::Night,
-    CamoBiome::Swamp,
-    CamoBiome::RustMetal,
+struct CamoPreset {
+    ru: &'static str,
+    en: &'static str,
+    pattern: CamoPattern,
+    biome: CamoBiome,
+    scale: f32,
+}
+
+impl CamoPreset {
+    fn apply(&self, spec: &mut CamoSpec) {
+        spec.pattern = self.pattern;
+        spec.biome = self.biome;
+        spec.colors = self.biome.default_colors();
+        spec.scale = self.scale;
+    }
+}
+
+const CAMO_PRESETS: [CamoPreset; 3] = [
+    CamoPreset {
+        ru: "Флектарн · бук",
+        en: "Flecktarn · Beech",
+        pattern: CamoPattern::Flecktarn,
+        biome: CamoBiome::Beech,
+        scale: 1.25,
+    },
+    CamoPreset {
+        ru: "Излом · тайга",
+        en: "Izlom · Taiga",
+        pattern: CamoPattern::Izlom,
+        biome: CamoBiome::Taiga,
+        scale: 1.5,
+    },
+    CamoPreset {
+        ru: "Жёлтый дубок",
+        en: "Yellow Dubok",
+        pattern: CamoPattern::Dubok,
+        biome: CamoBiome::DryGrass,
+        scale: 1.0,
+    },
 ];
 
 const EXPORT_SIDE: u32 = 512;
@@ -54,6 +85,9 @@ fn pattern_label(lang: Lang, pattern: CamoPattern) -> &'static str {
             CamoPattern::Splinter => "Осколочный",
             CamoPattern::TigerStripe => "Тигровые полосы",
             CamoPattern::HexTech => "Гекса-тек",
+            CamoPattern::Flecktarn => "Флектарн",
+            CamoPattern::Izlom => "Излом",
+            CamoPattern::Dubok => "Дубок",
         },
         pattern.label(),
     )
@@ -70,6 +104,9 @@ fn biome_label(lang: Lang, biome: CamoBiome) -> &'static str {
             CamoBiome::Night => "Ночь",
             CamoBiome::Swamp => "Болото",
             CamoBiome::RustMetal => "Ржавый металл",
+            CamoBiome::Beech => "Буковый лес",
+            CamoBiome::Taiga => "Тайга",
+            CamoBiome::DryGrass => "Сухая трава",
             CamoBiome::Custom => "Свой",
         },
         biome.label(),
@@ -114,14 +151,13 @@ impl CamoStudio {
             || self.cached_spec.as_ref() != Some(&preview_spec)
             || self.cached_on_skin != self.preview_on_skin
         {
-            let mut image = generate_camo(&preview_spec);
+            let mut display_spec = preview_spec;
             if self.preview_on_skin {
-                for pixel in image.pixels_mut() {
-                    let blended =
-                        blend_skin_linear([pixel[0], pixel[1], pixel[2]], SKIN_PREVIEW_RGB, 0.65);
-                    pixel.0[..3].copy_from_slice(&blended);
-                }
+                display_spec.colors = preview_spec
+                    .colors
+                    .map(|ink| blend_skin_linear(ink, SKIN_PREVIEW_RGB, 0.65));
             }
+            let image = generate_camo(&display_spec);
             self.preview = Some(widgets::upload(ctx, "camo-studio-preview", &image));
             self.cached_spec = Some(preview_spec);
             self.cached_on_skin = self.preview_on_skin;
@@ -147,6 +183,28 @@ impl Studio {
                     close = icon_button(ui, Icon::Close, tr(lang, "Закрыть", "Close")).clicked();
                 });
             });
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(tr(lang, "Наборы", "Presets")).strong());
+                let spec = &mut self.library.camo.spec;
+                for preset in &CAMO_PRESETS {
+                    let selected = spec.pattern == preset.pattern
+                        && spec.biome == preset.biome
+                        && spec.scale == preset.scale;
+                    if ui
+                        .selectable_label(selected, tr(lang, preset.ru, preset.en))
+                        .on_hover_text(tr(
+                            lang,
+                            "Применить рисунок, палитру и масштаб без смены зерна",
+                            "Apply pattern, palette and scale without changing the seed",
+                        ))
+                        .clicked()
+                    {
+                        preset.apply(spec);
+                    }
+                }
+            });
+            ui.add_space(4.0);
 
             let wide = ui.available_width() >= 580.0;
             let ctx = ui.ctx().clone();
@@ -189,7 +247,10 @@ impl Studio {
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
-                    for biome in PRESET_BIOMES {
+                    for biome in CamoBiome::ALL {
+                        if biome == CamoBiome::Custom {
+                            continue;
+                        }
                         if ui
                             .selectable_label(studio.spec.biome == biome, biome_label(lang, biome))
                             .clicked()
@@ -359,6 +420,39 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camo_presets_keep_seed_and_match_preview_to_export_on_rectangular_tiles() {
+        for preset in &CAMO_PRESETS {
+            let mut spec = CamoSpec {
+                seed: u32::MAX,
+                width: 63,
+                height: 45,
+                biome: CamoBiome::Custom,
+                colors: [[0; 3]; 4],
+                ..Default::default()
+            };
+            preset.apply(&mut spec);
+            assert_eq!(spec.seed, u32::MAX);
+            let preview = generate_camo(&spec);
+            let export = generate_camo(&CamoSpec {
+                width: 126,
+                height: 90,
+                ..spec
+            });
+            assert_eq!(preview.dimensions(), (63, 45));
+            for (x, y, pixel) in preview.enumerate_pixels() {
+                assert_eq!(pixel, export.get_pixel(2 * x, 2 * y), "{}", preset.en);
+            }
+            for ink in preset.biome.default_colors() {
+                assert!(
+                    preview.pixels().any(|pixel| pixel.0[..3] == ink),
+                    "{} missing {ink:?}",
+                    preset.en
+                );
+            }
+        }
+    }
 
     #[test]
     fn camo_studio_generates_opaque_512_output_and_custom_biome_transition() {

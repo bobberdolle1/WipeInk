@@ -180,7 +180,7 @@ impl ExternalPaint {
                 return;
             }
         };
-        let blocker = self.calibration_issue(lang, config.brush);
+        let blocker = self.calibration_issue(lang, config.brush, config.overlap);
         let frame = config
             .editor
             .map(|_| (Arc::clone(&attached.capture), self.profile.ink_opacity()));
@@ -227,7 +227,7 @@ impl Preview {
         frame: Option<(Arc<RgbaImage>, u8)>,
         blocker: Option<&'static str>,
     ) -> Result<Self, String> {
-        let prepared = prepare_view(&config)?;
+        let prepared = prepare_view(&config, frame.as_ref().map(|(image, _)| image.as_ref()))?;
         let plan = &prepared.plan;
         let mut colors = std::collections::HashSet::new();
         colors.extend(plan.strokes.iter().map(|s| s.color));
@@ -286,6 +286,9 @@ pub(in crate::studio) fn plan_timing(config: &Config, pitch: u32) -> execution::
     let mut timing = paint_timing(config.speed_preset, pitch, config.bucket_prefill);
     timing.delay_ms = config.delay.as_secs_f64() * 1000.0;
     timing.brush_on_color_change = config.verify_brush_slider;
+    if config.picker.is_some() {
+        timing.swatch_ms += 1000.0;
+    }
     if config.use_line_tool && config.editor.is_some() && config.speed_preset == SpeedPreset::Safe {
         timing.step_px = u32::MAX;
         timing.drag_ms = 54.0;
@@ -348,7 +351,9 @@ mod tests {
             target_label: "Practice".into(),
             editor_mode: "manual".into(),
             brush_slider: None,
+            hex_field: None,
             overlapping_disks: false,
+            fixed_diameter: None,
             view_sig: Some(31),
         };
         let canvas = Canvas {
@@ -406,6 +411,14 @@ mod tests {
             },
             CheckpointTarget {
                 editor_mode: "another".into(),
+                ..target.clone()
+            },
+            CheckpointTarget {
+                view_sig: Some(32),
+                ..target.clone()
+            },
+            CheckpointTarget {
+                fixed_diameter: Some(4),
                 ..target.clone()
             },
             CheckpointTarget {

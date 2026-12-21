@@ -138,9 +138,9 @@ impl Execution {
         true
     }
 
-    /// Permanently stops a running or paused execution.
+    /// Permanently cancels an unfinished execution, even before its first start.
     pub fn stop(&mut self) -> bool {
-        if !matches!(self.state, ExecutionState::Running | ExecutionState::Paused) {
+        if self.is_finished() {
             return false;
         }
         let running_for = self
@@ -380,6 +380,7 @@ mod tests {
         Stroke {
             start: [x, 0],
             end: [x, 0],
+            offset_px: [0; 2],
             radius,
             color,
         }
@@ -620,6 +621,20 @@ mod tests {
     }
 
     #[test]
+    fn stop_before_start_rejects_a_queued_start() {
+        let mut job = execution(vec![stroke(0, 0, RED)]);
+        assert!(job.stop());
+        assert!(!job.start());
+        assert!(!job.resume());
+        assert_eq!(
+            job.tick(Instant::now(), |_, _, _| panic!("sent after cancellation")),
+            None
+        );
+        assert_eq!(job.status().state, ExecutionState::Stopped);
+        assert_eq!(job.cursor(), 0);
+    }
+
+    #[test]
     fn stop_is_terminal_after_destination_loss() {
         let mut execution = execution(vec![stroke(0, 0, RED), stroke(1, 0, BLUE)]);
         execution.set_min_delay(Duration::from_secs(1));
@@ -708,18 +723,21 @@ mod tests {
             Stroke {
                 start: [0, 0],
                 end: [0, 0],
+                offset_px: [0; 2],
                 radius: 1,
                 color: RED,
             },
             Stroke {
                 start: [0, 1],
                 end: [16, 1],
+                offset_px: [0; 2],
                 radius: 1,
                 color: RED,
             },
             Stroke {
                 start: [0, 2],
                 end: [0, 2],
+                offset_px: [0; 2],
                 radius: 2,
                 color: BLUE,
             },

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.8.0 (Tattoo Chair, Orbit & Sign Detail)
+
+- **Tattoo Chair:** Black & Grey fits portraits and engravings to the available grey inks and uses bare skin for highlights. Color matching now accounts for changes in light across clean skin.
+- **Zoom:** A new single-view capture requests a fresh brush measurement when auto-probing is on. The floating monitor no longer opens over the model automatically.
+- **Orbit:** Auto T-pose checks that both arms are extended. WipeInk checks all 12 views before painting and skips visibly repainted areas where views overlap.
+- **Window capture:** Rust status bars no longer show up as a Tattoo Chair palette after you leave the editor.
+- **Multiple displays:** Brush measurements and saved painting progress now distinguish monitors even at the same DPI, resolution and brightness. Keep the entire Rust client area on one display in SDR as well as HDR.
+- **Camo Studio:** Added Flecktarn, Izlom and Yellow Dubok presets. Use the suggested colors and scale or mix patterns and palettes with your own seed.
+- **HDR signs:** When the color preview clips light shades to white, WipeInk reads the HEX digits and checks the color picker before painting.
+- **Editor scaling:** Fixed missed Tattoo Chair swatches at small sizes and Size sliders on tall or ultrawide displays. A blurred edge should no longer extend the slider into the number field.
+- **Small HEX paintings:** With dithering off, isolated pixels can join a neighboring stroke when both shades are a close match. Exact color matches stay unchanged.
+- **Signs and paintings:** Square brush #4 fits complete cells up to the canvas edges without overlapping neighboring cells. Rebuild older square-brush plans before painting.
+- **Start and resume:** Switch to the target within 10 seconds. WipeInk checks the editor between brush test marks and refuses to resume if the saved plan or position has changed.
+- **Orbit:** Dark ink crossing the waist cut is less likely to be mistaken for empty background. The painting area stays inside the original crop.
+- **Orbit seams:** Narrow stripes survive more side views. Hard strokes can meet an earlier pass between grid points without repainting it.
+- **Small signs:** Square brush #4 checks the exact Size slider column. Thin colored lines and transparent cutouts survive more reductions. Rebuild any saved square-brush plan before resuming.
+
 ## 0.7.1 (Orbit T-Pose & Legs Stability Fix)
 
 - **Orbit T-Pose Edge Hands:** Fixed `OrbitFrame::from_mask` rejecting full-body T-pose silhouettes when outstretched fingertips reach the left/right edges of 16:9 Tattoo Chair viewports; allowed T-pose arm aspect ratios up to `2:1`, automatically trimmed border margin columns before painting, and kept clipped torso rejection intact.
